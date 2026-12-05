@@ -78,8 +78,7 @@ def test_multi_hop_investigation_and_pii_masking(
             "lifetime_value_jpy": 185000,
             "churn_risk_level": "High",
             "latest_open_ticket_message": (
-                "Billing failed; contact alice@example.com from 192.168.1.10 "
-                "or call 090-1234-5678."
+                "Billing failed; contact alice@example.com from 192.168.1.10 or call 090-1234-5678."
             ),
         }
     ]
@@ -444,8 +443,7 @@ def test_cumulative_bytes_budget_and_10mb_minimum_floor() -> None:
     bq_client.query.side_effect = _query_side_effect
     toolkit = LiveOpsToolkit(bq_client=bq_client, project_id=DUMMY_PROJECT_ID)
     valid_sql = (
-        "SELECT dau "
-        f"FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
+        f"SELECT dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
     )
 
     res1 = json.loads(toolkit.execute_readonly_bigquery(valid_sql))
@@ -472,8 +470,7 @@ def test_max_sql_queries_per_request_cap() -> None:
     )
     toolkit = LiveOpsToolkit(bq_client=bq_client, project_id=DUMMY_PROJECT_ID)
     valid_sql = (
-        "SELECT dau "
-        f"FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
+        f"SELECT dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
     )
 
     for _ in range(MAX_SQL_QUERIES_PER_REQUEST):
@@ -483,7 +480,9 @@ def test_max_sql_queries_per_request_cap() -> None:
     blocked = toolkit.execute_readonly_bigquery(valid_sql)
 
     assert bq_client.query.call_count == 3
-    assert blocked.startswith(f"Budget Error: Maximum SQL query limit ({MAX_SQL_QUERIES_PER_REQUEST})")
+    assert blocked.startswith(
+        f"Budget Error: Maximum SQL query limit ({MAX_SQL_QUERIES_PER_REQUEST})"
+    )
 
 
 def test_elapsed_time_soft_limit_stops_tools_and_forces_final_synthesis(

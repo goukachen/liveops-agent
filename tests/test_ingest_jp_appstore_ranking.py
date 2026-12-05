@@ -155,9 +155,7 @@ def test_load_partition_idempotent_configures_daily_truncate_load() -> None:
         ranking_date_jst="2026-12-03",
     )
 
-    expected_dest = (
-        f"{DUMMY_PROJECT_ID}.raw_market.jp_appstore_daily_ranking$20261203"
-    )
+    expected_dest = f"{DUMMY_PROJECT_ID}.raw_market.jp_appstore_daily_ranking$20261203"
     assert destination == expected_dest
     client.load_table_from_json.assert_called_once()
     call_args, call_kwargs = client.load_table_from_json.call_args

@@ -229,8 +229,7 @@ class LiveOpsToolkit:
             job_config = bigquery.QueryJobConfig(maximum_bytes_billed=remaining_bytes)
             query_job = self.bq_client.query(safe_sql, job_config=job_config)
             rows = [
-                {key: _to_json_safe(val) for key, val in row.items()}
-                for row in query_job.result()
+                {key: _to_json_safe(val) for key, val in row.items()} for row in query_job.result()
             ]
         except Exception as exc:
             self.budget.sql_error_count += 1
@@ -280,11 +279,7 @@ class LiveOpsToolkit:
                     flags=re.MULTILINE,
                 )
                 sections = [sec.strip() for sec in sections if sec.strip()]
-                terms = [
-                    t.lower()
-                    for t in re.split(r"[\s,、。/]+", clean_query)
-                    if t.strip()
-                ]
+                terms = [t.lower() for t in re.split(r"[\s,、。/]+", clean_query) if t.strip()]
 
                 scored: list[tuple[int, str]] = []
                 for sec in sections:
@@ -304,15 +299,11 @@ class LiveOpsToolkit:
         memory_section = ""
         if self.memory_store is not None:
             memory_section = (
-                self.memory_store.search_memories(self.actor_id, query=clean_query)
-                or ""
+                self.memory_store.search_memories(self.actor_id, query=clean_query) or ""
             ).strip()
 
         if kb_section and memory_section:
-            combined = (
-                f"{kb_section}\n\n"
-                f"### Durable Workspace Memories\n{memory_section}"
-            )
+            combined = f"{kb_section}\n\n### Durable Workspace Memories\n{memory_section}"
         elif memory_section:
             combined = f"### Durable Workspace Memories\n{memory_section}"
         elif kb_section:
@@ -548,8 +539,8 @@ def _step_gemini(
     }
     if allow_tools:
         config_kwargs["tools"] = _build_gemini_tools()
-        config_kwargs["automatic_function_calling"] = (
-            genai.types.AutomaticFunctionCallingConfig(disable=True)
+        config_kwargs["automatic_function_calling"] = genai.types.AutomaticFunctionCallingConfig(
+            disable=True
         )
     model_name = _get_gemini_model() if allow_tools else _get_synthesis_gemini_model()
     response = client.models.generate_content(
@@ -702,9 +693,7 @@ def _prepare_attachment_context(
             raw_name = str(getattr(att, "filename", "attachment"))
             kind = str(getattr(att, "kind", "text"))
             mime_type = str(getattr(att, "mime_type", "application/octet-stream"))
-            raw_text = str(
-                getattr(att, "text_context", "") or getattr(att, "summary", "")
-            )
+            raw_text = str(getattr(att, "text_context", "") or getattr(att, "summary", ""))
             binary_bytes = getattr(att, "binary_bytes", None)
             warnings = list(getattr(att, "warnings", ()) or ())
 
@@ -774,9 +763,8 @@ def run_react_agent(
         _require_env("DEEPSEEK_API_KEY")
 
     resolved_location = (
-        (bq_location or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION)).strip()
-        or DEFAULT_BQ_LOCATION
-    )
+        bq_location or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION)
+    ).strip() or DEFAULT_BQ_LOCATION
     client = bq_client or bigquery.Client(
         project=resolved_project_id,
         location=resolved_location,
@@ -803,15 +791,14 @@ def run_react_agent(
 
     masked_question, _ = mask_pii_data(clean_question)
     history_block = _format_chat_history_block(chat_history)
-    attachment_text_block, binary_parts, skipped_binary_names = (
-        _prepare_attachment_context(attachments)
+    attachment_text_block, binary_parts, skipped_binary_names = _prepare_attachment_context(
+        attachments
     )
 
     context_sections = [s for s in (history_block, attachment_text_block) if s]
     if context_sections:
         gemini_user_prompt = (
-            "\n\n".join(context_sections)
-            + f"\n\n### Current Question\n{masked_question}"
+            "\n\n".join(context_sections) + f"\n\n### Current Question\n{masked_question}"
         )
     else:
         gemini_user_prompt = masked_question
@@ -946,13 +933,9 @@ def run_react_agent(
                 )
             )
 
-        canonical_turns.append(
-            CanonicalToolTurn(calls=turn_out.tool_calls, results=turn_results)
-        )
+        canonical_turns.append(CanonicalToolTurn(calls=turn_out.tool_calls, results=turn_results))
         if active_provider == "gemini":
-            gemini_contents.append(
-                genai.types.Content(role="user", parts=gemini_resp_parts)
-            )
+            gemini_contents.append(genai.types.Content(role="user", parts=gemini_resp_parts))
 
     if not final_answer:
         force_instruction = (

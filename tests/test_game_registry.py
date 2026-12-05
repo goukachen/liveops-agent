@@ -106,9 +106,7 @@ def _assert_no_sensitive_content(parsed: Any, raw_text: str) -> None:
                 f"Forbidden sensitive token {forbidden!r} found in YAML value {value!r}"
             )
         for signature in CREDENTIAL_SIGNATURES:
-            assert signature not in value, (
-                f"Credential signature {signature!r} found in YAML value"
-            )
+            assert signature not in value, f"Credential signature {signature!r} found in YAML value"
 
     for signature in CREDENTIAL_SIGNATURES:
         assert signature not in raw_text, (
@@ -148,7 +146,9 @@ def test_registry_contains_chrono_quest() -> None:
     parsed, _ = _load_registry()
     games = parsed["games"]
 
-    chrono_entries = [g for g in games if isinstance(g, dict) and g.get("game_id") == "chrono_quest"]
+    chrono_entries = [
+        g for g in games if isinstance(g, dict) and g.get("game_id") == "chrono_quest"
+    ]
     assert len(chrono_entries) == 1
 
     entry = chrono_entries[0]

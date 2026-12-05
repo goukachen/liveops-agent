@@ -63,7 +63,10 @@ def test_build_churn_training_sql_prevents_leakage_and_excludes_pii() -> None:
     sql_lower = sql.lower()
 
     assert not re.search(r"\bselect\s+\*", sql_lower)
-    assert f"create or replace model `{DUMMY_PROJECT_ID}.staging.bqml_player_churn_classifier`" in sql_lower
+    assert (
+        f"create or replace model `{DUMMY_PROJECT_ID}.staging.bqml_player_churn_classifier`"
+        in sql_lower
+    )
     assert "model_type = 'BOOSTED_TREE_CLASSIFIER'" in sql
     assert "input_label_cols = ['is_churned_next_7d']" in sql
     assert "auto_class_weights = true" in sql_lower
@@ -117,7 +120,10 @@ def test_build_churn_evaluate_and_scoring_sql() -> None:
     score_lower = score_sql.lower()
     assert not re.search(r"\bselect\s+\*", score_lower)
     assert "username" not in score_lower
-    assert f"create or replace table `{DUMMY_PROJECT_ID}.analytics_marts.mart_ml_player_churn_scores`" in score_lower
+    assert (
+        f"create or replace table `{DUMMY_PROJECT_ID}.analytics_marts.mart_ml_player_churn_scores`"
+        in score_lower
+    )
     assert "cluster by ml_risk_tier, platform" in score_lower
     assert "ml.explain_predict(" in score_lower
     assert "struct(3 as top_k_features)" in score_lower
@@ -181,7 +187,10 @@ def test_build_arima_training_and_forecast_scoring_sql() -> None:
     )
     forecast_lower = forecast_sql.lower()
     assert not re.search(r"\bselect\s+\*", forecast_lower)
-    assert f"create or replace table `{DUMMY_PROJECT_ID}.analytics_marts.mart_ml_kpi_forecast`" in forecast_lower
+    assert (
+        f"create or replace table `{DUMMY_PROJECT_ID}.analytics_marts.mart_ml_kpi_forecast`"
+        in forecast_lower
+    )
     assert "partition by metric_date_jst" in forecast_lower
     assert "cluster by metric_name, record_type" in forecast_lower
     assert "ml.detect_anomalies(" in forecast_lower

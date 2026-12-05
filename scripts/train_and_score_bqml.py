@@ -105,13 +105,9 @@ def _validate_model_version(model_version: str) -> str:
 def _validate_forecast_windows(horizon_days: int, lookback_days: int) -> None:
     """Validate ARIMA forecast horizon and anomaly lookback bounds."""
     if not (1 <= horizon_days <= 30):
-        raise ValueError(
-            f"horizon_days must be between 1 and 30, got {horizon_days}."
-        )
+        raise ValueError(f"horizon_days must be between 1 and 30, got {horizon_days}.")
     if not (7 <= lookback_days <= 60):
-        raise ValueError(
-            f"lookback_days must be between 7 and 60, got {lookback_days}."
-        )
+        raise ValueError(f"lookback_days must be between 7 and 60, got {lookback_days}.")
 
 
 def _build_churn_feature_query(
@@ -447,11 +443,7 @@ def build_churn_scoring_sql(
     marts_ds = _validate_identifier(marts_dataset, "marts_dataset")
     version = _validate_model_version(model_version)
 
-    snapshot_dates_sql = (
-        "select\n"
-        "        m.max_date_jst as as_of_date\n"
-        "    from max_date_ref as m"
-    )
+    snapshot_dates_sql = "select\n        m.max_date_jst as as_of_date\n    from max_date_ref as m"
     feature_query = _build_churn_feature_query(
         project_id=proj,
         marts_dataset=marts_ds,
@@ -522,9 +514,7 @@ def build_arima_training_sql(
     """Build BigQuery ML ARIMA_PLUS training SQL for DAU or daily revenue."""
     if metric_name not in ARIMA_METRIC_MODELS:
         supported = ", ".join(sorted(ARIMA_METRIC_MODELS))
-        raise ValueError(
-            f"Unsupported metric_name '{metric_name}'. Expected one of: {supported}."
-        )
+        raise ValueError(f"Unsupported metric_name '{metric_name}'. Expected one of: {supported}.")
     proj = _validate_identifier(project_id, "project_id", allow_hyphen=True)
     model_ds = _validate_identifier(model_dataset, "model_dataset")
     marts_ds = _validate_identifier(marts_dataset, "marts_dataset")
@@ -683,9 +673,7 @@ def build_kpi_forecast_scoring_sql(
         cte_blocks.extend(metric_ctes)
         union_blocks.extend(metric_unions)
 
-    cte_blocks.append(
-        "combined_rows as (\n" + "\n    union all\n".join(union_blocks) + "\n)"
-    )
+    cte_blocks.append("combined_rows as (\n" + "\n    union all\n".join(union_blocks) + "\n)")
     all_ctes = ",\n\n".join(cte_blocks)
 
     return (
@@ -914,9 +902,7 @@ def run_bqml_pipeline(
 
     # 2. Out-of-time evaluation
     print("[2/6] Evaluating churn classifier (out-of-time max_date - 7d)...")
-    eval_rows = _execute_query(
-        bq_client, step_map["evaluate_churn_classifier"], config.location
-    )
+    eval_rows = _execute_query(bq_client, step_map["evaluate_churn_classifier"], config.location)
     evaluation_metrics = eval_rows[0] if eval_rows else {}
     print(f"      Evaluation metrics: {evaluation_metrics}")
 
@@ -931,18 +917,14 @@ def run_bqml_pipeline(
 
     # 5. Detect anomalies and generate KPI forecasts
     print("[5/6] Materializing mart_ml_kpi_forecast...")
-    _execute_query(
-        bq_client, step_map["score_kpi_forecast_and_anomalies"], config.location
-    )
+    _execute_query(bq_client, step_map["score_kpi_forecast_and_anomalies"], config.location)
 
     # 6. Query and print operational summaries
     print("[6/6] Summarizing churn risk tiers and recent KPI anomalies...")
     churn_tier_summary = _execute_query(
         bq_client, step_map["summarize_churn_risk_tiers"], config.location
     )
-    kpi_anomalies = _execute_query(
-        bq_client, step_map["summarize_kpi_anomalies"], config.location
-    )
+    kpi_anomalies = _execute_query(bq_client, step_map["summarize_kpi_anomalies"], config.location)
 
     print("      Churn risk tier summary:")
     for row in churn_tier_summary:
@@ -1049,9 +1031,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sys.exit(1)
 
     raw_project_id = (
-        args.project_id
-        if args.project_id is not None
-        else os.environ.get("GCP_PROJECT_ID", "")
+        args.project_id if args.project_id is not None else os.environ.get("GCP_PROJECT_ID", "")
     )
     project_id = raw_project_id.strip()
     if not project_id:

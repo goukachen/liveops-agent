@@ -156,9 +156,7 @@ def _sanitize_meta_value(value: Any) -> Any:
         return masked
     if isinstance(value, (list, tuple)):
         return [
-            _sanitize_meta_value(item)
-            for item in value
-            if not isinstance(item, (bytes, bytearray))
+            _sanitize_meta_value(item) for item in value if not isinstance(item, (bytes, bytearray))
         ]
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
@@ -206,11 +204,7 @@ def _append_turn_and_save_session(
     assistant_msg: dict[str, Any],
 ) -> dict[str, Any]:
     """Append a user+assistant turn to session_data and persist via WorkspaceStore."""
-    base = (
-        dict(session_data)
-        if isinstance(session_data, dict)
-        else _create_empty_session(actor_id)
-    )
+    base = dict(session_data) if isinstance(session_data, dict) else _create_empty_session(actor_id)
     messages = list(base.get("messages") or [])
     messages.extend([user_msg, assistant_msg])
     base["actor_id"] = actor_id
@@ -225,9 +219,7 @@ def _coerce_attachment_bytes(payload: Any, filename: str) -> bytes:
         return payload
     if isinstance(payload, (bytearray, memoryview)):
         return bytes(payload)
-    raise ValueError(
-        f"Attachment '{label}' payload must be bytes, got {type(payload).__name__}."
-    )
+    raise ValueError(f"Attachment '{label}' payload must be bytes, got {type(payload).__name__}.")
 
 
 def _read_uploaded_file_tuple(file_obj: Any) -> tuple[str, bytes, str]:
@@ -249,7 +241,9 @@ def _read_uploaded_file_tuple(file_obj: Any) -> tuple[str, bytes, str]:
         elif "bytes" in file_obj:
             raw_payload = file_obj.get("bytes")
         else:
-            raise ValueError(f"Attachment mapping for '{filename or '(unnamed)'}' is missing byte payload.")
+            raise ValueError(
+                f"Attachment mapping for '{filename or '(unnamed)'}' is missing byte payload."
+            )
         raw_bytes = _coerce_attachment_bytes(raw_payload, filename)
         mime_type = str(file_obj.get("type") or file_obj.get("mime_type") or "")
         return filename, raw_bytes, mime_type
@@ -483,9 +477,7 @@ def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
             options=list(SUPPORTED_LLM_PROVIDERS),
             index=default_index,
             format_func=lambda p: (
-                f"Gemini ({gemini_model})"
-                if p == "gemini"
-                else f"DeepSeek ({DEEPSEEK_MODEL})"
+                f"Gemini ({gemini_model})" if p == "gemini" else f"DeepSeek ({DEEPSEEK_MODEL})"
             ),
             key="llm_provider_radio",
         )
@@ -493,9 +485,8 @@ def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
         st.divider()
         st.subheader("Conversations")
 
-        current_session = (
-            st.session_state.get("current_session")
-            or _create_empty_session(selected_actor)
+        current_session = st.session_state.get("current_session") or _create_empty_session(
+            selected_actor
         )
         current_msgs = current_session.get("messages") or []
 
@@ -578,9 +569,7 @@ def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
         with st.expander("🧠 已沉淀知识库 (Memory Store)", expanded=False):
             st.caption(f"角色 `{selected_actor}` 已沉淀 {len(memories)} 条长期记忆")
             if not memories:
-                st.caption(
-                    "暂无长期记忆。完成对话后可通过主界面「提炼本对话有价值知识」审核写入。"
-                )
+                st.caption("暂无长期记忆。完成对话后可通过主界面「提炼本对话有价值知识」审核写入。")
             for mem in memories:
                 mem_id = str(mem.get("memory_id") or "")
                 category = str(mem.get("category") or "insights")
@@ -659,23 +648,17 @@ def _validate_runtime_env(selected_provider: str) -> tuple[str, str] | None:
         )
         return None
 
-    bq_location = (
-        os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip() or DEFAULT_BQ_LOCATION
-    )
+    bq_location = os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip() or DEFAULT_BQ_LOCATION
     return project_id, bq_location
 
 
 def _validate_distill_provider_env(selected_provider: str) -> bool:
     """Verify API key availability for memory distillation."""
     if selected_provider == "gemini" and not os.environ.get("GEMINI_API_KEY", "").strip():
-        st.error(
-            "Environment variable `GEMINI_API_KEY` is not set for memory distillation."
-        )
+        st.error("Environment variable `GEMINI_API_KEY` is not set for memory distillation.")
         return False
     if selected_provider == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        st.error(
-            "Environment variable `DEEPSEEK_API_KEY` is not set for memory distillation."
-        )
+        st.error("Environment variable `DEEPSEEK_API_KEY` is not set for memory distillation.")
         return False
     return True
 
@@ -689,8 +672,7 @@ def _format_fast_mode_question(
     if not attachments:
         return masked_question
     blocks = [
-        f"[Attachment: {att.filename} ({att.kind})]\n{att.text_context}"
-        for att in attachments
+        f"[Attachment: {att.filename} ({att.kind})]\n{att.text_context}" for att in attachments
     ]
     masked_block, _ = mask_pii_data("\n\n".join(blocks))
     return f"{masked_question}\n\n### Attachment Context\n{masked_block}"
@@ -764,9 +746,7 @@ def _execute_fast_turn(
         meta={
             "mode": MODE_FAST,
             "model_used": f"{summary_result.provider}/{summary_result.model}",
-            "fallback_triggered": bool(
-                sql_result.used_fallback or summary_result.used_fallback
-            ),
+            "fallback_triggered": bool(sql_result.used_fallback or summary_result.used_fallback),
             "sql": safe_sql,
             "rows": rows[:50],
             "row_count": len(rows),
@@ -895,11 +875,7 @@ def _render_hitl_distillation_panel(
                 )
 
             if supersedes_id:
-                old_title = (
-                    str(sup_item.get("title") or "")
-                    if isinstance(sup_item, dict)
-                    else ""
-                )
+                old_title = str(sup_item.get("title") or "") if isinstance(sup_item, dict) else ""
                 target_label = f"`{supersedes_id}`" + (
                     f"（原条目：{old_title}）" if old_title else ""
                 )
@@ -916,9 +892,7 @@ def _render_hitl_distillation_panel(
                 key=f"distill_content_{batch_id}_{idx}",
                 height=90,
             )
-            st.caption(
-                f"核验证据：{cand.get('evidence', '')} | 置信度：{confidence:.2f}"
-            )
+            st.caption(f"核验证据：{cand.get('evidence', '')} | 置信度：{confidence:.2f}")
 
             if keep:
                 selected_entries.append(
@@ -1087,9 +1061,7 @@ def main() -> None:
     if flash_success:
         st.success(str(flash_success))
 
-    current_session = (
-        st.session_state.get("current_session") or _create_empty_session(actor_id)
-    )
+    current_session = st.session_state.get("current_session") or _create_empty_session(actor_id)
     history_messages = list(current_session.get("messages") or [])
     if not history_messages:
         st.info(

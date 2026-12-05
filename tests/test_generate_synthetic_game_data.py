@@ -28,12 +28,8 @@ def _utc_iso_to_jst_date(utc_iso: str) -> datetime.date:
 
 def test_deterministic_generation_matches_across_runs() -> None:
     """Identical seed and end_date must produce bit-for-bit identical datasets."""
-    res1 = gen.generate_synthetic_game_data(
-        days=35, users=120, seed=42, end_date=FIXED_END_DATE
-    )
-    res2 = gen.generate_synthetic_game_data(
-        days=35, users=120, seed=42, end_date=FIXED_END_DATE
-    )
+    res1 = gen.generate_synthetic_game_data(days=35, users=120, seed=42, end_date=FIXED_END_DATE)
+    res2 = gen.generate_synthetic_game_data(days=35, users=120, seed=42, end_date=FIXED_END_DATE)
 
     assert res1["metadata"] == res2["metadata"]
     assert res1["tables"] == res2["tables"]
@@ -41,9 +37,7 @@ def test_deterministic_generation_matches_across_runs() -> None:
 
 def test_schema_enums_dirty_governance_and_zero_pii() -> None:
     """Verify table schemas, valid enums, controlled dirty rows, and zero PII."""
-    result = gen.generate_synthetic_game_data(
-        days=35, users=120, seed=42, end_date=FIXED_END_DATE
-    )
+    result = gen.generate_synthetic_game_data(days=35, users=120, seed=42, end_date=FIXED_END_DATE)
     tables = result["tables"]
 
     assert set(tables.keys()) == set(gen.TABLE_ORDER)
@@ -109,9 +103,7 @@ def test_schema_enums_dirty_governance_and_zero_pii() -> None:
 
 def test_business_patterns_churn_balance_and_stg12_incident() -> None:
     """Verify full-window DAU coverage, balanced churn/retention, and STG_12 incident."""
-    result = gen.generate_synthetic_game_data(
-        days=35, users=120, seed=42, end_date=FIXED_END_DATE
-    )
+    result = gen.generate_synthetic_game_data(days=35, users=120, seed=42, end_date=FIXED_END_DATE)
     tables = result["tables"]
     end_date = datetime.date.fromisoformat(FIXED_END_DATE)
     start_date = end_date - datetime.timedelta(days=34)
@@ -209,9 +201,7 @@ def test_local_csv_export_headers_match_dbt_seeds(tmp_path: Path) -> None:
 
 def test_load_tables_to_bigquery_idempotent_truncate() -> None:
     """Verify BigQuery loader configures WRITE_TRUNCATE, CREATE_IF_NEEDED, and waits on result()."""
-    result = gen.generate_synthetic_game_data(
-        days=35, users=120, seed=42, end_date=FIXED_END_DATE
-    )
+    result = gen.generate_synthetic_game_data(days=35, users=120, seed=42, end_date=FIXED_END_DATE)
     tables = result["tables"]
 
     client = MagicMock()

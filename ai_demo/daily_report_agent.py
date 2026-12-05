@@ -42,9 +42,7 @@ from text_to_sql_demo import (  # noqa: E402
 )
 
 REPORTS_DIR = _APP_DIR.parent / "reports"
-AUTO_INSIGHTS_LOG_PATH = (
-    _APP_DIR / "knowledge_base" / "internal_docs" / "auto_insights_log.md"
-)
+AUTO_INSIGHTS_LOG_PATH = _APP_DIR / "knowledge_base" / "internal_docs" / "auto_insights_log.md"
 KB_PR_BODY_PATH = REPORTS_DIR / "kb_pr_body.md"
 KB_CONFIDENCE_THRESHOLD = 0.8
 VALID_KB_CATEGORIES = (
@@ -443,7 +441,9 @@ def generate_daily_report(
         )
     elif market_context:
         warning_line = market_context.get("ingest_warning", "")
-        rss_md = market_context.get("fallback_rss_markdown") or fetch_jp_appstore_top_grossing_games()
+        rss_md = (
+            market_context.get("fallback_rss_markdown") or fetch_jp_appstore_top_grossing_games()
+        )
         market_section = (
             "### Real-Time Market Context (RSS Fallback — Historical Comparison Skipped)\n"
             f"- Notice: {warning_line}\n\n{rss_md}"
@@ -553,7 +553,9 @@ def format_platform_monitoring_section(
         for alert in alerts:
             lines.append(f"  - {alert}")
     else:
-        lines.append("- **Detected Alerts**: None (All BigQuery security & cost guardrails passed).")
+        lines.append(
+            "- **Detected Alerts**: None (All BigQuery security & cost guardrails passed)."
+        )
     return "\n".join(lines)
 
 
@@ -570,7 +572,7 @@ def build_critical_freshness_report(
 > **[CRITICAL] 前置データ鮮度ゲートで異常（`CRITICAL`）を検知したため、ハルシネーション防止のため LLM による運営分析を自動スキップしました。**
 >
 > - **検知時刻**: {generated_at_jst}
-> - **異常詳細**: {freshness.get('summary', 'No data available in fct_daily_kpi_summary.')}
+> - **異常詳細**: {freshness.get("summary", "No data available in fct_daily_kpi_summary.")}
 
 ## 推奨一次対応（Data Engineering / SRE）
 1. BigQuery データセット `analytics_marts.fct_daily_kpi_summary` のデータ件数・最終更新日時を確認してください。
@@ -739,9 +741,7 @@ def propose_kb_update(
     target_pr_body = pr_body_path or KB_PR_BODY_PATH
 
     target_log.parent.mkdir(parents=True, exist_ok=True)
-    existing_content = (
-        target_log.read_text(encoding="utf-8") if target_log.is_file() else ""
-    )
+    existing_content = target_log.read_text(encoding="utf-8") if target_log.is_file() else ""
 
     date_anchor = f"## [{report_date_jst}]"
     if date_anchor in existing_content:
@@ -856,7 +856,9 @@ def main() -> None:
 
     schema_yml = load_dbt_metadata()
 
-    print("[Step A] Pulling recent KPIs, High-risk CS tickets, JP App Store market mart, and ML predictions...")
+    print(
+        "[Step A] Pulling recent KPIs, High-risk CS tickets, JP App Store market mart, and ML predictions..."
+    )
     kpi_rows, high_risk_rows, step_a_billed = fetch_baseline_data(bq_client, project_id)
     market_ingest_status = os.environ.get("MARKET_INGEST_STATUS", "").strip().lower()
     market_context = fetch_latest_market_ranking(

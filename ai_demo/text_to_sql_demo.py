@@ -49,11 +49,7 @@ APPSTORE_FALLBACK_MESSAGE = (
 )
 _APPSTORE_RANKING_CACHE: dict[int, tuple[float, str]] = {}
 MARTS_SCHEMA_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "dbt_project"
-    / "models"
-    / "marts"
-    / "schema.yml"
+    Path(__file__).resolve().parent.parent / "dbt_project" / "models" / "marts" / "schema.yml"
 )
 
 FORBIDDEN_SQL_KEYWORDS = (
@@ -87,13 +83,9 @@ _FORBIDDEN_KEYWORD_RE = re.compile(
     rf"\b(?:{'|'.join(FORBIDDEN_SQL_KEYWORDS)})\b",
     re.IGNORECASE,
 )
-_SELECT_STAR_RE = re.compile(
-    r"(?i)\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?(?:`?[A-Za-z_][\w]*`?\.)?\*"
-)
+_SELECT_STAR_RE = re.compile(r"(?i)\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?(?:`?[A-Za-z_][\w]*`?\.)?\*")
 _COMMA_STAR_RE = re.compile(r"(?i),\s*(?:`?[A-Za-z_][\w]*`?\.)?\*")
-_CTE_NAME_RE = re.compile(
-    r"(?i)(?:\bWITH\b|,)\s*`?([A-Za-z_][\w]*)`?\s+AS\s*\("
-)
+_CTE_NAME_RE = re.compile(r"(?i)(?:\bWITH\b|,)\s*`?([A-Za-z_][\w]*)`?\s+AS\s*\(")
 _TABLE_REF_PART = r"(?:`[^`]+`|[A-Za-z_][\w-]*)"
 _FROM_JOIN_TARGET_RE = re.compile(
     rf"(?i)\b(?:FROM|JOIN)\s+(?!\()(?!(?:UNNEST)\s*\()({_TABLE_REF_PART}(?:\s*\.\s*{_TABLE_REF_PART})*)"
@@ -104,14 +96,10 @@ _VALID_IDENT_RE = re.compile(r"^[A-Za-z_][\w-]*$")
 def load_marts_metadata() -> str:
     """Load the bilingual marts schema.yml metadata as prompt context."""
     if not MARTS_SCHEMA_PATH.is_file():
-        raise FileNotFoundError(
-            f"Marts schema metadata file not found: {MARTS_SCHEMA_PATH}"
-        )
+        raise FileNotFoundError(f"Marts schema metadata file not found: {MARTS_SCHEMA_PATH}")
     content = MARTS_SCHEMA_PATH.read_text(encoding="utf-8").strip()
     if not content:
-        raise FileNotFoundError(
-            f"Marts schema metadata file is empty: {MARTS_SCHEMA_PATH}"
-        )
+        raise FileNotFoundError(f"Marts schema metadata file is empty: {MARTS_SCHEMA_PATH}")
     return content
 
 
@@ -182,9 +170,7 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
 
     forbidden_match = _FORBIDDEN_KEYWORD_RE.search(sanitized)
     if forbidden_match:
-        raise ValueError(
-            f"Forbidden SQL keyword detected: {forbidden_match.group(0).upper()}."
-        )
+        raise ValueError(f"Forbidden SQL keyword detected: {forbidden_match.group(0).upper()}.")
 
     if re.search(r"\bINFORMATION_SCHEMA\b", sanitized, re.IGNORECASE):
         raise ValueError("Access to INFORMATION_SCHEMA is not allowed.")
@@ -198,10 +184,7 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
     real_table_count = 0
     for match in _FROM_JOIN_TARGET_RE.finditer(table_scan_sql):
         raw_ref = match.group(1).strip()
-        parts = [
-            part.strip().strip("`")
-            for part in raw_ref.split(".")
-        ]
+        parts = [part.strip().strip("`") for part in raw_ref.split(".")]
 
         if len(parts) == 1 and parts[0].lower() in cte_names:
             continue
@@ -209,9 +192,7 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
         if len(parts) == 3:
             proj, dataset, table = parts
             if proj != project_id:
-                raise ValueError(
-                    f"Cross-project query blocked: '{proj}' != '{project_id}'."
-                )
+                raise ValueError(f"Cross-project query blocked: '{proj}' != '{project_id}'.")
             if dataset != ALLOWED_DATASET:
                 raise ValueError(
                     f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
@@ -245,14 +226,11 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
 def _get_llm_provider() -> str:
     """Resolve and validate the configured primary LLM provider."""
     provider = (
-        os.environ.get("LLM_PROVIDER", DEFAULT_LLM_PROVIDER).strip().lower()
-        or DEFAULT_LLM_PROVIDER
+        os.environ.get("LLM_PROVIDER", DEFAULT_LLM_PROVIDER).strip().lower() or DEFAULT_LLM_PROVIDER
     )
     if provider not in SUPPORTED_LLM_PROVIDERS:
         supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
-        raise ValueError(
-            f"Unsupported LLM_PROVIDER '{provider}'. Expected one of: {supported}."
-        )
+        raise ValueError(f"Unsupported LLM_PROVIDER '{provider}'. Expected one of: {supported}.")
     return provider
 
 
@@ -260,9 +238,7 @@ def _call_deepseek(prompt: str, temperature: float) -> str:
     """Invoke DeepSeek chat completion API via the OpenAI-compatible SDK."""
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError(
-            "DEEPSEEK_API_KEY environment variable is not set."
-        )
+        raise RuntimeError("DEEPSEEK_API_KEY environment variable is not set.")
     client = OpenAI(
         base_url=DEEPSEEK_BASE_URL,
         api_key=api_key,
@@ -474,10 +450,7 @@ def run_bigquery_query(
     """Execute a validated read-only query against BigQuery with a 100MB billing cap."""
     job_config = bigquery.QueryJobConfig(maximum_bytes_billed=MAX_BYTES_BILLED)
     query_job = bq_client.query(sql, job_config=job_config)
-    rows = [
-        {key: _to_json_safe(val) for key, val in row.items()}
-        for row in query_job.result()
-    ]
+    rows = [{key: _to_json_safe(val) for key, val in row.items()} for row in query_job.result()]
     bytes_processed = int(query_job.total_bytes_processed or 0)
     bytes_billed = int(query_job.total_bytes_billed or 0)
     return rows, bytes_processed, bytes_billed
@@ -506,9 +479,7 @@ def load_knowledge_base() -> str:
 
     benchmarks = load_game_ops_benchmarks()
     if benchmarks:
-        sections.append(
-            f"--- [Benchmark Doc: {GAME_OPS_BENCHMARKS_PATH.name}] ---\n{benchmarks}"
-        )
+        sections.append(f"--- [Benchmark Doc: {GAME_OPS_BENCHMARKS_PATH.name}] ---\n{benchmarks}")
 
     if INTERNAL_DOCS_DIR.is_dir():
         for doc_path in sorted(INTERNAL_DOCS_DIR.glob("*.md")):
@@ -521,9 +492,7 @@ def load_knowledge_base() -> str:
                 )
                 continue
             if content:
-                sections.append(
-                    f"--- [Internal Doc: {doc_path.name}] ---\n{content}"
-                )
+                sections.append(f"--- [Internal Doc: {doc_path.name}] ---\n{content}")
 
     return "\n\n".join(sections)
 

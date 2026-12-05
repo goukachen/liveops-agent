@@ -119,9 +119,7 @@ def parse_attachment(
             f"size_bytes={size_bytes:,}"
         )
         masked_context, masked_count = mask_pii_data(raw_context)
-        summary, _ = mask_pii_data(
-            f"Image `{clean_name}` ({resolved_mime}, {size_bytes:,} bytes)"
-        )
+        summary, _ = mask_pii_data(f"Image `{clean_name}` ({resolved_mime}, {size_bytes:,} bytes)")
         return ParsedAttachment(
             filename=clean_name,
             kind="image",
@@ -176,9 +174,7 @@ def parse_attachment(
 
         final_text, was_truncated = _truncate_text(masked_text, MAX_TEXT_CHARS)
         if was_truncated:
-            warnings.append(
-                f"PDF text context truncated to {MAX_TEXT_CHARS:,} characters."
-            )
+            warnings.append(f"PDF text context truncated to {MAX_TEXT_CHARS:,} characters.")
 
         mode_note = "multimodal raw-bytes fallback" if binary_out is not None else "text extracted"
         summary, _ = mask_pii_data(
@@ -224,9 +220,7 @@ def parse_attachment(
         masked_text, masked_count = mask_pii_data(raw_csv_text)
         final_text, was_truncated = _truncate_text(masked_text, MAX_TEXT_CHARS)
         if was_truncated:
-            warnings.append(
-                f"CSV preview truncated to {MAX_TEXT_CHARS:,} characters."
-            )
+            warnings.append(f"CSV preview truncated to {MAX_TEXT_CHARS:,} characters.")
 
         summary, _ = mask_pii_data(
             f"CSV `{clean_name}` ({total_rows} total rows, {num_cols} cols, "
@@ -249,9 +243,7 @@ def parse_attachment(
     masked_text, masked_count = mask_pii_data(decoded)
     final_text, was_truncated = _truncate_text(masked_text, MAX_TEXT_CHARS)
     if was_truncated:
-        warnings.append(
-            f"Text attachment truncated to {MAX_TEXT_CHARS:,} characters."
-        )
+        warnings.append(f"Text attachment truncated to {MAX_TEXT_CHARS:,} characters.")
 
     summary, _ = mask_pii_data(
         f"Text `{clean_name}` ({size_bytes:,} bytes, {len(final_text):,} chars)"
@@ -287,9 +279,7 @@ def parse_attachments(
         elif len(item) == 3:
             filename, raw_bytes, mime_type = item
         else:
-            raise ValueError(
-                "Each attachment tuple must be (filename, raw_bytes[, mime_type])."
-            )
+            raise ValueError("Each attachment tuple must be (filename, raw_bytes[, mime_type]).")
         parsed.append(parse_attachment(filename=filename, raw_bytes=raw_bytes, mime_type=mime_type))
     return parsed
 

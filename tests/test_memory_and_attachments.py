@@ -130,11 +130,7 @@ class _FakeBucket:
 
     def list_blobs(self, prefix: str | None = None) -> list[_FakeBlob]:
         pref = prefix or ""
-        return [
-            _FakeBlob(self, key)
-            for key in sorted(self.objects.keys())
-            if key.startswith(pref)
-        ]
+        return [_FakeBlob(self, key) for key in sorted(self.objects.keys()) if key.startswith(pref)]
 
 
 class _FakeStorageClient:
@@ -415,7 +411,10 @@ def test_workspace_store_gcs_backend_paths_crud_and_lazy_import(
     env_store = WorkspaceStore()
     assert env_store.backend_name == "gcs"
     env_store.save_session("env_actor", {"session_id": "sess_env", "messages": []})
-    assert "chat_sessions/env_actor/sess_env.json" in lazy_client.buckets["env-workspace-bucket"].objects
+    assert (
+        "chat_sessions/env_actor/sess_env.json"
+        in lazy_client.buckets["env-workspace-bucket"].objects
+    )
 
 
 # ----------------------------------------------------------------------
@@ -498,7 +497,9 @@ def test_attachment_parser_validation_limits() -> None:
     with pytest.raises(ValueError, match="Unsupported"):
         parse_attachment("malware.exe", b"MZ...")
 
-    too_many = [(f"note_{i}.txt", b"hello", "text/plain") for i in range(MAX_ATTACHMENTS_PER_MESSAGE + 1)]
+    too_many = [
+        (f"note_{i}.txt", b"hello", "text/plain") for i in range(MAX_ATTACHMENTS_PER_MESSAGE + 1)
+    ]
     with pytest.raises(ValueError, match="Too many attachments"):
         parse_attachments(too_many)
 
@@ -577,9 +578,7 @@ def test_distill_session_memories_masks_conversation_and_calls_llm(
     captured_calls: list[dict[str, Any]] = []
 
     def _fake_call_llm(prompt: str, temperature: float = 0.0, provider: str | None = None) -> str:
-        captured_calls.append(
-            {"prompt": prompt, "temperature": temperature, "provider": provider}
-        )
+        captured_calls.append({"prompt": prompt, "temperature": temperature, "provider": provider})
         return json.dumps(
             {
                 "candidates": [

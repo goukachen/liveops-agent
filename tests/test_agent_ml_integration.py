@@ -79,12 +79,16 @@ def _isolate_env_and_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         daily_report_agent,
         "fetch_jp_appstore_top_grossing_games",
-        lambda limit=20: "### Japan App Store Top Grossing Games\n1. **Chrono Quest** — Studio (`Games`)",
+        lambda limit=20: (
+            "### Japan App Store Top Grossing Games\n1. **Chrono Quest** — Studio (`Games`)"
+        ),
     )
     monkeypatch.setattr(
         react_liveops_agent,
         "fetch_jp_appstore_top_grossing_games",
-        lambda limit=20: "### Japan App Store Top Grossing Games\n1. **Chrono Quest** — Studio (`Games`)",
+        lambda limit=20: (
+            "### Japan App Store Top Grossing Games\n1. **Chrono Quest** — Studio (`Games`)"
+        ),
     )
 
 
@@ -563,7 +567,10 @@ def test_generate_daily_report_ml_context_available_and_degraded(
     )
     assert res_ok.text == "Daily report markdown"
     prompt_ok = captured_prompts[0]
-    assert "### ML Forecast & Churn Predictions (mart_ml_kpi_forecast / mart_ml_player_churn_scores)" in prompt_ok
+    assert (
+        "### ML Forecast & Churn Predictions (mart_ml_kpi_forecast / mart_ml_player_churn_scores)"
+        in prompt_ok
+    )
     assert "5. **ML予測・離脱ドライバー分析 (mart_ml_* 準拠)**" in prompt_ok
     assert "u_vip_777" in prompt_ok
     assert "bob@example.com" not in prompt_ok
@@ -705,7 +712,9 @@ def test_streamlit_app_ml_presets_and_caption() -> None:
     assert "VIP対応SOP" in q5
 
     main_source = inspect.getsource(app.main)
-    assert "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*)" in main_source
+    assert (
+        "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*)" in main_source
+    )
 
 
 def test_extract_chat_input_payload_variants() -> None:
@@ -746,7 +755,10 @@ def test_extract_chat_input_payload_variants() -> None:
     assert default_text == app.DEFAULT_ATTACHMENT_ONLY_PROMPT
     assert only_files == [("kpi.png", b"\x89PNG\r\n\x1a\ndata", "image/png")]
 
-    mapping_submit = {"text": "", "files": [{"name": "a.txt", "data": b"hello", "type": "text/plain"}]}
+    mapping_submit = {
+        "text": "",
+        "files": [{"name": "a.txt", "data": b"hello", "type": "text/plain"}],
+    }
     m_text, m_files = app._extract_chat_input_payload(mapping_submit)
     assert m_text == app.DEFAULT_ATTACHMENT_ONLY_PROMPT
     assert m_files == [("a.txt", b"hello", "text/plain")]

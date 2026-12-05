@@ -104,9 +104,7 @@ class WorkspaceStore:
         storage_client: Any | None = None,
     ) -> None:
         resolved_bucket = (
-            bucket_name
-            if bucket_name is not None
-            else os.environ.get("AI_WORKSPACE_BUCKET", "")
+            bucket_name if bucket_name is not None else os.environ.get("AI_WORKSPACE_BUCKET", "")
         ).strip()
 
         self._last_timestamp: datetime.datetime | None = None
@@ -218,9 +216,7 @@ class WorkspaceStore:
         assert self._bucket is not None
         blobs = self._bucket.list_blobs(prefix=prefix)
         return [
-            str(blob.name)
-            for blob in blobs
-            if str(getattr(blob, "name", "")).endswith(".json")
+            str(blob.name) for blob in blobs if str(getattr(blob, "name", "")).endswith(".json")
         ]
 
     # ------------------------------------------------------------------
@@ -247,9 +243,7 @@ class WorkspaceStore:
         if raw_session_id is not None and str(raw_session_id).strip():
             safe_session_id = _sanitize_identifier(str(raw_session_id), "session_id")
         else:
-            safe_session_id = (
-                f"sess_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-            )
+            safe_session_id = f"sess_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
         raw_messages = session_data.get("messages") or []
         sanitized_messages = [_sanitize_message(msg) for msg in raw_messages]
@@ -264,7 +258,7 @@ class WorkspaceStore:
                 ),
                 "",
             )
-            raw_title = (first_user[:60].strip() or "Untitled Session")
+            raw_title = first_user[:60].strip() or "Untitled Session"
         masked_title, _ = mask_pii_data(raw_title)
 
         created_at = str(session_data.get("created_at_jst") or "").strip() or now_iso
@@ -279,8 +273,7 @@ class WorkspaceStore:
 
         if "attachments" in payload and isinstance(payload["attachments"], list):
             payload["attachments"] = [
-                _strip_binary_and_mask_attachment(item)
-                for item in payload["attachments"]
+                _strip_binary_and_mask_attachment(item) for item in payload["attachments"]
             ]
 
         self._write_text(
@@ -393,9 +386,7 @@ class WorkspaceStore:
         cleaned = str(category or "").strip()
         if cleaned not in MEMORY_CATEGORIES:
             allowed = ", ".join(MEMORY_CATEGORIES)
-            raise ValueError(
-                f"Invalid memory category {category!r}; expected one of: {allowed}."
-            )
+            raise ValueError(f"Invalid memory category {category!r}; expected one of: {allowed}.")
         return cleaned
 
     def _load_category_memories(
@@ -435,9 +426,7 @@ class WorkspaceStore:
         """Return durable memories for an actor (optionally filtered by category), newest first."""
         safe_actor = _sanitize_identifier(actor_id, "actor_id")
         categories = (
-            (self._validate_category(category),)
-            if category is not None
-            else MEMORY_CATEGORIES
+            (self._validate_category(category),) if category is not None else MEMORY_CATEGORIES
         )
         all_items: list[dict[str, Any]] = []
         for cat in categories:
@@ -471,7 +460,9 @@ class WorkspaceStore:
         now = self._now_jst()
         now_iso = now.isoformat()
         clean_supersedes = (
-            str(supersedes_id).strip() if supersedes_id is not None and str(supersedes_id).strip() else None
+            str(supersedes_id).strip()
+            if supersedes_id is not None and str(supersedes_id).strip()
+            else None
         )
         clean_source_session = (
             str(source_session_id).strip()
@@ -567,11 +558,7 @@ class WorkspaceStore:
 
         clean_query = str(query or "").strip()
         if clean_query:
-            terms = [
-                t.lower()
-                for t in re.split(r"[\s,、。/]+", clean_query)
-                if t.strip()
-            ]
+            terms = [t.lower() for t in re.split(r"[\s,、。/]+", clean_query) if t.strip()]
             scored: list[tuple[int, str, dict[str, Any]]] = []
             for item in memories:
                 title = str(item.get("title") or "")

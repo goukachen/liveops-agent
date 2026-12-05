@@ -60,10 +60,7 @@ def _is_permission_denied(exc: Exception) -> bool:
     if getattr(exc, "code", None) == 403 or getattr(exc, "status_code", None) == 403:
         return True
     msg = str(exc).upper()
-    return any(
-        token in msg
-        for token in ("403", "ACCESS DENIED", "PERMISSION_DENIED", "FORBIDDEN")
-    )
+    return any(token in msg for token in ("403", "ACCESS DENIED", "PERMISSION_DENIED", "FORBIDDEN"))
 
 
 def _format_mb(num_bytes: int) -> str:
@@ -105,7 +102,14 @@ def _analyze_job_rows(rows: list[Any], scope_label: str) -> dict[str, Any]:
             hour_bucket = "unknown"
         hourly_counts[hour_bucket] = hourly_counts.get(hour_bucket, 0) + 1
 
-        if statement_type in {"DROP", "TRUNCATE", "DELETE", "UPDATE", "DROP_TABLE", "TRUNCATE_TABLE"}:
+        if statement_type in {
+            "DROP",
+            "TRUNCATE",
+            "DELETE",
+            "UPDATE",
+            "DROP_TABLE",
+            "TRUNCATE_TABLE",
+        }:
             suspicious_jobs.append(f"{job_id} ({statement_type})")
         elif not statement_type:
             match = _SUSPICIOUS_DML_DDL_RE.search(query_preview)
@@ -124,7 +128,9 @@ def _analyze_job_rows(rows: list[Any], scope_label: str) -> dict[str, Any]:
 
     if max_single_bytes > SINGLE_JOB_CRITICAL_BYTES:
         status = "CRITICAL"
-    elif (cost_spike_jobs or total_bytes_billed > DAILY_TOTAL_COST_SPIKE_BYTES) and status != "CRITICAL":
+    elif (
+        cost_spike_jobs or total_bytes_billed > DAILY_TOTAL_COST_SPIKE_BYTES
+    ) and status != "CRITICAL":
         status = "WARNING"
 
     if cost_spike_jobs:
@@ -189,7 +195,9 @@ def check_bigquery_anomalies(
         )
 
     try:
-        rows = list(client.query(_build_jobs_sql("JOBS_BY_PROJECT"), job_config=job_config).result())
+        rows = list(
+            client.query(_build_jobs_sql("JOBS_BY_PROJECT"), job_config=job_config).result()
+        )
         return _analyze_job_rows(rows, "JOBS_BY_PROJECT")
     except Exception as project_exc:
         if not _is_permission_denied(project_exc):
@@ -251,7 +259,9 @@ def check_data_freshness(
     try:
         rows = list(client.query(sql, job_config=job_config).result())
     except Exception as exc:
-        msg = f"Data freshness check failed on `{project_id}.{dataset}.fct_daily_kpi_summary`: {exc}"
+        msg = (
+            f"Data freshness check failed on `{project_id}.{dataset}.fct_daily_kpi_summary`: {exc}"
+        )
         print(f"[Freshness Gate CRITICAL] {msg}", file=sys.stderr)
         return {
             "status": "CRITICAL",
@@ -277,14 +287,14 @@ def check_data_freshness(
     row = rows[0]
     total_rows = int(row.get("total_rows") or 0)
     latest_date_raw = row.get("latest_date_jst")
-    latest_date_jst = latest_date_raw.isoformat() if hasattr(latest_date_raw, "isoformat") else (
-        str(latest_date_raw) if latest_date_raw is not None else None
+    latest_date_jst = (
+        latest_date_raw.isoformat()
+        if hasattr(latest_date_raw, "isoformat")
+        else (str(latest_date_raw) if latest_date_raw is not None else None)
     )
     latest_dau = int(row.get("latest_dau")) if row.get("latest_dau") is not None else None
     prev_7d_avg_dau = (
-        float(row.get("prev_7d_avg_dau"))
-        if row.get("prev_7d_avg_dau") is not None
-        else None
+        float(row.get("prev_7d_avg_dau")) if row.get("prev_7d_avg_dau") is not None else None
     )
 
     if total_rows == 0:
