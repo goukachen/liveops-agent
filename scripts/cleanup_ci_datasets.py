@@ -223,8 +223,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for CI dataset cleanup."""
     parser = argparse.ArgumentParser(
         description=(
-            "Delete ephemeral dbt Slim CI BigQuery datasets matching "
-            "^ci_pr_[0-9]+_[a-z0-9_]+$."
+            "Delete ephemeral dbt Slim CI BigQuery datasets matching ^ci_pr_[0-9]+_[a-z0-9_]+$."
         )
     )
     parser.add_argument(

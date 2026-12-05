@@ -121,9 +121,7 @@ def test_generate_schema_name_macro_env_routing(
     """Render generate_schema_name macro with Jinja2 to verify prod vs dev/ci routing."""
     macro_src = MACRO_PATH.read_text(encoding="utf-8")
     env = jinja2.Environment()
-    template = env.from_string(
-        macro_src + "\n{{ generate_schema_name(custom_schema_name, none) }}"
-    )
+    template = env.from_string(macro_src + "\n{{ generate_schema_name(custom_schema_name, none) }}")
     rendered = template.render(
         target=SimpleNamespace(name=target_name, schema=target_schema),
         custom_schema_name=custom_schema,
@@ -389,7 +387,9 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
     assert slim["needs"] == "discover-games"
     assert slim["if"] == "needs.discover-games.outputs.has_games == 'true'"
     assert slim["strategy"]["fail-fast"] is False
-    assert slim["strategy"]["matrix"]["include"] == "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    assert slim["strategy"]["matrix"]["include"] == (
+        "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    )
     assert slim["environment"] == "${{ matrix.github_environment }}"
     assert slim["permissions"] == {"contents": "read", "id-token": "write"}
 
@@ -401,8 +401,7 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
 
     pull_step = _step_by_name(slim_steps, "Pull prod dbt manifest")
     assert (
-        "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
-        in pull_step["run"]
+        "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json" in pull_step["run"]
     )
     assert "has_manifest=true" in pull_step["run"]
     assert "has_manifest=false" in pull_step["run"]
@@ -507,8 +506,7 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert "--target prod" in upload_step["run"]
     assert "dbt_project/target/manifest.json" in upload_step["run"]
     assert (
-        "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
-        in upload_step["run"]
+        "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json" in upload_step["run"]
     )
 
     report = jobs["daily-liveops-report"]
