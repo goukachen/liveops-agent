@@ -48,11 +48,12 @@ def _step_by_name(steps: list[dict], name_substring: str) -> dict:
 
 
 def test_deprecated_dbt_profile_files_removed() -> None:
-    """Legacy ci_profiles/, profiles.yml.example, and old dbt CI workflow must be removed."""
+    """Legacy profiles, old dbt CI workflow, and ai_sql_reviewer.py must be removed."""
     assert not (DBT_DIR / "ci_profiles").exists()
     assert not (DBT_DIR / "ci_profiles" / "profiles.yml").exists()
     assert not (DBT_DIR / "profiles.yml.example").exists()
     assert not (WORKFLOWS_DIR / "dbt_ci_and_ai_review.yml").exists()
+    assert not (PROJECT_ROOT / ".github" / "scripts" / "ai_sql_reviewer.py").exists()
 
 
 def test_dbt_profiles_env_isolation_and_cost_guardrails() -> None:
@@ -356,7 +357,7 @@ def test_cleanup_cli_rejects_negative_inputs(
 
 
 def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
-    """Verify ci_dbt_slim.yml triggers, game discovery matrix, Slim CI --defer, and AI review."""
+    """Verify ci_dbt_slim.yml triggers, game discovery matrix, Slim CI --defer, and LLM review."""
     wf = _load_yaml(WORKFLOWS_DIR / "ci_dbt_slim.yml")
     on_block = _workflow_on_block(wf)
 
@@ -366,13 +367,13 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
         "games/registry.yaml",
         "AGENTS.md",
         ".github/workflows/ci_dbt_slim.yml",
-        ".github/scripts/ai_sql_reviewer.py",
+        ".github/scripts/llm_sql_reviewer.py",
     }
     assert expected_paths.issubset(set(on_block["pull_request"]["paths"]))
     assert "workflow_dispatch" in on_block
 
     jobs = wf["jobs"]
-    assert set(jobs.keys()) == {"discover-games", "dbt-slim-ci", "ai-sql-review"}
+    assert set(jobs.keys()) == {"discover-games", "dbt-slim-ci", "llm-sql-review"}
 
     discover = jobs["discover-games"]
     assert "matrix" in discover["outputs"]
@@ -430,12 +431,22 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
     assert "--exclude resource_type:seed" in fallback_step["run"]
     assert "--defer" not in fallback_step["run"]
 
-    review = jobs["ai-sql-review"]
+    review = jobs["llm-sql-review"]
+    assert review["name"] == "LLM SQL Governance Review"
     assert review["if"] == "github.event_name == 'pull_request'"
     assert review["permissions"] == {"contents": "read", "pull-requests": "write"}
     checkout_step = _step_by_name(review["steps"], "Checkout")
     assert checkout_step["with"]["fetch-depth"] == 0
-    assert any(".github/scripts/ai_sql_reviewer.py" in s.get("run", "") for s in review["steps"])
+
+    diff_step = _step_by_name(review["steps"], "Extract SQL and YAML diff")
+    assert diff_step["env"]["BASE_REF"] == "${{ github.base_ref }}"
+    assert "origin/${BASE_REF}...HEAD" in diff_step["run"]
+
+    reviewer_step = _step_by_name(review["steps"], "Run LLM SQL Governance Reviewer")
+    assert reviewer_step["env"]["LLM_PROVIDER"] == "${{ vars.LLM_PROVIDER || 'gemini' }}"
+    assert reviewer_step["env"]["GEMINI_API_KEY"] == "${{ secrets.GEMINI_API_KEY }}"
+    assert reviewer_step["env"]["DEEPSEEK_API_KEY"] == "${{ secrets.DEEPSEEK_API_KEY }}"
+    assert ".github/scripts/llm_sql_reviewer.py" in reviewer_step["run"]
     assert any("gh pr comment" in s.get("run", "") for s in review["steps"])
 
 

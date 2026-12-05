@@ -1,4 +1,4 @@
-name: dbt Slim CI & AI SQL Review
+name: dbt Slim CI & LLM SQL Review
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ on:
       - 'games/registry.yaml'
       - 'AGENTS.md'
       - '.github/workflows/ci_dbt_slim.yml'
-      - '.github/scripts/ai_sql_reviewer.py'
+      - '.github/scripts/llm_sql_reviewer.py'
   workflow_dispatch:
 
 jobs:
@@ -141,8 +141,8 @@ jobs:
             --target ci \
             --exclude resource_type:seed
 
-  ai-sql-review:
-    name: AI SQL Governance Review
+  llm-sql-review:
+    name: LLM SQL Governance Review
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -160,17 +160,21 @@ jobs:
           python-version: '3.11'
           enable-cache: true
 
-      - name: Install AI review dependencies
+      - name: Install LLM review dependencies
         run: uv sync --frozen --only-group agent --no-dev
 
       - name: Extract SQL and YAML diff
-        run: |
-          git diff "origin/${{ github.base_ref }}...HEAD" -- 'dbt_project/**/*.sql' 'dbt_project/**/*.yml' > pr_diff.txt
-
-      - name: Run AI SQL Reviewer
         env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff "origin/${BASE_REF}...HEAD" -- 'dbt_project/**/*.sql' 'dbt_project/**/*.yml' > pr_diff.txt
+
+      - name: Run LLM SQL Governance Reviewer
+        env:
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'gemini' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-        run: uv run --no-sync python .github/scripts/ai_sql_reviewer.py
+        run: uv run --no-sync python .github/scripts/llm_sql_reviewer.py
 
       - name: Post Review Comment to PR
         if: hashFiles('review_comment.md') != ''

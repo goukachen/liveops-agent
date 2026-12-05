@@ -1,0 +1,57 @@
+services:
+  agent-ui:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      GCP_PROJECT_ID: "${GCP_PROJECT_ID:-}"
+      LLM_PROVIDER: "${LLM_PROVIDER:-gemini}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      AI_WORKSPACE_BUCKET: "${AI_WORKSPACE_BUCKET:-}"
+      GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+    volumes:
+      - "${GCLOUD_ADC_DIR:-~/.config/gcloud}:/root/.config/gcloud:ro"
+      - "./local_ai_workspace:/app/local_ai_workspace"
+
+  dbt:
+    image: python:3.11-slim
+    profiles:
+      - dbt
+    working_dir: /workspace
+    environment:
+      GCP_PROJECT_ID: "${GCP_PROJECT_ID:-}"
+      DBT_USER: "${DBT_USER:-local}"
+      DBT_PR_NUMBER: "${DBT_PR_NUMBER:-0}"
+      GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+      UV_PROJECT_ENVIRONMENT: "/opt/dbt-venv"
+      UV_CACHE_DIR: "/root/.cache/uv"
+    volumes:
+      - ".:/workspace"
+      - "${GCLOUD_ADC_DIR:-~/.config/gcloud}:/root/.config/gcloud:ro"
+      - "dbt_venv:/opt/dbt-venv"
+      - "uv_cache:/root/.cache/uv"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        set -eu
+        if [ ! -x /opt/dbt-venv/bin/dbt ]; then
+          python -m pip install --no-cache-dir --quiet uv
+          uv sync --frozen --only-group pipeline --no-dev
+        fi
+        if [ "$${1:-}" = "dbt" ]; then
+          shift
+        fi
+        exec /opt/dbt-venv/bin/dbt "$$@"
+      - dbt-entrypoint
+    command:
+      - parse
+      - --profiles-dir
+      - dbt_project/profiles
+      - --project-dir
+      - dbt_project
+
+volumes:
+  dbt_venv:
+  uv_cache:
