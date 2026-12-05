@@ -1,0 +1,59 @@
+output "gcs_bucket_name" {
+  description = "Name of the versioned GCS raw data lake bucket."
+  value       = module.game_project.gcs_bucket_name
+}
+
+output "gcs_bucket_url" {
+  description = "GCS URI of the raw data lake bucket."
+  value       = module.game_project.gcs_bucket_url
+}
+
+output "ai_workspace_bucket_name" {
+  description = "Name of the GCS AI workspace bucket for agent chat sessions and distilled memories."
+  value       = module.game_project.ai_workspace_bucket_name
+}
+
+output "ai_workspace_bucket_url" {
+  description = "GCS URI of the AI workspace bucket."
+  value       = module.game_project.ai_workspace_bucket_url
+}
+
+output "dbt_artifacts_bucket_name" {
+  description = "Name of the versioned GCS bucket storing dbt production artifacts (e.g., manifest.json)."
+  value       = module.game_project.dbt_artifacts_bucket_name
+}
+
+output "dbt_artifacts_bucket_url" {
+  description = "GCS URI of the dbt artifacts bucket."
+  value       = module.game_project.dbt_artifacts_bucket_url
+}
+
+output "bigquery_dataset_ids" {
+  description = "Map of BigQuery dataset IDs created for raw, staging, and analytics marts layers."
+  value       = module.game_project.bigquery_dataset_ids
+}
+
+output "dbt_runner_service_account_email" {
+  description = "Email of the dbt-runner service account."
+  value       = module.game_project.dbt_runner_service_account_email
+}
+
+output "ai_agent_reader_service_account_email" {
+  description = "Email of the ai-agent-reader service account."
+  value       = module.game_project.ai_agent_reader_service_account_email
+}
+
+output "dbt_ci_service_account_email" {
+  description = "Email of the dbt-ci service account for Slim CI PR validation."
+  value       = module.game_project.dbt_ci_service_account_email
+}
+
+output "wif_pool_name" {
+  description = "Full resource name of the GitHub Actions Workload Identity Pool when enabled."
+  value       = module.game_project.wif_pool_name
+}
+
+output "wif_provider_name" {
+  description = "Full resource name of the GitHub Actions OIDC Workload Identity Provider when enabled."
+  value       = module.game_project.wif_provider_name
+}

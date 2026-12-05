@@ -1,0 +1,6 @@
+# Copy this file to terraform.tfvars (gitignored) or pass TF_VAR_* environment variables.
+# NEVER commit real GCP project IDs or credentials to version control.
+
+project_id        = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
+environment       = "prod"
+github_repository = "goukachen/liveops-agent"
