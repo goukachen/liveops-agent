@@ -121,7 +121,7 @@ def main() -> None:
         )
         sys.exit(1)
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_utc = datetime.datetime.now(datetime.UTC)
     now_jst = now_utc.astimezone(JST)
     ranking_date_jst = now_jst.strftime("%Y-%m-%d")
     ingested_at_utc = now_utc.isoformat()

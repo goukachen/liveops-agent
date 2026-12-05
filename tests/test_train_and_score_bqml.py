@@ -55,7 +55,7 @@ def _extract_accepted_values(tests_cfg: list[Any] | None) -> list[str]:
 
 
 def test_build_churn_training_sql_prevents_leakage_and_excludes_pii() -> None:
-    """Verify rolling time cutoffs, feature completeness, no SELECT *, and no user_id/PII in model output."""
+    """Verify rolling time cutoffs, features, no SELECT *, and no user_id/PII in output."""
     sql = bqml.build_churn_training_sql(
         project_id=DUMMY_PROJECT_ID,
         model_dataset="staging",
@@ -98,7 +98,7 @@ def test_build_churn_training_sql_prevents_leakage_and_excludes_pii() -> None:
 
 
 def test_build_churn_evaluate_and_scoring_sql() -> None:
-    """Verify out-of-time evaluation and ML.EXPLAIN_PREDICT positive-class probability restoration."""
+    """Verify out-of-time evaluation and ML.EXPLAIN_PREDICT positive-class probability."""
     eval_sql = bqml.build_churn_evaluate_sql(
         project_id=DUMMY_PROJECT_ID,
         model_dataset="staging",
@@ -200,8 +200,8 @@ def test_build_arima_training_and_forecast_scoring_sql() -> None:
     assert "greatest(0.0," in forecast_lower
     assert "is_anomaly_below_lower_bound" in forecast_lower
     assert (
-        "concat(cast(metric_date_jst as string), '_', metric_name, '_', record_type) as forecast_record_id"
-        in forecast_lower
+        "concat(cast(metric_date_jst as string), '_', metric_name, '_', record_type) "
+        "as forecast_record_id" in forecast_lower
     )
     assert "current_datetime('Asia/Tokyo') as scored_at_jst" in forecast_sql
 

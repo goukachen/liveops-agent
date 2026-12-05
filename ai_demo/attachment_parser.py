@@ -203,7 +203,8 @@ def parse_attachment(
         preview_rows = data_rows[:MAX_CSV_PREVIEW_ROWS]
         if len(data_rows) > MAX_CSV_PREVIEW_ROWS:
             warnings.append(
-                f"CSV has {len(data_rows)} data rows; preview capped at {MAX_CSV_PREVIEW_ROWS} rows."
+                f"CSV has {len(data_rows)} data rows; "
+                f"preview capped at {MAX_CSV_PREVIEW_ROWS} rows."
             )
 
         lines: list[str] = [

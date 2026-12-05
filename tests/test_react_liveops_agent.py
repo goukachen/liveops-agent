@@ -11,15 +11,14 @@ from google.cloud import bigquery
 
 import ai_demo.react_liveops_agent as react_liveops_agent
 from ai_demo.react_liveops_agent import (
-    LiveOpsToolkit,
     MAX_SQL_QUERIES_PER_REQUEST,
     MAX_TOTAL_BYTES_BILLED,
-    SecurityViolationError,
     TOOL_STOP_ELAPSED_SECONDS,
+    LiveOpsToolkit,
+    SecurityViolationError,
     _ModelTurnOutput,
     run_react_agent,
 )
-
 
 DUMMY_PROJECT_ID = "test-gcp-project"
 DUMMY_GEMINI_KEY = "test-dummy-gemini-key"
@@ -133,7 +132,8 @@ def test_multi_hop_investigation_and_pii_masking(
                             "sql": (
                                 "SELECT user_id, lifetime_value_jpy, churn_risk_level, "
                                 "latest_open_ticket_message "
-                                f"FROM `{DUMMY_PROJECT_ID}.analytics_marts.mart_ai_player_churn_context` "
+                                f"FROM `{DUMMY_PROJECT_ID}.analytics_marts."
+                                "mart_ai_player_churn_context` "
                                 "WHERE churn_risk_level = 'High' LIMIT 10"
                             )
                         },
@@ -232,7 +232,9 @@ def test_run_react_agent_security_violation_never_reenters_llm(
                     "call_id": "bad_sql_1",
                     "name": "execute_readonly_bigquery",
                     "arguments": {
-                        "sql": f"DROP TABLE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`"
+                        "sql": (
+                            f"DROP TABLE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`"
+                        )
                     },
                 }
             ],

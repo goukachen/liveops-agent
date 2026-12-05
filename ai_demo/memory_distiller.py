@@ -50,19 +50,31 @@ def build_distillation_prompt(
     allowed_categories = ", ".join(MEMORY_CATEGORIES)
 
     return f"""You are a rigorous Memory Governance Analyst for the Chrono Quest LiveOps assistant.
-Review the conversation transcript below and extract ONLY durable, cross-session knowledge worth remembering for future conversations.
+Review the conversation transcript below and extract ONLY durable, cross-session knowledge
+worth remembering for future conversations.
 
 ### Allowed Categories (`category`)
-1. `definitions`: Confirmed business metric formulas, JST/currency conventions, table semantics, or domain terminology.
-2. `preferences`: Persistent operator/team reporting style, language, KPI focus, or formatting preferences.
+1. `definitions`: Confirmed business metric formulas, JST/currency conventions, table semantics,
+   or domain terminology.
+2. `preferences`: Persistent operator/team reporting style, language, KPI focus,
+   or formatting preferences.
 3. `workflows`: Repeatable investigation steps, operational SOPs, query patterns, or triage recipes.
-4. `insights`: Verified, structural product/player patterns or recurring root causes backed by concrete session evidence.
+4. `insights`: Verified, structural product/player patterns or recurring root causes backed by
+   concrete session evidence.
 
 ### Strict Anti-Hallucination & Governance Rules
-1. **Durable Knowledge Only**: NEVER store transient daily/weekly metrics or one-off numbers (for example: "昨天营收 31 万日元" / "yesterday's revenue was 310,000 JPY" / "today's DAU was 4,200"). Only distill rules, definitions, workflows, preferences, or structural findings that remain valid across future sessions.
-2. **Replace & Supersede**: Check the Existing Memory Index below. If a newly confirmed fact updates, refines, or contradicts an existing entry, you MUST set `"supersedes_id"` to that existing entry's `memory_id` (e.g. `"mem_..."`); otherwise set `"supersedes_id": null`.
-3. **Verifiable Evidence & Zero PII**: Every candidate MUST include `"evidence"` grounded directly in this transcript. Strictly NEVER include PII (emails, phone numbers, IP addresses, or personal names).
-4. **High Precision**: If no durable knowledge exists in this conversation, return `{{"candidates": []}}`. Never force or fabricate memories.
+1. **Durable Knowledge Only**: NEVER store transient daily/weekly metrics or one-off numbers
+   (for example: "昨天营收 31 万日元" / "yesterday's revenue was 310,000 JPY" /
+   "today's DAU was 4,200"). Only distill rules, definitions, workflows, preferences, or
+   structural findings that remain valid across future sessions.
+2. **Replace & Supersede**: Check the Existing Memory Index below. If a newly confirmed fact
+   updates, refines, or contradicts an existing entry, you MUST set `"supersedes_id"` to that
+   existing entry's `memory_id` (e.g. `"mem_..."`); otherwise set `"supersedes_id": null`.
+3. **Verifiable Evidence & Zero PII**: Every candidate MUST include `"evidence"` grounded directly
+   in this transcript. Strictly NEVER include PII (emails, phone numbers, IP addresses, or
+   personal names).
+4. **High Precision**: If no durable knowledge exists in this conversation,
+   return `{{"candidates": []}}`. Never force or fabricate memories.
 5. **Strict Output Format**: Output ONLY a single JSON object matching this exact schema:
 {{
   "candidates": [

@@ -279,7 +279,8 @@ def _read_uploaded_file_tuple(file_obj: Any) -> tuple[str, bytes, str]:
         return filename, raw_bytes, mime_type
 
     raise ValueError(
-        f"Unsupported attachment object '{type(file_obj).__name__}' for '{filename or '(unnamed)'}'."
+        f"Unsupported attachment object '{type(file_obj).__name__}' "
+        f"for '{filename or '(unnamed)'}'."
     )
 
 
@@ -436,7 +437,7 @@ def _render_chat_history(messages: list[dict[str, Any]]) -> None:
 
 
 def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
-    """Render actor/storage controls, mode/provider selectors, sessions, presets, and memory store."""
+    """Render actor/storage controls, mode/provider, sessions, presets, and memory store."""
     with st.sidebar:
         st.header("Configuration")
 
@@ -1065,7 +1066,8 @@ def main() -> None:
     history_messages = list(current_session.get("messages") or [])
     if not history_messages:
         st.info(
-            "欢迎使用 Chrono Quest 多轮运营分析工作台！可直接提问、点击左侧预设问题，或上传截图 / PDF / CSV / TXT 附件。"
+            "欢迎使用 Chrono Quest 多轮运营分析工作台！"
+            "可直接提问、点击左侧预设问题，或上传截图 / PDF / CSV / TXT 附件。"
         )
     else:
         _render_chat_history(history_messages)

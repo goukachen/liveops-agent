@@ -1,7 +1,0 @@
-google-cloud-bigquery
-google-genai
-openai
-streamlit
-pandas
-google-cloud-storage
-pypdf

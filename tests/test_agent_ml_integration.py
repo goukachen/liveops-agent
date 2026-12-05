@@ -19,10 +19,10 @@ from ai_demo.daily_report_agent import (
     generate_daily_report,
 )
 from ai_demo.react_liveops_agent import (
-    _ModelTurnOutput,
     _build_system_prompt,
     _get_synthesis_deepseek_model,
     _get_synthesis_gemini_model,
+    _ModelTurnOutput,
     _step_deepseek,
     _step_gemini,
     run_react_agent,
@@ -116,7 +116,7 @@ def test_react_system_prompt_includes_ml_tables_and_prediction_separation() -> N
 def test_run_react_agent_multi_hop_ml_forecast_churn_and_kb(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify ReAct multi-hop across mart_ml_kpi_forecast, mart_ml_player_churn_scores, and VIP SOP."""
+    """Verify multi-hop ReAct across mart_ml_kpi_forecast, churn scores, and VIP SOP."""
     forecast_sql = (
         "SELECT forecast_record_id, metric_date_jst, metric_name, record_type, "
         "actual_value, forecast_value, lower_bound_95, upper_bound_95, "
@@ -348,7 +348,7 @@ def test_optional_tiered_synthesis_model_routing(
 def test_run_react_agent_synthesis_model_used_compatibility(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify run_react_agent model_used stays backward-compatible and reflects synthesis routing."""
+    """Verify run_react_agent model_used stays compatible and reflects synthesis routing."""
     bq_client = MagicMock()
 
     def _fake_step_gemini(
@@ -607,7 +607,7 @@ def test_daily_report_main_wires_ml_context_and_billing(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify daily_report_agent.main() calls fetch_ml_predictions, logs billing, and passes ml_context."""
+    """Verify main() calls fetch_ml_predictions, logs billing, and passes ml_context."""
     monkeypatch.setattr(daily_report_agent.bigquery, "Client", lambda **kwargs: MagicMock())
     monkeypatch.setattr(
         daily_report_agent,
@@ -718,7 +718,7 @@ def test_streamlit_app_ml_presets_and_caption() -> None:
 
 
 def test_extract_chat_input_payload_variants() -> None:
-    """Verify _extract_chat_input_payload supports None, str, ChatInputValue, and file-only submits."""
+    """Verify _extract_chat_input_payload supports None, str, ChatInputValue, and files."""
     assert app._extract_chat_input_payload(None) == ("", [])
     assert app._extract_chat_input_payload("  最近7天DAU是多少？  ") == (
         "最近7天DAU是多少？",
@@ -829,7 +829,7 @@ def test_app_session_message_helpers_strip_binary_and_mask_pii(tmp_path: Path) -
 
 
 def test_streamlit_app_chat_memory_and_multimodal_structure() -> None:
-    """Verify app.py integrates st.chat_input(accept_file='multiple'), Memory Store, and distiller."""
+    """Verify app.py integrates st.chat_input(accept_file='multiple'), store, and distiller."""
     app_source = Path(app.__file__).read_text(encoding="utf-8")
 
     assert "st.chat_input" in app_source
@@ -1025,8 +1025,9 @@ def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Verify empty, oversized, unsupported, encrypted PDF, and corrupt uploads fail safely via st.error."""
+    """Verify invalid, oversized, encrypted PDF, and corrupt uploads fail safely via st.error."""
     import io
+
     from pypdf import PdfWriter
 
     from ai_demo.attachment_parser import MAX_ATTACHMENT_BYTES
@@ -1147,7 +1148,7 @@ def test_fast_mode_masks_pii_in_question_with_and_without_attachments(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Verify MODE_FAST masks PII in question before sending to LLM both with and without attachments."""
+    """Verify MODE_FAST masks PII in question before sending to LLM with or without files."""
     from ai_demo.memory_store import WorkspaceStore
 
     # Direct pure-helper checks
@@ -1168,7 +1169,8 @@ def test_fast_mode_masks_pii_in_question_with_and_without_attachments(
     monkeypatch.setattr(app, "get_bq_client", lambda project_id, location: MagicMock())
 
     valid_sql = (
-        f"SELECT metric_date_jst, dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` "
+        "SELECT metric_date_jst, dau "
+        f"FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` "
         "ORDER BY metric_date_jst DESC LIMIT 7"
     )
     captured_sql_questions: list[str] = []

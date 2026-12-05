@@ -1,4 +1,4 @@
-"""Offline pytest unit tests for workspace memory, attachment parser, distiller, and ReAct upgrades."""
+"""Offline unit tests for workspace memory, attachment parser, distiller, and ReAct upgrades."""
 
 from __future__ import annotations
 
@@ -14,9 +14,6 @@ import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-import ai_demo.attachment_parser as attachment_parser
-import ai_demo.memory_distiller as memory_distiller
-import ai_demo.memory_store as memory_store
 import ai_demo.react_liveops_agent as react_liveops_agent
 import ai_demo.text_to_sql_demo as text_to_sql_demo
 from ai_demo.attachment_parser import (
@@ -25,26 +22,22 @@ from ai_demo.attachment_parser import (
     MAX_CSV_PREVIEW_ROWS,
     MAX_PDF_PAGES,
     MAX_TEXT_CHARS,
-    ParsedAttachment,
     parse_attachment,
     parse_attachments,
     to_session_metadata,
 )
 from ai_demo.memory_distiller import (
     DISTILL_CONFIDENCE_THRESHOLD,
-    build_distillation_prompt,
     distill_session_memories,
     parse_and_filter_candidates,
 )
 from ai_demo.memory_store import (
-    DEFAULT_ACTOR_ID,
-    MEMORY_CATEGORIES,
     WorkspaceStore,
 )
 from ai_demo.react_liveops_agent import (
     LiveOpsToolkit,
-    _ModelTurnOutput,
     _build_system_prompt,
+    _ModelTurnOutput,
     run_react_agent,
 )
 
@@ -209,7 +202,7 @@ def test_workspace_store_local_sessions_crud_pii_binary_strip_and_export(
     assert "binary_bytes" not in loaded["attachments"][0]
 
     # Save a second session and verify reverse chronological order
-    s2 = store.save_session(
+    store.save_session(
         "lead_jp",
         {
             "session_id": "sess_custom_002",
@@ -599,7 +592,10 @@ def test_distill_session_memories_masks_conversation_and_calls_llm(
     messages = [
         {
             "role": "user",
-            "content": "Remember to always check open tickets before churn score; email me at lead@example.com.",
+            "content": (
+                "Remember to always check open tickets before churn score; "
+                "email me at lead@example.com."
+            ),
         },
         {
             "role": "assistant",
@@ -658,7 +654,9 @@ def test_toolkit_search_internal_knowledge_merges_repo_and_workspace_memories(
         actor_id="lead_jp",
         category="preferences",
         title="VIP Retention Escalation Custom Note",
-        content="For VIP compensation escalate to duty lead via Slack; never email bob@example.com.",
+        content=(
+            "For VIP compensation escalate to duty lead via Slack; never email bob@example.com."
+        ),
         evidence="Team rule agreed on 2026-12-01.",
         confidence=0.95,
     )
@@ -786,7 +784,8 @@ def test_run_react_agent_history_multimodal_gemini_and_deepseek_graceful_skip(
     assert "[MASKED_EMAIL]" in captured_ds["question"]
     assert "test@example.com" not in captured_ds["question"]
 
-    # Scanned PDF fallback: binary_bytes sent via Part.from_bytes on Gemini and skipped safely on DeepSeek fallback
+    # Scanned PDF fallback: binary_bytes sent via Part.from_bytes on Gemini
+    # and skipped safely on DeepSeek fallback
     scanned_pdf = parse_attachment("scanned_doc.pdf", _build_blank_pdf_bytes(1), "application/pdf")
     fallback_ds_questions: list[str] = []
 

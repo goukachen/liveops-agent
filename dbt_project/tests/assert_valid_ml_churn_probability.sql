@@ -6,6 +6,7 @@ select
     churn_probability,
     model_version
 from {{ source('analytics_marts_ml', 'mart_ml_player_churn_scores') }}
-where churn_probability is null
-   or churn_probability < 0.0
-   or churn_probability > 1.0
+where
+    churn_probability is null
+    or churn_probability < 0.0
+    or churn_probability > 1.0

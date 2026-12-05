@@ -140,7 +140,8 @@ def _analyze_job_rows(rows: list[Any], scope_label: str) -> dict[str, Any]:
         )
     elif total_bytes_billed > DAILY_TOTAL_COST_SPIKE_BYTES:
         alerts.append(
-            f"[Cost Spike] 24h cumulative billed bytes reached {_format_mb(total_bytes_billed)} (> 1 GB)."
+            "[Cost Spike] 24h cumulative billed bytes reached "
+            f"{_format_mb(total_bytes_billed)} (> 1 GB)."
         )
 
     if max_hourly_jobs > HOURLY_BURST_THRESHOLD:
@@ -154,11 +155,15 @@ def _analyze_job_rows(rows: list[Any], scope_label: str) -> dict[str, Any]:
     if not alerts:
         summary = (
             f"BigQuery {scope_label} healthy: {total_jobs} jobs in 24h, "
-            f"total billed {_format_mb(total_bytes_billed)}, max single job {_format_mb(max_single_bytes)}, "
+            f"total billed {_format_mb(total_bytes_billed)}, "
+            f"max single job {_format_mb(max_single_bytes)}, "
             f"peak hourly jobs {max_hourly_jobs}."
         )
     else:
-        summary = f"BigQuery {scope_label} detected {len(alerts)} alert(s) across {total_jobs} jobs in 24h."
+        summary = (
+            f"BigQuery {scope_label} detected {len(alerts)} alert(s) "
+            f"across {total_jobs} jobs in 24h."
+        )
 
     return {
         "status": status,

@@ -24,8 +24,8 @@ from security_guardrails import (  # noqa: E402
 )
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
-    DEFAULT_BQ_LOCATION,
     DEEPSEEK_MODEL,
+    DEFAULT_BQ_LOCATION,
     JST,
     MAX_BYTES_BILLED,
     LLMResult,
@@ -254,7 +254,8 @@ def fetch_ml_predictions(
     except Exception as exc:
         warning = str(exc)
         print(
-            f"[Step A ML Warning] BigQuery ML predictions unavailable, skipping gracefully: {warning}",
+            "[Step A ML Warning] BigQuery ML predictions unavailable, "
+            f"skipping gracefully: {warning}",
             file=sys.stderr,
         )
         return {
@@ -291,10 +292,10 @@ def parse_drilldown_decision(raw_text: str) -> dict[str, Any]:
 
     try:
         parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         obj_match = re.search(r"\{[\s\S]*\}", cleaned)
         if not obj_match:
-            raise ValueError("LLM triage response did not contain a JSON object.")
+            raise ValueError("LLM triage response did not contain a JSON object.") from exc
         parsed = json.loads(obj_match.group(0))
 
     if not isinstance(parsed, dict):
@@ -323,18 +324,23 @@ def run_autonomous_drilldown(
     high_risk_json = _mask_json_for_llm(high_risk_rows)
 
     triage_prompt = f"""You are an autonomous LiveOps Data Analyst Agent for Chrono Quest.
-Inspect the baseline BigQuery metrics below and decide if a single follow-up BigQuery query is needed to uncover root causes (e.g., which platform/country/stage_id/ticket_category drives a DAU/revenue dip, stage fail spike, or High-risk VIP ticket backlog).
+Inspect the baseline BigQuery metrics below and decide if a single follow-up BigQuery query
+is needed to uncover root causes (e.g., which platform/country/stage_id/ticket_category
+drives a DAU/revenue dip, stage fail spike, or High-risk VIP ticket backlog).
 
 ### Rules
 1. Output ONLY a single raw JSON object with keys:
-   {{"needs_drilldown": true/false, "reason": "concise reason", "followup_sql": "BigQuery Standard SQL or empty string"}}
+   {{"needs_drilldown": true/false, "reason": "concise reason",
+   "followup_sql": "BigQuery Standard SQL or empty string"}}
 2. If `needs_drilldown` is true, `followup_sql` MUST:
    - Start with `SELECT` or `WITH` and be strictly read-only.
-   - Query ONLY `` `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary` `` and/or `` `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context` ``.
+   - Query ONLY `` `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary` `` and/or
+     `` `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context` ``.
    - NEVER use `SELECT *` or `table.*`.
    - NEVER use `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`.
    - NEVER select PII (`user_id` only) and include `LIMIT 50` for non-aggregated rows.
-3. If baseline data already explains everything cleanly, set `"needs_drilldown": false` and `"followup_sql": ""`.
+3. If baseline data already explains everything cleanly, set `"needs_drilldown": false` and
+   `"followup_sql": ""`.
 
 ### Governed Marts Metadata (dbt schema.yml)
 ```yaml
@@ -419,7 +425,7 @@ def generate_daily_report(
     market_context: dict[str, Any] | None = None,
     ml_context: dict[str, Any] | None = None,
 ) -> LLMResult:
-    """Step C: Synthesize KPIs, drill-down, market ranking, ML predictions, and SOPs into a daily report."""
+    """Step C: Synthesize KPIs, drill-down, market ranking, ML predictions, and SOPs into report."""
     knowledge_base_md = load_knowledge_base()
     kpi_json = _mask_json_for_llm(kpi_rows)
     high_risk_json = _mask_json_for_llm(high_risk_rows)
@@ -464,20 +470,28 @@ def generate_daily_report(
                 "high_risk_churn_players": ml_context.get("high_risk_churn_players", []),
             }
             ml_section = (
-                "\n\n### ML Forecast & Churn Predictions (mart_ml_kpi_forecast / mart_ml_player_churn_scores)\n"
+                "\n\n### ML Forecast & Churn Predictions "
+                "(mart_ml_kpi_forecast / mart_ml_player_churn_scores)\n"
                 + _mask_json_for_llm(ml_payload)
             )
             ml_structure_section = (
                 "\n5. **ML予測・離脱ドライバー分析 (mart_ml_* 準拠)**: "
-                "Summarize the next 7-day DAU and revenue (JPY) forecast ranges (95% intervals) from `mart_ml_kpi_forecast`, highlight any recent actual days breaching the 95% lower bound (`is_anomaly_below_lower_bound=true`), and detail top high-LTV / high-churn-probability players (`user_id` only, NEVER PII) with their ML top churn drivers (`top_churn_driver_1` / `top_churn_driver_2`) and retention actions grounded in `cs_vip_retention_sop.md`. NEVER invent ML forecasts, intervals, or probabilities."
+                "Summarize the next 7-day DAU and revenue (JPY) forecast ranges "
+                "(95% intervals) from `mart_ml_kpi_forecast`, highlight any recent actual days "
+                "breaching the 95% lower bound (`is_anomaly_below_lower_bound=true`), and detail "
+                "top high-LTV / high-churn-probability players (`user_id` only, NEVER PII) with "
+                "their ML top churn drivers (`top_churn_driver_1` / `top_churn_driver_2`) and "
+                "retention actions grounded in `cs_vip_retention_sop.md`. "
+                "NEVER invent ML forecasts, intervals, or probabilities."
             )
         else:
             raw_warning = str(ml_context.get("warning", "")).strip() or "ML marts unavailable."
             masked_warning, _ = mask_pii_data(raw_warning)
             ml_section = (
                 "\n\n### ML Forecast & Churn Predictions (Skipped — Unavailable)\n"
-                f"- Notice: BigQuery ML predictions were unavailable for this run ({masked_warning}). "
-                "Skip the ML prediction section in this report and NEVER fabricate forecasts, intervals, or churn probabilities."
+                "- Notice: BigQuery ML predictions were unavailable for this run "
+                f"({masked_warning}). Skip the ML prediction section in this report and "
+                "NEVER fabricate forecasts, intervals, or churn probabilities."
             )
 
     drilldown_section = (
@@ -494,19 +508,35 @@ def generate_daily_report(
         freshness_note = (
             "\n\n### Data Freshness Warning (IMPORTANT)\n"
             f"{freshness.get('summary', '')}\n"
-            "Please highlight this potential upstream telemetry gap clearly in your executive summary."
+            "Please highlight this potential upstream telemetry gap clearly "
+            "in your executive summary."
         )
 
     prompt = f"""You are the Senior LiveOps Lead for Chrono Quest (iOS / Android / PC).
-Write today's Daily LiveOps Inspection Report ({report_date_jst}, generated {generated_at_jst}) in polished, natural Japanese (with concise Chinese/English technical terms where helpful, e.g., DAU, ARPPU, SLA, High-risk), ready for leadership and the CS/LiveOps team.
+Write today's Daily LiveOps Inspection Report ({report_date_jst}, generated {generated_at_jst})
+in polished, natural Japanese (with concise Chinese/English technical terms where helpful,
+e.g., DAU, ARPPU, SLA, High-risk), ready for leadership and the CS/LiveOps team.
 
 ### Required Report Structure
-1. **エグゼクティブサマリー / 核心結論**: Summarize DAU, paying users, total revenue (JPY), ARPPU, stage fail ratio, and High-risk open ticket pressure based strictly on the BigQuery data.
-2. **異常検知・深掘り分析 (Autonomous Drill-Down Findings)**: Explain key fluctuations and incorporate Step B drill-down findings (if no drill-down was needed or it was skipped, note that briefly).
-3. **VIP・高離脱リスクCS対応アクション (`cs_vip_retention_sop.md` 準拠)**: List concrete actions for High-risk open tickets (referencing `user_id` only, NEVER PII), explicitly citing the internal `cs_vip_retention_sop.md` SLAs (e.g., VIP >= 10,000 JPY within 2 hours) and compensation caps (300–1,000 Free Chrono Stones).
-4. **市場ベンチマーク・来月ロードマップ連携**: Compare performance against `game_ops_benchmarks.md`, the Japan App Store Top Grossing Games data below (highlighting Top 10, new entries, and rank surges >= +3 ONLY when `has_prev_day_baseline=true`; if cold-start or RSS fallback, explicitly state the Top 20 snapshot or fallback notice without inventing rank deltas), historical lessons from `event_postmortem_limited_gacha.md`, and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md`.{ml_structure_section}
+1. **エグゼクティブサマリー / 核心結論**: Summarize DAU, paying users, total revenue (JPY),
+   ARPPU, stage fail ratio, and High-risk open ticket pressure based strictly on BigQuery data.
+2. **異常検知・深掘り分析 (Autonomous Drill-Down Findings)**: Explain key fluctuations and
+   incorporate Step B drill-down findings (if no drill-down was needed or it was skipped,
+   note that briefly).
+3. **VIP・高離脱リスクCS対応アクション (`cs_vip_retention_sop.md` 準拠)**: List concrete actions
+   for High-risk open tickets (referencing `user_id` only, NEVER PII), explicitly citing
+   the internal `cs_vip_retention_sop.md` SLAs (e.g., VIP >= 10,000 JPY within 2 hours) and
+   compensation caps (300–1,000 Free Chrono Stones).
+4. **市場ベンチマーク・来月ロードマップ連携**: Compare performance against
+   `game_ops_benchmarks.md`, the Japan App Store Top Grossing Games data below
+   (highlighting Top 10, new entries, and rank surges >= +3 ONLY when
+   `has_prev_day_baseline=true`; if cold-start or RSS fallback, explicitly state the Top 20
+   snapshot or fallback notice without inventing rank deltas), historical lessons from
+   `event_postmortem_limited_gacha.md`, and upcoming milestones/KPI targets in
+   `liveops_roadmap_next_month.md`.{ml_structure_section}
 
-Do not invent numbers not present in the BigQuery results, ML predictions, internal documents, or App Store ranking.{freshness_note}
+Do not invent numbers not present in the BigQuery results, ML predictions, internal documents,
+or App Store ranking.{freshness_note}
 
 ### Step A: Recent Daily KPIs (fct_daily_kpi_summary)
 {kpi_json}
@@ -536,8 +566,10 @@ def format_platform_monitoring_section(
     lines = [
         "## プラットフォーム監視・異常検知レポート（Platform Security & Cost Monitoring）",
         "",
-        f"- **Data Freshness Gate (`fct_daily_kpi_summary`)**: `{freshness.get('status', 'UNKNOWN')}` — {freshness.get('summary', '')}",
-        f"- **BigQuery 24h Anomaly Status (`{anomalies.get('scope', 'unknown')}`)**: `{anomalies.get('status', 'UNKNOWN')}` — {anomalies.get('summary', '')}",
+        f"- **Data Freshness Gate (`fct_daily_kpi_summary`)**: "
+        f"`{freshness.get('status', 'UNKNOWN')}` — {freshness.get('summary', '')}",
+        f"- **BigQuery 24h Anomaly Status (`{anomalies.get('scope', 'unknown')}`)**: "
+        f"`{anomalies.get('status', 'UNKNOWN')}` — {anomalies.get('summary', '')}",
     ]
     if metrics:
         total_mb = float(metrics.get("total_bytes_billed_24h", 0)) / (1024 * 1024)
@@ -569,15 +601,20 @@ def build_critical_freshness_report(
     monitoring_section = format_platform_monitoring_section(freshness, anomalies)
     return f"""# [CRITICAL ALERT] Chrono Quest データパイプライン異常検知日報 ({report_date_jst})
 
-> **[CRITICAL] 前置データ鮮度ゲートで異常（`CRITICAL`）を検知したため、ハルシネーション防止のため LLM による運営分析を自動スキップしました。**
+> **[CRITICAL] 前置データ鮮度ゲートで異常（`CRITICAL`）を検知したため、
+> ハルシネーション防止のため LLM による運営分析を自動スキップしました。**
 >
 > - **検知時刻**: {generated_at_jst}
-> - **異常詳細**: {freshness.get("summary", "No data available in fct_daily_kpi_summary.")}
+> - **異常詳細**:
+>   {freshness.get("summary", "No data available in fct_daily_kpi_summary.")}
 
 ## 推奨一次対応（Data Engineering / SRE）
-1. BigQuery データセット `analytics_marts.fct_daily_kpi_summary` のデータ件数・最終更新日時を確認してください。
-2. dbt ELT パイプライン（`dbt seed` / `dbt run` / `dbt test`）および上流 GCS 取り込みジョブの実行ログを確認してください。
-3. データ復旧・品質テスト合格後、手動（`workflow_dispatch`）または再実行にて本巡検エージェントを起動してください。
+1. BigQuery データセット `analytics_marts.fct_daily_kpi_summary` のデータ件数・
+   最終更新日時を確認してください。
+2. dbt ELT パイプライン（`dbt seed` / `dbt run` / `dbt test`）および上流 GCS 取り込みジョブの
+   実行ログを確認してください。
+3. データ復旧・品質テスト合格後、手動（`workflow_dispatch`）または再実行にて
+   本巡検エージェントを起動してください。
 
 {monitoring_section}
 """.strip()
@@ -606,7 +643,8 @@ def save_report(
     if anomalies and anomalies.get("status") == "CRITICAL":
         alert_lines = "\n".join(f"> - {item}" for item in (anomalies.get("alerts") or []))
         top_alert = (
-            "> **[CRITICAL SECURITY / COST ALERT]** 過去24時間の BigQuery 監視で重大な異常を検知しました。\n"
+            "> **[CRITICAL SECURITY / COST ALERT]** "
+            "過去24時間の BigQuery 監視で重大な異常を検知しました。\n"
             f"{alert_lines}\n\n"
         )
 
@@ -636,7 +674,10 @@ def extract_kb_insight(
     masked_report, _ = mask_pii_data(daily_report)
 
     prompt = f"""You are a rigorous Knowledge Governance Analyst for Chrono Quest LiveOps.
-Review today's BigQuery KPI data, autonomous drill-down output, external JP App Store market ranking data, and generated daily report to determine if a genuinely new, reusable business pattern, anomaly postmortem, or market trend should be proposed for the internal knowledge base (`auto_insights_log.md`).
+Review today's BigQuery KPI data, autonomous drill-down output, external JP App Store market
+ranking data, and generated daily report to determine if a genuinely new, reusable business
+pattern, anomaly postmortem, or market trend should be proposed for the internal knowledge base
+(`auto_insights_log.md`).
 
 ### Strict Anti-Hallucination Rules
 1. Output ONLY a single raw JSON object with this exact schema:
@@ -648,11 +689,21 @@ Review today's BigQuery KPI data, autonomous drill-down output, external JP App 
   "evidence_metrics": "Exact verifiable BigQuery metrics cited from the input",
   "insight_markdown": "Concise, objective 2-4 sentence conclusion and future operational guidance"
 }}
-2. `insight_markdown` MUST NOT reference ANY field name, metric value, or timestamp that does not explicitly appear in `evidence_metrics`.
-3. Internal KPI / VIP sample-size gate: if internal DAU in `fct_daily_kpi_summary` is `< 10` (small demo sample) and no major internal incident exists, do NOT propose an internal `anomaly_postmortem` / `kpi_pattern` / `vip_risk` KB update (`"should_update_kb": false`).
-4. External `market_trend` insights: real Apple JP App Store ranking shifts (e.g., multiple core RPG competitors surging `rank_delta >= 3`, or a new title parachuting into Top 5 increasing UA competition) are NOT restricted by internal DAU sample size — ONLY propose `market_trend` when `has_market_baseline` is `true` (`{str(has_market_baseline).lower()}`). If `has_market_baseline` is `false`, NEVER propose `market_trend`.
-5. If today's metrics and market ranking are steady/unremarkable, or freshness is CRITICAL, return `"should_update_kb": false` (`confidence: 0.0`). NEVER force or fabricate an update.
-6. NEVER include any PII (emails, phone numbers, IPs, usernames). Reference `user_id` only if needed.
+2. `insight_markdown` MUST NOT reference ANY field name, metric value, or timestamp that does not
+   explicitly appear in `evidence_metrics`.
+3. Internal KPI / VIP sample-size gate: if internal DAU in `fct_daily_kpi_summary` is `< 10`
+   (small demo sample) and no major internal incident exists, do NOT propose an internal
+   `anomaly_postmortem` / `kpi_pattern` / `vip_risk` KB update (`"should_update_kb": false`).
+4. External `market_trend` insights: real Apple JP App Store ranking shifts (e.g., multiple core
+   RPG competitors surging `rank_delta >= 3`, or a new title parachuting into Top 5 increasing
+   UA competition) are NOT restricted by internal DAU sample size — ONLY propose `market_trend`
+   when `has_market_baseline` is `true` (`{str(has_market_baseline).lower()}`).
+   If `has_market_baseline` is `false`, NEVER propose `market_trend`.
+5. If today's metrics and market ranking are steady/unremarkable, or freshness is CRITICAL,
+   return `"should_update_kb": false` (`confidence: 0.0`).
+   NEVER force or fabricate an update.
+6. NEVER include any PII (emails, phone numbers, IPs, usernames).
+   Reference `user_id` only if needed.
 
 ### BigQuery Baseline KPIs & CS Data
 {masked_kpi}
@@ -767,7 +818,9 @@ def propose_kb_update(
     target_pr_body.parent.mkdir(parents=True, exist_ok=True)
     pr_body_content = f"""## 🤖 LiveOps Agent 知识库自动更新提案 ({report_date_jst})
 
-> 本 PR 由 `ai_demo/daily_report_agent.py` 自动生成，仅追加更新 [auto_insights_log.md](ai_demo/knowledge_base/internal_docs/auto_insights_log.md)，需要人工审核确认后方可合并（Human-in-the-Loop）。
+> 本 PR 由 `ai_demo/daily_report_agent.py` 自动生成，
+> 仅追加更新 [auto_insights_log.md](ai_demo/knowledge_base/internal_docs/auto_insights_log.md)，
+> 需要人工审核确认后方可合并（Human-in-the-Loop）。
 
 ### 1. 洞察元数据
 - **标题**: {title}
@@ -816,7 +869,8 @@ def main() -> None:
     print(f"Chrono Quest - Daily LiveOps Inspection Agent ({report_date_jst})")
     print(
         f"Project: {project_id} | Dataset: {ALLOWED_DATASET} | "
-        f"Primary LLM: {provider} ({primary_model}) | Max Billed: {MAX_BYTES_BILLED // (1024 * 1024)} MB"
+        f"Primary LLM: {provider} ({primary_model}) | "
+        f"Max Billed: {MAX_BYTES_BILLED // (1024 * 1024)} MB"
     )
     print("=" * 64)
 
@@ -857,7 +911,8 @@ def main() -> None:
     schema_yml = load_dbt_metadata()
 
     print(
-        "[Step A] Pulling recent KPIs, High-risk CS tickets, JP App Store market mart, and ML predictions..."
+        "[Step A] Pulling recent KPIs, High-risk CS tickets, "
+        "JP App Store market mart, and ML predictions..."
     )
     kpi_rows, high_risk_rows, step_a_billed = fetch_baseline_data(bq_client, project_id)
     market_ingest_status = os.environ.get("MARKET_INGEST_STATUS", "").strip().lower()
@@ -874,9 +929,11 @@ def main() -> None:
     )
     print(
         f"[Step A] KPI rows: {len(kpi_rows)} | High-risk CS rows: {len(high_risk_rows)} | "
-        f"Market source: {market_context['source']} (baseline={market_context['has_prev_day_baseline']}) | "
+        f"Market source: {market_context['source']} "
+        f"(baseline={market_context['has_prev_day_baseline']}) | "
         f"ML available: {ml_context['available']} "
-        f"(forecast={len(ml_context['kpi_forecast'])}, anomalies={len(ml_context['kpi_anomalies'])}, "
+        f"(forecast={len(ml_context['kpi_forecast'])}, "
+        f"anomalies={len(ml_context['kpi_anomalies'])}, "
         f"churn={len(ml_context['high_risk_churn_players'])}) | "
         f"Bytes billed: {step_a_total_billed:,}"
     )

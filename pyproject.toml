@@ -1,0 +1,43 @@
+[project]
+name = "liveops-agent"
+version = "0.1.0"
+description = "Multi-game cloud-native ELT and generative AI LiveOps data governance platform."
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+agent = [
+    "google-cloud-bigquery",
+    "google-cloud-storage",
+    "google-genai",
+    "openai",
+    "pandas",
+    "pypdf",
+    "pyyaml",
+    "streamlit",
+]
+pipeline = [
+    "dbt-bigquery",
+    "google-cloud-bigquery",
+    "pyyaml",
+    "requests",
+]
+dev = [
+    "pre-commit",
+    "pytest",
+    "ruff",
+    "sqlfluff",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

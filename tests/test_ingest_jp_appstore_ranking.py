@@ -11,7 +11,6 @@ from google.cloud import bigquery
 
 from scripts import ingest_jp_appstore_ranking
 
-
 DUMMY_PROJECT_ID = "test-gcp-project"
 
 

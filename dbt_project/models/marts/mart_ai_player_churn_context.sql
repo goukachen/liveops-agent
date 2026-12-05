@@ -86,14 +86,16 @@ joined as (
         lot.latest_open_ticket_message,
         lot.latest_open_ticket_at_jst,
         case
-            when coalesce(ota.open_ticket_count, 0) > 0
-             and (
-                 coalesce(ev.total_stage_fail_count, 0) > 0
-                 or lot.latest_open_ticket_category = 'bug_report'
-             )
+            when
+                coalesce(ota.open_ticket_count, 0) > 0
+                and (
+                    coalesce(ev.total_stage_fail_count, 0) > 0
+                    or lot.latest_open_ticket_category = 'bug_report'
+                )
                 then 'High'
-            when coalesce(ota.open_ticket_count, 0) > 0
-              or coalesce(ev.total_stage_fail_count, 0) > 0
+            when
+                coalesce(ota.open_ticket_count, 0) > 0
+                or coalesce(ev.total_stage_fail_count, 0) > 0
                 then 'Medium'
             else 'Low'
         end as churn_risk_level

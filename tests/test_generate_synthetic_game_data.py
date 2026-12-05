@@ -239,7 +239,7 @@ def test_cli_bigquery_mode_exits_1_when_project_id_missing(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify --mode bigquery exits with code 1 if neither --project-id nor GCP_PROJECT_ID is set."""
+    """Verify --mode bigquery exits 1 if neither --project-id nor GCP_PROJECT_ID is set."""
     monkeypatch.delenv("GCP_PROJECT_ID", raising=False)
 
     with pytest.raises(SystemExit) as exc_info:

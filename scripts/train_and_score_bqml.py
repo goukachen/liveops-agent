@@ -15,8 +15,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 from google.cloud import bigquery
 
@@ -471,9 +472,11 @@ def build_churn_scoring_sql(
         "            4\n"
         "        ) as churn_probability,\n"
         "        top_feature_attributions[safe_offset(0)].feature as top_churn_driver_1,\n"
-        "        round(top_feature_attributions[safe_offset(0)].attribution, 4) as driver_1_attribution,\n"
+        "        round(top_feature_attributions[safe_offset(0)].attribution, 4) "
+        "as driver_1_attribution,\n"
         "        top_feature_attributions[safe_offset(1)].feature as top_churn_driver_2,\n"
-        "        round(top_feature_attributions[safe_offset(1)].attribution, 4) as driver_2_attribution\n"
+        "        round(top_feature_attributions[safe_offset(1)].attribution, 4) "
+        "as driver_2_attribution\n"
         "    from ml.explain_predict(\n"
         f"        model `{proj}.{model_ds}.{CHURN_MODEL_NAME}`,\n"
         "        (\n"
@@ -562,11 +565,13 @@ def _build_kpi_metric_forecast_ctes(
         f"        '{metric_name}' as metric_name,\n"
         "        'actual' as record_type,\n"
         "        round(cast(metric_value as float64), 2) as actual_value,\n"
-        "        coalesce(round(greatest(0.0, (lower_bound + upper_bound) / 2.0), 2), round(greatest(0.0, cast(metric_value as float64)), 2)) as forecast_value,\n"
+        "        coalesce(round(greatest(0.0, (lower_bound + upper_bound) / 2.0), 2), "
+        "round(greatest(0.0, cast(metric_value as float64)), 2)) as forecast_value,\n"
         "        coalesce(round(greatest(0.0, lower_bound), 2), 0.0) as lower_bound_95,\n"
         "        coalesce(round(greatest(0.0, upper_bound), 2), 0.0) as upper_bound_95,\n"
         "        coalesce(is_anomaly, false) as is_anomaly,\n"
-        "        (coalesce(is_anomaly, false) and coalesce(metric_value < lower_bound, false)) as is_anomaly_below_lower_bound,\n"
+        "        (coalesce(is_anomaly, false) "
+        "and coalesce(metric_value < lower_bound, false)) as is_anomaly_below_lower_bound,\n"
         "        cast(anomaly_probability as float64) as anomaly_probability,\n"
         "        max(date(metric_date_jst)) over () as max_observed_date_jst\n"
         "    from ml.detect_anomalies(\n"
@@ -589,7 +594,8 @@ def _build_kpi_metric_forecast_ctes(
         "        is_anomaly_below_lower_bound,\n"
         "        anomaly_probability\n"
         f"    from {prefix}_anomalies\n"
-        f"    where metric_date_jst > date_sub(max_observed_date_jst, interval {lookback_days} day)\n"
+        "    where metric_date_jst > "
+        f"date_sub(max_observed_date_jst, interval {lookback_days} day)\n"
         ")"
     )
     forecasts_cte = (
@@ -682,7 +688,8 @@ def build_kpi_forecast_scoring_sql(
         "cluster by metric_name, record_type as\n"
         f"with {all_ctes}\n\n"
         "select\n"
-        "    concat(cast(metric_date_jst as string), '_', metric_name, '_', record_type) as forecast_record_id,\n"
+        "    concat(cast(metric_date_jst as string), '_', metric_name, '_', record_type) "
+        "as forecast_record_id,\n"
         "    metric_date_jst,\n"
         "    metric_name,\n"
         "    record_type,\n"
@@ -930,7 +937,8 @@ def run_bqml_pipeline(
     for row in churn_tier_summary:
         print(
             f"        - {row.get('ml_risk_tier')}: {row.get('player_count')} players "
-            f"(avg_prob={row.get('avg_churn_probability')}, total_ltv_jpy={row.get('total_ltv_jpy')})"
+            f"(avg_prob={row.get('avg_churn_probability')}, "
+            f"total_ltv_jpy={row.get('total_ltv_jpy')})"
         )
 
     print(f"      Recent KPI anomalies detected: {len(kpi_anomalies)}")
@@ -1000,7 +1008,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--lookback-days",
         type=int,
         default=DEFAULT_LOOKBACK_DAYS,
-        help=f"Anomaly detection lookback window in days (7..60, default: {DEFAULT_LOOKBACK_DAYS}).",
+        help=(
+            f"Anomaly detection lookback window in days (7..60, default: {DEFAULT_LOOKBACK_DAYS})."
+        ),
     )
     parser.add_argument(
         "--model-version",

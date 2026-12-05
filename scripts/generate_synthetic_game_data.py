@@ -199,7 +199,10 @@ STG12_INCIDENT_MESSAGES = (
     "STG_12のボス戦で必殺技演出の直後にアプリが強制終了します。課金アイテムを使ったのにクリアできません。",
     "STG_12のボス戦Phase2に入ると画面が暗転して必ず落ちます。イベント期間中なので至急修正をお願いします。",
     "STG_12 Boss Phase 2 keeps crashing right after the ultimate animation on my device.",
-    "Game freezes and force-closes during the STG_12 boss encounter even after restarting the client.",
+    (
+        "Game freezes and force-closes during the STG_12 boss encounter "
+        "even after restarting the client."
+    ),
     "STG_12ボス戦で毎回通信エラー後に強制終了になります。周回できず非常に困っています。",
 )
 
@@ -233,7 +236,7 @@ def _sigmoid(x: float) -> float:
 
 
 def _format_utc_iso(dt_jst: datetime.datetime) -> str:
-    return dt_jst.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt_jst.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_end_date(end_date: datetime.date | str | None) -> datetime.date:
@@ -991,7 +994,8 @@ def main(argv: list[str] | None = None) -> None:
     project_id = (args.project_id or os.environ.get("GCP_PROJECT_ID", "")).strip()
     if args.mode == "bigquery" and not project_id:
         print(
-            "Error: --project-id or GCP_PROJECT_ID environment variable is required in 'bigquery' mode.",
+            "Error: --project-id or GCP_PROJECT_ID environment variable "
+            "is required in 'bigquery' mode.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1008,7 +1012,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.mode == "local":
         written = write_tables_to_csv(tables, args.output_dir)
         print(
-            f"[OK] Generated local synthetic CSVs for {meta['start_date_jst']} .. {meta['end_date_jst']} "
+            f"[OK] Generated local synthetic CSVs for "
+            f"{meta['start_date_jst']} .. {meta['end_date_jst']} "
             f"(days={meta['days']}, users={meta['users']}, seed={meta['seed']}, "
             f"gross_revenue_jpy={meta['gross_revenue_jpy']:,.2f}):"
         )
@@ -1026,7 +1031,8 @@ def main(argv: list[str] | None = None) -> None:
             location=args.location,
         )
         print(
-            f"[OK] Loaded synthetic data to BigQuery for {meta['start_date_jst']} .. {meta['end_date_jst']} "
+            f"[OK] Loaded synthetic data to BigQuery for "
+            f"{meta['start_date_jst']} .. {meta['end_date_jst']} "
             f"(days={meta['days']}, users={meta['users']}, seed={meta['seed']}, "
             f"gross_revenue_jpy={meta['gross_revenue_jpy']:,.2f}):"
         )

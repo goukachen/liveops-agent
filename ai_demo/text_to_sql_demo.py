@@ -390,17 +390,23 @@ def generate_sql_with_meta(
 Convert the user's operations question into a single read-only BigQuery Standard SQL query.
 
 ### Strict Rules
-1. Output ONLY raw BigQuery Standard SQL. Do NOT include markdown fences (```), explanations, or comments.
+1. Output ONLY raw BigQuery Standard SQL. Do NOT include markdown fences (```), explanations,
+   or comments.
 2. The query MUST start with `SELECT` or `WITH` and be strictly read-only.
 3. ONLY query tables inside `{project_id}.{ALLOWED_DATASET}` using fully-qualified backticked names:
    - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`
    - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`
    - `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`
 4. NEVER use `SELECT *` or `table.*`. Always list explicit column names (`COUNT(*)` is allowed).
-5. Respect the JST (`Asia/Tokyo`) date/timestamp semantics, currency conversion rules (1 USD = 150 JPY), and business definitions in the schema metadata below.
+5. Respect the JST (`Asia/Tokyo`) date/timestamp semantics, currency conversion rules
+   (1 USD = 150 JPY), and business definitions in the schema metadata below.
 6. Never query or expose PII; only `user_id` is available and permitted.
 7. Add a sensible `LIMIT` (e.g., `LIMIT 50`) when returning row-level player or ticket records.
-8. For relative time ranges such as "last N days", "最近 N 天", or "直近 N 日", NEVER use `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`. Always anchor to the actual latest date present in the table (e.g., `ORDER BY metric_date_jst DESC LIMIT N` or filtering relative to `MAX(metric_date_jst)` via a subquery/CTE) so static demo datasets do not return 0 rows due to date drift.
+8. For relative time ranges such as "last N days", "最近 N 天", or "直近 N 日", NEVER use
+   `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`. Always anchor to the actual latest date present
+   in the table (e.g., `ORDER BY metric_date_jst DESC LIMIT N` or filtering relative to
+   `MAX(metric_date_jst)` via a subquery/CTE) so static demo datasets do not return 0 rows due
+   to date drift.
 
 ### Governed Marts Metadata (dbt schema.yml)
 ```yaml
@@ -570,13 +576,29 @@ def summarize_answer_with_meta(
     prompt = f"""You are a senior LiveOps & Data Analyst for the cross-platform game Chrono Quest.
 Given the user's question, the executed BigQuery SQL, and the query results:
 1. Reply in the EXACT SAME LANGUAGE as the user's question (Chinese, Japanese, or English).
-2. Summarize the core data conclusions clearly and concisely based strictly on the returned rows (if 0 rows were returned, state that clearly and explain possible reasons).
-3. Provide concrete, actionable game operations (LiveOps / CS / product) recommendations grounded in the observed numbers AND proactively grounded in our internal knowledge base documents:
-   - For high-churn-risk players, VIPs, or open CS tickets, apply the exact response SLAs, compensation caps (300-1,000 Free Chrono Stones), and retention actions from `cs_vip_retention_sop.md`.
-   - For revenue, DAU, or ARPPU trends, connect the analysis to historical lessons from `event_postmortem_limited_gacha.md` (e.g., 48h revenue front-loading, Day-4 -18% DAU lull, 3,000 JPY SSR Lucky Bag) and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md` (e.g., maintaining ARPPU >= 5,000 JPY, next-week rerun, mid-month Collab).
-   - Naturally cite the internal source title in your response (e.g., "参考内部《VIP 流失挽留 SOP》(cs_vip_retention_sop.md)…", "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…", or "Per our internal VIP Retention SOP (cs_vip_retention_sop.md)…") so the briefing reads like an experienced internal LiveOps lead.
-4. When the question involves revenue, monetization, ARPPU, LiveOps event performance, or market positioning, naturally compare against today's real-time Japan App Store Top Grossing Games ranking. If the user only asks about micro-level details such as an individual player's CS ticket or bug report, do NOT force-mention the App Store ranking.
-Do not invent numbers that are not present in the query results, internal documents, or market context.{knowledge_section}
+2. Summarize the core data conclusions clearly and concisely based strictly on the returned
+   rows (if 0 rows were returned, state that clearly and explain possible reasons).
+3. Provide concrete, actionable game operations (LiveOps / CS / product) recommendations
+   grounded in the observed numbers AND proactively grounded in our internal knowledge base:
+   - For high-churn-risk players, VIPs, or open CS tickets, apply the exact response SLAs,
+     compensation caps (300-1,000 Free Chrono Stones), and retention actions from
+     `cs_vip_retention_sop.md`.
+   - For revenue, DAU, or ARPPU trends, connect the analysis to historical lessons from
+     `event_postmortem_limited_gacha.md` (e.g., 48h revenue front-loading, Day-4 -18% DAU lull,
+     3,000 JPY SSR Lucky Bag) and upcoming milestones/KPI targets in
+     `liveops_roadmap_next_month.md` (e.g., maintaining ARPPU >= 5,000 JPY, next-week rerun,
+     mid-month Collab).
+   - Naturally cite the internal source title in your response (e.g.,
+     "参考内部《VIP 流失挽留 SOP》(cs_vip_retention_sop.md)…",
+     "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…", or
+     "Per our internal VIP Retention SOP (cs_vip_retention_sop.md)…") so the briefing
+     reads like an experienced internal LiveOps lead.
+4. When the question involves revenue, monetization, ARPPU, LiveOps event performance, or market
+   positioning, naturally compare against today's real-time Japan App Store Top Grossing Games
+   ranking. If the user only asks about micro-level details such as an individual player's CS
+   ticket or bug report, do NOT force-mention the App Store ranking.
+Do not invent numbers that are not present in the query results, internal documents, or market
+context.{knowledge_section}
 
 ### Real-Time Market Context (Apple App Store JP)
 {appstore_ranking_md}
