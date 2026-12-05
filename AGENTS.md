@@ -2,19 +2,34 @@
 
 ## 1. 项目背景与目标
 本项目（`liveops-agent`）为面向多游戏运营（LiveOps）的端到端云原生 ELT 与生成式 AI（受控 ReAct Agent / RAG / Text-to-SQL）数据治理平台，由 v1 单游戏版本 `chrono-quest-data-platform` 演进而来。架构面向日本区（`asia-northeast1`）采用「每游戏独立 GCP 项目」隔离模式，首款接入租户为跨平台手游《Chrono Quest》（`chrono_quest`）。
-- **核心技术栈**: Terraform (GCP), BigQuery, dbt-bigquery, Docker Compose, GitHub Actions
-- **业务目标**: 清洗多源游戏埋点、支付流水与客服工单，实施自动化数据质量门禁（Data Quality Gate），并产出面向 BI 看板与 LLM 流失预警/客诉分析的语义宽表。
+- **核心技术栈**: Terraform (GCP), BigQuery, BigQuery ML, dbt-bigquery, uv (`pyproject.toml` + `uv.lock`), pre-commit (`ruff` / `sqlfluff` / `tflint` / `checkov` / `gitleaks`), Docker Compose, GitHub Actions
+- **业务目标**: 清洗多源游戏埋点、支付流水与客服工单，实施自动化数据质量门禁（Data Quality Gate），并产出面向 BI 看板、BigQuery ML 预测与 LLM 流失预警/客诉分析的语义宽表。
 
 ## 2. 目录结构规范
 - `games/`: 多租户游戏注册与隔离配置目录，包含非敏感游戏注册表 `games/registry.yaml` 与各游戏租户专属配置及知识库占位目录 `games/<game_id>/`（如 `games/chrono_quest/`）。
-- `infra/terraform/`: 管理 GCP 基础设施（GCS Bucket、BigQuery 分层数据集、最小权限 IAM）。
+- `infra/terraform/modules/game_project/`: 可复用的单游戏 GCP 基础设施 Terraform 模块（3 个 GCS Bucket、BigQuery 4 层数据集、最小权限 SA 与 GitHub OIDC WIF）。
+- `infra/terraform/games/<game_id>/`: 各游戏租户独立的 Terraform 根配置目录（如 `infra/terraform/games/chrono_quest/`，使用远端 GCS state backend）。
+- `infra/scripts/`: 基础设施冷启动与运维辅助脚本（如 `bootstrap_state_bucket.sh` / `.ps1`）。
+- `dbt_project/profiles/profiles.yml`: dbt BigQuery 环境隔离配置文件（通过 ADC / OIDC 环境变量驱动 `dev` / `ci` / `prod`）。
 - `dbt_project/seeds/`: 存放原始模拟数据（CSV）。
 - `dbt_project/models/staging/`: 1:1 源表清洗层（前缀 `stg_`），仅做字段重命名、时区转换（统一转为 JST `Asia/Tokyo`）、测试账号过滤与货币汇率换算。
 - `dbt_project/models/intermediate/`: 业务领域聚合层（前缀 `int_`），处理玩家日活、LTV 累计与多表粒度对齐。
-- `dbt_project/models/marts/`: 最终交付层（前缀 `fct_` 面向 BI，`mart_ai_` 面向生成式 AI / RAG）。
-- `dbt_project/tests/`: 自定义单测 SQL（如金额非负校验、时间逻辑校验）。
+- `dbt_project/models/marts/`: 最终交付层（前缀 `fct_` 面向 BI，`mart_ai_` 面向生成式 AI / RAG，`mart_ml_` 面向 BigQuery ML 预测输出）。
+- `dbt_project/tests/`: 自定义单测 SQL（如金额非负校验、时间逻辑校验、排名与概率范围校验）。
+- `ai_demo/`: Streamlit UI、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
+- `scripts/`: 外部市场幂等采集、BigQuery ML 训练打分与 CI 临时数据集清理脚本。
+- `tests/`: 离线 `pytest` 单元测试套件。
+- `docker-compose.yml`: 本地容器化编排配置（`agent-ui` 与按需执行的 `--profile dbt` 服务）。
+- `.github/workflows/`: CI/CD 自动化工作流（静态检查与单测、dbt Slim CI + LLM SQL 治理审查、CI 临时数据集清理、日次自主巡检）。
 
-## 3. 强制数据治理规则 (Data Governance Rules)
+## 3. 环境隔离约定（dev / ci / prod）
+- **`dev`（本地开发）**: 游戏项目内隔离数据集为 `dev_<DBT_USER>_staging` / `dev_<DBT_USER>_analytics_marts`（由 `DBT_USER` 环境变量区分，默认 `local`），身份为开发者本地 ADC（Application Default Credentials），`maximum_bytes_billed` = `5 GB`（`5368709120` 字节）。
+- **`ci`（PR Slim CI）**: 游戏项目内临时数据集为 `ci_pr_<PR号>_staging` / `ci_pr_<PR号>_analytics_marts`（由 `DBT_PR_NUMBER` 环境变量区分），身份为 `dbt-ci` SA（通过 GitHub OIDC WIF 无密钥认证），`maximum_bytes_billed` = `1 GB`（`1073741824` 字节）；PR 关闭即删，并每日定时清理超过 `72h` 的残留数据集。
+- **`prod`（生产环境）**: 游戏项目内生产数据集为 `staging` / `analytics_marts`，身份为 `dbt-runner` SA（通过 GitHub OIDC WIF 无密钥认证）。
+- **`raw` 与 `seeds` 权限边界**: `raw_game_ops` / `raw_market` 只存在于 `prod`；`dev` 和 `ci` 只读 `prod` 的 `raw` 数据，且 `seeds` 仅在 `dev` 或新项目冷启动时按需加载（CI 默认使用 `--exclude resource_type:seed`）。
+- **`generate_schema_name` 路由规则**: `dbt_project/macros/generate_schema_name.sql` 在 `target.name == 'prod'` 时直接使用自定义 schema；其他 target（`dev` / `ci`）统一使用 `<target.schema>_<custom_schema_name>`（未配置自定义 schema 时回退为 `target.schema`）。
+
+## 4. 强制数据治理规则 (Data Governance Rules)
 1. **命名与 SQL 规范**:
    - 全部使用小写蛇形命名法（`snake_case`）；CTE 结构清晰，禁止使用 `SELECT *`（Staging 层源表引入除外）。
    - 时间戳字段统一命名为 `*_at_jst`（转换为 `DATETIME` 或 `TIMESTAMP` 的日本标准时间）。

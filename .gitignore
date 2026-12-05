@@ -17,6 +17,7 @@ terraform.rc
 *.json
 .env
 .env.*
+!.env.example
 
 # dbt artifacts and logs
 target/
