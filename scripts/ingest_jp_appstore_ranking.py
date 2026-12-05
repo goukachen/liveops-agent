@@ -59,9 +59,7 @@ def transform_entries(
     """Map raw Apple RSS JSON entries into BigQuery-ready structured records."""
     rows: list[dict[str, Any]] = []
     for idx, entry in enumerate(entries, start=1):
-        app_id = str(
-            entry.get("id", {}).get("attributes", {}).get("im:id", "")
-        ).strip()
+        app_id = str(entry.get("id", {}).get("attributes", {}).get("im:id", "")).strip()
         app_name = str(entry.get("im:name", {}).get("label", "")).strip()
         publisher = str(entry.get("im:artist", {}).get("label", "")).strip()
         category = str(
@@ -69,9 +67,7 @@ def transform_entries(
         ).strip()
 
         if not app_id or not app_name:
-            raise ValueError(
-                f"Entry #{idx} is missing required 'im:id' or 'im:name' field."
-            )
+            raise ValueError(f"Entry #{idx} is missing required 'im:id' or 'im:name' field.")
 
         rows.append(
             {
@@ -95,9 +91,7 @@ def load_partition_idempotent(
 ) -> str:
     """Load rows into a single YYYYMMDD partition with WRITE_TRUNCATE (no DML)."""
     partition_suffix = ranking_date_jst.replace("-", "")
-    destination = (
-        f"{project_id}.{TARGET_DATASET}.{TARGET_TABLE}${partition_suffix}"
-    )
+    destination = f"{project_id}.{TARGET_DATASET}.{TARGET_TABLE}${partition_suffix}"
     job_config = bigquery.LoadJobConfig(
         schema=TABLE_SCHEMA,
         write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
@@ -127,7 +121,7 @@ def main() -> None:
         )
         sys.exit(1)
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_utc = datetime.datetime.now(datetime.UTC)
     now_jst = now_utc.astimezone(JST)
     ranking_date_jst = now_jst.strftime("%Y-%m-%d")
     ingested_at_utc = now_utc.isoformat()

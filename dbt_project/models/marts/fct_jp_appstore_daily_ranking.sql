@@ -65,8 +65,9 @@ ranked_with_baseline as (
     inner join date_spine as ds
         on curr.ranking_date_jst = ds.ranking_date_jst
     left join staged as prev
-        on curr.app_id = prev.app_id
-        and ds.prev_ranking_date_jst = prev.ranking_date_jst
+        on
+            curr.app_id = prev.app_id
+            and ds.prev_ranking_date_jst = prev.ranking_date_jst
 )
 
 select

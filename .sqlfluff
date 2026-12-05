@@ -1,0 +1,35 @@
+[sqlfluff]
+dialect = bigquery
+templater = jinja
+max_line_length = 120
+# Preserve intentional semantic column ordering (e.g. primary key first, audit timestamps last).
+exclude_rules = ST06
+
+[sqlfluff:indentation]
+tab_space_size = 4
+
+[sqlfluff:rules:capitalisation.keywords]
+capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.identifiers]
+extended_capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.functions]
+extended_capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.literals]
+capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.types]
+extended_capitalisation_policy = lower
+
+[sqlfluff:templater:jinja:context]
+this = "dummy_schema.dummy_table"
+
+[sqlfluff:templater:jinja:macros]
+dbt_ref = {% macro ref(model_name, v=None) %}dummy_schema.{{ model_name }}{% endmacro %}
+dbt_source = {% macro source(source_name, table_name) %}{{ source_name }}.{{ table_name }}{% endmacro %}
+dbt_config = {% macro config() %}{%- set _ = (varargs, kwargs) -%}{% endmacro %}
+dbt_var = {% macro var(variable_name, default='') %}{{ default }}{% endmacro %}
+dbt_env_var = {% macro env_var(variable_name, default='') %}{{ default }}{% endmacro %}
+dbt_is_incremental = {% macro is_incremental() %}false{% endmacro %}

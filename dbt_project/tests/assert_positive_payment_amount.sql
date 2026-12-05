@@ -8,5 +8,6 @@ select
     amount_jpy,
     paid_at_jst
 from {{ ref('stg_payments') }}
-where amount_jpy is null
-   or amount_jpy <= 0
+where
+    amount_jpy is null
+    or amount_jpy <= 0

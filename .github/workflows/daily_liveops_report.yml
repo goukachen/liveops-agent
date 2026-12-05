@@ -18,13 +18,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.11'
+          enable-cache: true
 
       - name: Install ingestion & dbt dependencies
-        run: pip install --no-cache-dir google-cloud-bigquery dbt-bigquery
+        run: uv sync --frozen --only-group pipeline --no-dev
 
       # 使用最小权限写入账号 (dbt-runner) 进行 OIDC 无密钥认证
       - name: Authenticate to Google Cloud (Writer SA)
@@ -36,13 +37,13 @@ jobs:
       - name: Ingest JP App Store Top 20 Ranking
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-        run: python scripts/ingest_jp_appstore_ranking.py
+        run: uv run --no-sync python scripts/ingest_jp_appstore_ranking.py
 
       - name: Run dbt market models
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
         run: |
-          dbt run \
+          uv run --no-sync dbt run \
             --profiles-dir dbt_project/ci_profiles \
             --project-dir dbt_project \
             --select +fct_jp_appstore_daily_ranking
@@ -51,7 +52,7 @@ jobs:
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
         run: |
-          dbt test \
+          uv run --no-sync dbt test \
             --profiles-dir dbt_project/ci_profiles \
             --project-dir dbt_project \
             --select fct_jp_appstore_daily_ranking
@@ -70,13 +71,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.11'
+          enable-cache: true
 
-      - name: Install AI demo dependencies
-        run: pip install --no-cache-dir -r ai_demo/requirements.txt
+      - name: Install AI agent dependencies
+        run: uv sync --frozen --only-group agent --no-dev
 
       # 使用绝对只读账号 (ai-agent-reader) 进行 OIDC 无密钥认证
       - name: Authenticate to Google Cloud (Reader SA)
@@ -92,7 +94,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LLM_PROVIDER: ${{ secrets.LLM_PROVIDER || 'gemini' }}
           MARKET_INGEST_STATUS: ${{ needs.ingest-and-transform-market.result }}
-        run: python ai_demo/daily_report_agent.py
+        run: uv run --no-sync python ai_demo/daily_report_agent.py
 
       - name: Upload Daily Report Artifact
         if: always()

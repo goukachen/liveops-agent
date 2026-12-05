@@ -11,15 +11,14 @@ from google.cloud import bigquery
 
 import ai_demo.react_liveops_agent as react_liveops_agent
 from ai_demo.react_liveops_agent import (
-    LiveOpsToolkit,
     MAX_SQL_QUERIES_PER_REQUEST,
     MAX_TOTAL_BYTES_BILLED,
-    SecurityViolationError,
     TOOL_STOP_ELAPSED_SECONDS,
+    LiveOpsToolkit,
+    SecurityViolationError,
     _ModelTurnOutput,
     run_react_agent,
 )
-
 
 DUMMY_PROJECT_ID = "test-gcp-project"
 DUMMY_GEMINI_KEY = "test-dummy-gemini-key"
@@ -78,8 +77,7 @@ def test_multi_hop_investigation_and_pii_masking(
             "lifetime_value_jpy": 185000,
             "churn_risk_level": "High",
             "latest_open_ticket_message": (
-                "Billing failed; contact alice@example.com from 192.168.1.10 "
-                "or call 090-1234-5678."
+                "Billing failed; contact alice@example.com from 192.168.1.10 or call 090-1234-5678."
             ),
         }
     ]
@@ -134,7 +132,8 @@ def test_multi_hop_investigation_and_pii_masking(
                             "sql": (
                                 "SELECT user_id, lifetime_value_jpy, churn_risk_level, "
                                 "latest_open_ticket_message "
-                                f"FROM `{DUMMY_PROJECT_ID}.analytics_marts.mart_ai_player_churn_context` "
+                                f"FROM `{DUMMY_PROJECT_ID}.analytics_marts."
+                                "mart_ai_player_churn_context` "
                                 "WHERE churn_risk_level = 'High' LIMIT 10"
                             )
                         },
@@ -233,7 +232,9 @@ def test_run_react_agent_security_violation_never_reenters_llm(
                     "call_id": "bad_sql_1",
                     "name": "execute_readonly_bigquery",
                     "arguments": {
-                        "sql": f"DROP TABLE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`"
+                        "sql": (
+                            f"DROP TABLE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`"
+                        )
                     },
                 }
             ],
@@ -444,8 +445,7 @@ def test_cumulative_bytes_budget_and_10mb_minimum_floor() -> None:
     bq_client.query.side_effect = _query_side_effect
     toolkit = LiveOpsToolkit(bq_client=bq_client, project_id=DUMMY_PROJECT_ID)
     valid_sql = (
-        "SELECT dau "
-        f"FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
+        f"SELECT dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
     )
 
     res1 = json.loads(toolkit.execute_readonly_bigquery(valid_sql))
@@ -472,8 +472,7 @@ def test_max_sql_queries_per_request_cap() -> None:
     )
     toolkit = LiveOpsToolkit(bq_client=bq_client, project_id=DUMMY_PROJECT_ID)
     valid_sql = (
-        "SELECT dau "
-        f"FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
+        f"SELECT dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
     )
 
     for _ in range(MAX_SQL_QUERIES_PER_REQUEST):
@@ -483,7 +482,9 @@ def test_max_sql_queries_per_request_cap() -> None:
     blocked = toolkit.execute_readonly_bigquery(valid_sql)
 
     assert bq_client.query.call_count == 3
-    assert blocked.startswith(f"Budget Error: Maximum SQL query limit ({MAX_SQL_QUERIES_PER_REQUEST})")
+    assert blocked.startswith(
+        f"Budget Error: Maximum SQL query limit ({MAX_SQL_QUERIES_PER_REQUEST})"
+    )
 
 
 def test_elapsed_time_soft_limit_stops_tools_and_forces_final_synthesis(

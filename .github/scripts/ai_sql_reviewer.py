@@ -10,7 +10,8 @@ from openai import OpenAI
 def build_review_prompt(agents_md: str, diff_content: str) -> str:
     """Build the governance review prompt from AGENTS.md and the PR SQL/YAML diff."""
     return f"""
-你是一位资深 Google Cloud 数据架构师。请严格对照以下项目治理规范（AGENTS.md），审查本次 Pull Request 中的 dbt SQL/YAML 变更。
+你是一位资深 Google Cloud 数据架构师。请严格对照以下项目治理规范（AGENTS.md），
+审查本次 Pull Request 中的 dbt SQL/YAML 变更。
 
 ### 项目治理规范 (AGENTS.md)
 {agents_md}

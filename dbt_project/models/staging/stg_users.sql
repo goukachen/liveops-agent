@@ -24,8 +24,9 @@ cleaned as (
         coalesce(is_test_account, false) as is_test_account,
         datetime(created_at_utc, 'Asia/Tokyo') as created_at_jst
     from source
-    where coalesce(is_test_account, false) = false
-      and trim(platform) in ('iOS', 'Android', 'PC')
+    where
+        coalesce(is_test_account, false) = false
+        and trim(platform) in ('iOS', 'Android', 'PC')
 )
 
 select

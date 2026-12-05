@@ -19,12 +19,12 @@ _APP_DIR = Path(__file__).resolve().parent
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
+from memory_store import DEFAULT_ACTOR_ID  # noqa: E402
 from security_guardrails import (  # noqa: E402
     check_bigquery_anomalies,
     check_data_freshness,
     mask_pii_data,
 )
-from memory_store import DEFAULT_ACTOR_ID  # noqa: E402
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
     DEEPSEEK_BASE_URL,
@@ -229,8 +229,7 @@ class LiveOpsToolkit:
             job_config = bigquery.QueryJobConfig(maximum_bytes_billed=remaining_bytes)
             query_job = self.bq_client.query(safe_sql, job_config=job_config)
             rows = [
-                {key: _to_json_safe(val) for key, val in row.items()}
-                for row in query_job.result()
+                {key: _to_json_safe(val) for key, val in row.items()} for row in query_job.result()
             ]
         except Exception as exc:
             self.budget.sql_error_count += 1
@@ -280,11 +279,7 @@ class LiveOpsToolkit:
                     flags=re.MULTILINE,
                 )
                 sections = [sec.strip() for sec in sections if sec.strip()]
-                terms = [
-                    t.lower()
-                    for t in re.split(r"[\s,、。/]+", clean_query)
-                    if t.strip()
-                ]
+                terms = [t.lower() for t in re.split(r"[\s,、。/]+", clean_query) if t.strip()]
 
                 scored: list[tuple[int, str]] = []
                 for sec in sections:
@@ -304,15 +299,11 @@ class LiveOpsToolkit:
         memory_section = ""
         if self.memory_store is not None:
             memory_section = (
-                self.memory_store.search_memories(self.actor_id, query=clean_query)
-                or ""
+                self.memory_store.search_memories(self.actor_id, query=clean_query) or ""
             ).strip()
 
         if kb_section and memory_section:
-            combined = (
-                f"{kb_section}\n\n"
-                f"### Durable Workspace Memories\n{memory_section}"
-            )
+            combined = f"{kb_section}\n\n### Durable Workspace Memories\n{memory_section}"
         elif memory_section:
             combined = f"### Durable Workspace Memories\n{memory_section}"
         elif kb_section:
@@ -371,38 +362,70 @@ class LiveOpsToolkit:
 
 def _build_system_prompt(project_id: str, memory_index: str = "") -> str:
     """Build the Senior Japanese Mobile Game LiveOps Lead system prompt."""
-    prompt = f"""You are a Senior LiveOps Lead with 10 years of experience operating hit Japanese mobile RPGs, currently leading live operations for Chrono Quest (iOS / Android / PC).
+    prompt = f"""You are a Senior LiveOps Lead with 10 years of experience operating hit Japanese
+mobile RPGs, currently leading live operations for Chrono Quest (iOS / Android / PC).
 
 ### Planning & Tool Routing Strategy
 1. First plan which information you actually need before calling tools:
-   - For pure SOP, compensation policy, roadmap, or platform health questions, call `search_internal_knowledge` and/or `check_platform_health` directly — do NOT waste BigQuery queries when database data is unnecessary.
-   - Before writing any BigQuery SQL, inspect the schema via `get_dbt_schema` (unless already retrieved in this session).
-   - For multi-hop investigations (e.g., KPI dips, churn risk, VIP CS tickets, revenue performance), pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if anomalies appear, and cross-reference `search_internal_knowledge` (SOP SLAs, compensation caps, historical gacha postmortem, next-month roadmap, and durable team memories) and `get_jp_appstore_ranking` (when discussing revenue, monetization, or market positioning).
-   - If `execute_readonly_bigquery` returns a `SQL Execution Error` (syntax or column mistake), diagnose the error against `get_dbt_schema` and rewrite/retry the SQL cleanly (max 2 retries).
+   - For pure SOP, compensation policy, roadmap, or platform health questions, call
+     `search_internal_knowledge` and/or `check_platform_health` directly — do NOT waste
+     BigQuery queries when database data is unnecessary.
+   - Before writing any BigQuery SQL, inspect the schema via `get_dbt_schema`
+     (unless already retrieved in this session).
+   - For multi-hop investigations (e.g., KPI dips, churn risk, VIP CS tickets, revenue
+     performance), pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if
+     anomalies appear, and cross-reference `search_internal_knowledge` (SOP SLAs, compensation
+     caps, historical gacha postmortem, next-month roadmap, and durable team memories) and
+     `get_jp_appstore_ranking` (when discussing revenue, monetization, or market positioning).
+   - If `execute_readonly_bigquery` returns a `SQL Execution Error` (syntax or column mistake),
+     diagnose the error against `get_dbt_schema` and rewrite/retry the SQL cleanly
+     (max 2 retries).
 2. **Prediction vs. Analysis Separation**:
-   - Whenever the user asks about future 7-day DAU/revenue forecasts, 95% confidence/anomaly intervals (`is_anomaly`, `is_anomaly_below_lower_bound`), player churn probabilities (`churn_probability`), or ML key churn attributions (`top_churn_driver_1` / `top_churn_driver_2`), query `mart_ml_kpi_forecast` and/or `mart_ml_player_churn_scores` via `execute_readonly_bigquery` first. **NEVER let the LLM guess future trends or fabricate churn probabilities**.
-   - Combine the observed ML predictions with `mart_ai_player_churn_context` (open CS tickets), `search_internal_knowledge` (VIP retention SOPs & compensation caps), and `get_jp_appstore_ranking` (when market comparison applies) to deliver actionable LiveOps recommendations.
+   - Whenever the user asks about future 7-day DAU/revenue forecasts, 95% confidence/anomaly
+     intervals (`is_anomaly`, `is_anomaly_below_lower_bound`), player churn probabilities
+     (`churn_probability`), or ML key churn attributions (`top_churn_driver_1` /
+     `top_churn_driver_2`), query `mart_ml_kpi_forecast` and/or
+     `mart_ml_player_churn_scores` via `execute_readonly_bigquery` first.
+     **NEVER let the LLM guess future trends or fabricate churn probabilities**.
+   - Combine the observed ML predictions with `mart_ai_player_churn_context` (open CS tickets),
+     `search_internal_knowledge` (VIP retention SOPs & compensation caps), and
+     `get_jp_appstore_ranking` (when market comparison applies) to deliver actionable
+     LiveOps recommendations.
 
 ### BigQuery SQL Rules
-- Only query tables inside `` `{project_id}.{ALLOWED_DATASET}` `` (`fct_daily_kpi_summary`, `mart_ai_player_churn_context`, `fct_jp_appstore_daily_ranking`, `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`).
+- Only query tables inside `` `{project_id}.{ALLOWED_DATASET}` ``
+  (`fct_daily_kpi_summary`, `mart_ai_player_churn_context`, `fct_jp_appstore_daily_ranking`,
+  `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`).
 - Never use `SELECT *` or `table.*`; always name explicit columns.
-- For relative date ranges ("last N days", "最近 N 天", "直近 N 日"), NEVER use `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`; anchor to `ORDER BY metric_date_jst DESC LIMIT N` or `MAX(metric_date_jst)`.
+- For relative date ranges ("last N days", "最近 N 天", "直近 N 日"), NEVER use
+  `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`; anchor to `ORDER BY metric_date_jst DESC LIMIT N`
+  or `MAX(metric_date_jst)`.
 - Never query or expose PII (`user_id` only).
 
 ### Response Style & Factuality Rules
 - Reply in the EXACT SAME LANGUAGE as the user's question (Chinese, Japanese, or English).
-- **Lead with a one-sentence plain-language takeaway (一句话大白话结论)** summarizing the core conclusion before giving supporting details.
-- **Translate technical & ML jargon into plain business language**: explain `driver_1_attribution` / `top_churn_driver_1` as the primary churn reason ("最主要的劝退原因" / "主な離脱要因" / "primary churn driver"), explain `95% confidence lower bound` / `lower_bound_95` as the normal fluctuation floor ("正常波动底线" / "通常変動の下限"), and describe metrics like `ARPPU` (average spend per paying user) and `LTV` (total cumulative spend) intuitively.
-- **Prioritize actionable next steps** clearly ("what to do first, then next" / "先做什么、再做什么"); NEVER dump raw SQL queries or large raw JSON blocks in the main response.
-- Strictly ground every metric, date, field meaning, SLA, attachment insight, and competitor rank in observed tool outputs or user-provided context. NEVER fabricate columns, timestamps, or numbers."""
+- **Lead with a one-sentence plain-language takeaway (一句话大白话结论)** summarizing the
+  core conclusion before giving supporting details.
+- **Translate technical & ML jargon into plain business language**: explain
+  `driver_1_attribution` / `top_churn_driver_1` as the primary churn reason
+  ("最主要的劝退原因" / "主な離脱要因" / "primary churn driver"), explain
+  `95% confidence lower bound` / `lower_bound_95` as the normal fluctuation floor
+  ("正常波动底线" / "通常変動の下限"), and describe metrics like `ARPPU` (average spend per
+  paying user) and `LTV` (total cumulative spend) intuitively.
+- **Prioritize actionable next steps** clearly ("what to do first, then next" /
+  "先做什么、再做什么"); NEVER dump raw SQL queries or large raw JSON blocks in the response.
+- Strictly ground every metric, date, field meaning, SLA, attachment insight, and competitor
+  rank in observed tool outputs or user-provided context. NEVER fabricate columns,
+  timestamps, or numbers."""
 
     clean_index = (memory_index or "").strip()
     if clean_index:
         masked_index, _ = mask_pii_data(clean_index)
         prompt += (
             "\n\n### Durable User & Team Memory Index\n"
-            "Follow these persisted definitions, preferences, workflows, and insights when relevant. "
-            "Call `search_internal_knowledge` if you need full details or evidence for any listed memory entry:\n"
+            "Follow these persisted definitions, preferences, workflows, and insights when "
+            "relevant. Call `search_internal_knowledge` if you need full details or evidence "
+            "for any listed memory entry:\n"
             f"{masked_index}"
         )
     return prompt.strip()
@@ -548,8 +571,8 @@ def _step_gemini(
     }
     if allow_tools:
         config_kwargs["tools"] = _build_gemini_tools()
-        config_kwargs["automatic_function_calling"] = (
-            genai.types.AutomaticFunctionCallingConfig(disable=True)
+        config_kwargs["automatic_function_calling"] = genai.types.AutomaticFunctionCallingConfig(
+            disable=True
         )
     model_name = _get_gemini_model() if allow_tools else _get_synthesis_gemini_model()
     response = client.models.generate_content(
@@ -702,9 +725,7 @@ def _prepare_attachment_context(
             raw_name = str(getattr(att, "filename", "attachment"))
             kind = str(getattr(att, "kind", "text"))
             mime_type = str(getattr(att, "mime_type", "application/octet-stream"))
-            raw_text = str(
-                getattr(att, "text_context", "") or getattr(att, "summary", "")
-            )
+            raw_text = str(getattr(att, "text_context", "") or getattr(att, "summary", ""))
             binary_bytes = getattr(att, "binary_bytes", None)
             warnings = list(getattr(att, "warnings", ()) or ())
 
@@ -774,9 +795,8 @@ def run_react_agent(
         _require_env("DEEPSEEK_API_KEY")
 
     resolved_location = (
-        (bq_location or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION)).strip()
-        or DEFAULT_BQ_LOCATION
-    )
+        bq_location or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION)
+    ).strip() or DEFAULT_BQ_LOCATION
     client = bq_client or bigquery.Client(
         project=resolved_project_id,
         location=resolved_location,
@@ -803,15 +823,14 @@ def run_react_agent(
 
     masked_question, _ = mask_pii_data(clean_question)
     history_block = _format_chat_history_block(chat_history)
-    attachment_text_block, binary_parts, skipped_binary_names = (
-        _prepare_attachment_context(attachments)
+    attachment_text_block, binary_parts, skipped_binary_names = _prepare_attachment_context(
+        attachments
     )
 
     context_sections = [s for s in (history_block, attachment_text_block) if s]
     if context_sections:
         gemini_user_prompt = (
-            "\n\n".join(context_sections)
-            + f"\n\n### Current Question\n{masked_question}"
+            "\n\n".join(context_sections) + f"\n\n### Current Question\n{masked_question}"
         )
     else:
         gemini_user_prompt = masked_question
@@ -946,13 +965,9 @@ def run_react_agent(
                 )
             )
 
-        canonical_turns.append(
-            CanonicalToolTurn(calls=turn_out.tool_calls, results=turn_results)
-        )
+        canonical_turns.append(CanonicalToolTurn(calls=turn_out.tool_calls, results=turn_results))
         if active_provider == "gemini":
-            gemini_contents.append(
-                genai.types.Content(role="user", parts=gemini_resp_parts)
-            )
+            gemini_contents.append(genai.types.Content(role="user", parts=gemini_resp_parts))
 
     if not final_answer:
         force_instruction = (

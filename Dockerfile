@@ -5,8 +5,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY ai_demo/requirements.txt ./ai_demo/requirements.txt
-RUN pip install --no-cache-dir -r ai_demo/requirements.txt
+COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /uvx /usr/local/bin/
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --only-group agent --no-install-project --no-dev
+
+ENV PATH="/app/.venv/bin:$PATH"
 
 COPY ai_demo/ ./ai_demo/
 COPY dbt_project/models/marts/schema.yml ./dbt_project/models/marts/schema.yml

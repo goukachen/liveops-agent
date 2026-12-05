@@ -199,7 +199,10 @@ STG12_INCIDENT_MESSAGES = (
     "STG_12のボス戦で必殺技演出の直後にアプリが強制終了します。課金アイテムを使ったのにクリアできません。",
     "STG_12のボス戦Phase2に入ると画面が暗転して必ず落ちます。イベント期間中なので至急修正をお願いします。",
     "STG_12 Boss Phase 2 keeps crashing right after the ultimate animation on my device.",
-    "Game freezes and force-closes during the STG_12 boss encounter even after restarting the client.",
+    (
+        "Game freezes and force-closes during the STG_12 boss encounter "
+        "even after restarting the client."
+    ),
     "STG_12ボス戦で毎回通信エラー後に強制終了になります。周回できず非常に困っています。",
 )
 
@@ -233,7 +236,7 @@ def _sigmoid(x: float) -> float:
 
 
 def _format_utc_iso(dt_jst: datetime.datetime) -> str:
-    return dt_jst.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt_jst.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_end_date(end_date: datetime.date | str | None) -> datetime.date:
@@ -385,10 +388,7 @@ def generate_synthetic_game_data(
     n_minnow = max(4, round(n_valid_users * SEGMENT_WEIGHTS[2]))
     n_f2p = max(1, n_valid_users - n_whale - n_dolphin - n_minnow)
     valid_segments = (
-        ["Whale"] * n_whale
-        + ["Dolphin"] * n_dolphin
-        + ["Minnow"] * n_minnow
-        + ["F2P"] * n_f2p
+        ["Whale"] * n_whale + ["Dolphin"] * n_dolphin + ["Minnow"] * n_minnow + ["F2P"] * n_f2p
     )
     rng.shuffle(valid_segments)
 
@@ -564,9 +564,7 @@ def generate_synthetic_game_data(
             )
 
     # Simulate day-by-day gameplay for valid non-test players
-    valid_players = [
-        p for p in players if not p.is_test_account and p.platform in VALID_PLATFORMS
-    ]
+    valid_players = [p for p in players if not p.is_test_account and p.platform in VALID_PLATFORMS]
 
     for day_idx in range(days):
         day_date = start_date + datetime.timedelta(days=day_idx)
@@ -616,14 +614,20 @@ def generate_synthetic_game_data(
                 _emit_event(player.user_id, "login", None, 0, login_dt)
 
                 # Stage gameplay session
-                n_stages = rng.randint(2, 4) if player.segment in ("Whale", "Dolphin") else rng.randint(1, 3)
+                n_stages = (
+                    rng.randint(2, 4)
+                    if player.segment in ("Whale", "Dolphin")
+                    else rng.randint(1, 3)
+                )
                 cursor_dt = login_dt
                 last_stage_id = STAGE_IDS[player.current_stage_idx]
 
                 for _ in range(n_stages):
                     cursor_dt = min(
                         cursor_dt + datetime.timedelta(minutes=rng.randint(3, 14)),
-                        datetime.datetime(day_date.year, day_date.month, day_date.day, 23, 55, tzinfo=JST),
+                        datetime.datetime(
+                            day_date.year, day_date.month, day_date.day, 23, 55, tzinfo=JST
+                        ),
                     )
                     stage_id = STAGE_IDS[player.current_stage_idx]
                     last_stage_id = stage_id
@@ -656,7 +660,11 @@ def generate_synthetic_game_data(
                         buy_prob *= 0.45
                     buy_prob = min(0.88, buy_prob)
                     if rng.random() < buy_prob:
-                        n_tx = 2 if (player.segment == "Whale" and is_gacha_day and rng.random() < 0.35) else 1
+                        n_tx = (
+                            2
+                            if (player.segment == "Whale" and is_gacha_day and rng.random() < 0.35)
+                            else 1
+                        )
                         items_pool, item_weights = SEGMENT_ITEMS[player.segment]
                         for tx_offset in range(n_tx):
                             item_name = rng.choices(items_pool, weights=item_weights, k=1)[0]
@@ -665,7 +673,9 @@ def generate_synthetic_game_data(
                             amount_str = jpy_amt if currency == "JPY" else usd_amt
                             pay_dt = min(
                                 login_dt + datetime.timedelta(minutes=6 + tx_offset * 12),
-                                datetime.datetime(day_date.year, day_date.month, day_date.day, 23, 56, tzinfo=JST),
+                                datetime.datetime(
+                                    day_date.year, day_date.month, day_date.day, 23, 56, tzinfo=JST
+                                ),
                             )
                             _emit_payment(player, item_name, amount_str, currency, pay_dt)
                             purchased_item = item_name
@@ -691,10 +701,15 @@ def generate_synthetic_game_data(
                     )
                     ticket_dt = min(
                         cursor_dt + datetime.timedelta(minutes=rng.randint(4, 20)),
-                        datetime.datetime(day_date.year, day_date.month, day_date.day, 23, 58, tzinfo=JST),
+                        datetime.datetime(
+                            day_date.year, day_date.month, day_date.day, 23, 58, tzinfo=JST
+                        ),
                     )
                     _emit_ticket(player.user_id, ticket_cat, status, msg, ticket_dt)
-                    if ticket_cat in ("bug_report", "billing") and status in ("open", "in_progress"):
+                    if ticket_cat in ("bug_report", "billing") and status in (
+                        "open",
+                        "in_progress",
+                    ):
                         player.unresolved_friction_tickets += 1
             else:
                 player.consecutive_missed_days += 1
@@ -780,7 +795,9 @@ def generate_synthetic_game_data(
             tzinfo=JST,
         )
         for orig in refund_samples:
-            orig_dt = datetime.datetime.fromisoformat(orig["paid_at_utc"].replace("Z", "+00:00")).astimezone(JST)
+            orig_dt = datetime.datetime.fromisoformat(
+                orig["paid_at_utc"].replace("Z", "+00:00")
+            ).astimezone(JST)
             refund_dt = min(orig_dt + datetime.timedelta(minutes=rng.randint(15, 180)), end_cap_jst)
             raw_payments.append(
                 {
@@ -977,7 +994,8 @@ def main(argv: list[str] | None = None) -> None:
     project_id = (args.project_id or os.environ.get("GCP_PROJECT_ID", "")).strip()
     if args.mode == "bigquery" and not project_id:
         print(
-            "Error: --project-id or GCP_PROJECT_ID environment variable is required in 'bigquery' mode.",
+            "Error: --project-id or GCP_PROJECT_ID environment variable "
+            "is required in 'bigquery' mode.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -994,7 +1012,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.mode == "local":
         written = write_tables_to_csv(tables, args.output_dir)
         print(
-            f"[OK] Generated local synthetic CSVs for {meta['start_date_jst']} .. {meta['end_date_jst']} "
+            f"[OK] Generated local synthetic CSVs for "
+            f"{meta['start_date_jst']} .. {meta['end_date_jst']} "
             f"(days={meta['days']}, users={meta['users']}, seed={meta['seed']}, "
             f"gross_revenue_jpy={meta['gross_revenue_jpy']:,.2f}):"
         )
@@ -1012,7 +1031,8 @@ def main(argv: list[str] | None = None) -> None:
             location=args.location,
         )
         print(
-            f"[OK] Loaded synthetic data to BigQuery for {meta['start_date_jst']} .. {meta['end_date_jst']} "
+            f"[OK] Loaded synthetic data to BigQuery for "
+            f"{meta['start_date_jst']} .. {meta['end_date_jst']} "
             f"(days={meta['days']}, users={meta['users']}, seed={meta['seed']}, "
             f"gross_revenue_jpy={meta['gross_revenue_jpy']:,.2f}):"
         )

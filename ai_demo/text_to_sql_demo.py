@@ -49,11 +49,7 @@ APPSTORE_FALLBACK_MESSAGE = (
 )
 _APPSTORE_RANKING_CACHE: dict[int, tuple[float, str]] = {}
 MARTS_SCHEMA_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "dbt_project"
-    / "models"
-    / "marts"
-    / "schema.yml"
+    Path(__file__).resolve().parent.parent / "dbt_project" / "models" / "marts" / "schema.yml"
 )
 
 FORBIDDEN_SQL_KEYWORDS = (
@@ -87,13 +83,9 @@ _FORBIDDEN_KEYWORD_RE = re.compile(
     rf"\b(?:{'|'.join(FORBIDDEN_SQL_KEYWORDS)})\b",
     re.IGNORECASE,
 )
-_SELECT_STAR_RE = re.compile(
-    r"(?i)\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?(?:`?[A-Za-z_][\w]*`?\.)?\*"
-)
+_SELECT_STAR_RE = re.compile(r"(?i)\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?(?:`?[A-Za-z_][\w]*`?\.)?\*")
 _COMMA_STAR_RE = re.compile(r"(?i),\s*(?:`?[A-Za-z_][\w]*`?\.)?\*")
-_CTE_NAME_RE = re.compile(
-    r"(?i)(?:\bWITH\b|,)\s*`?([A-Za-z_][\w]*)`?\s+AS\s*\("
-)
+_CTE_NAME_RE = re.compile(r"(?i)(?:\bWITH\b|,)\s*`?([A-Za-z_][\w]*)`?\s+AS\s*\(")
 _TABLE_REF_PART = r"(?:`[^`]+`|[A-Za-z_][\w-]*)"
 _FROM_JOIN_TARGET_RE = re.compile(
     rf"(?i)\b(?:FROM|JOIN)\s+(?!\()(?!(?:UNNEST)\s*\()({_TABLE_REF_PART}(?:\s*\.\s*{_TABLE_REF_PART})*)"
@@ -104,14 +96,10 @@ _VALID_IDENT_RE = re.compile(r"^[A-Za-z_][\w-]*$")
 def load_marts_metadata() -> str:
     """Load the bilingual marts schema.yml metadata as prompt context."""
     if not MARTS_SCHEMA_PATH.is_file():
-        raise FileNotFoundError(
-            f"Marts schema metadata file not found: {MARTS_SCHEMA_PATH}"
-        )
+        raise FileNotFoundError(f"Marts schema metadata file not found: {MARTS_SCHEMA_PATH}")
     content = MARTS_SCHEMA_PATH.read_text(encoding="utf-8").strip()
     if not content:
-        raise FileNotFoundError(
-            f"Marts schema metadata file is empty: {MARTS_SCHEMA_PATH}"
-        )
+        raise FileNotFoundError(f"Marts schema metadata file is empty: {MARTS_SCHEMA_PATH}")
     return content
 
 
@@ -182,9 +170,7 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
 
     forbidden_match = _FORBIDDEN_KEYWORD_RE.search(sanitized)
     if forbidden_match:
-        raise ValueError(
-            f"Forbidden SQL keyword detected: {forbidden_match.group(0).upper()}."
-        )
+        raise ValueError(f"Forbidden SQL keyword detected: {forbidden_match.group(0).upper()}.")
 
     if re.search(r"\bINFORMATION_SCHEMA\b", sanitized, re.IGNORECASE):
         raise ValueError("Access to INFORMATION_SCHEMA is not allowed.")
@@ -198,10 +184,7 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
     real_table_count = 0
     for match in _FROM_JOIN_TARGET_RE.finditer(table_scan_sql):
         raw_ref = match.group(1).strip()
-        parts = [
-            part.strip().strip("`")
-            for part in raw_ref.split(".")
-        ]
+        parts = [part.strip().strip("`") for part in raw_ref.split(".")]
 
         if len(parts) == 1 and parts[0].lower() in cte_names:
             continue
@@ -209,9 +192,7 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
         if len(parts) == 3:
             proj, dataset, table = parts
             if proj != project_id:
-                raise ValueError(
-                    f"Cross-project query blocked: '{proj}' != '{project_id}'."
-                )
+                raise ValueError(f"Cross-project query blocked: '{proj}' != '{project_id}'.")
             if dataset != ALLOWED_DATASET:
                 raise ValueError(
                     f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
@@ -245,14 +226,11 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
 def _get_llm_provider() -> str:
     """Resolve and validate the configured primary LLM provider."""
     provider = (
-        os.environ.get("LLM_PROVIDER", DEFAULT_LLM_PROVIDER).strip().lower()
-        or DEFAULT_LLM_PROVIDER
+        os.environ.get("LLM_PROVIDER", DEFAULT_LLM_PROVIDER).strip().lower() or DEFAULT_LLM_PROVIDER
     )
     if provider not in SUPPORTED_LLM_PROVIDERS:
         supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
-        raise ValueError(
-            f"Unsupported LLM_PROVIDER '{provider}'. Expected one of: {supported}."
-        )
+        raise ValueError(f"Unsupported LLM_PROVIDER '{provider}'. Expected one of: {supported}.")
     return provider
 
 
@@ -260,9 +238,7 @@ def _call_deepseek(prompt: str, temperature: float) -> str:
     """Invoke DeepSeek chat completion API via the OpenAI-compatible SDK."""
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError(
-            "DEEPSEEK_API_KEY environment variable is not set."
-        )
+        raise RuntimeError("DEEPSEEK_API_KEY environment variable is not set.")
     client = OpenAI(
         base_url=DEEPSEEK_BASE_URL,
         api_key=api_key,
@@ -414,17 +390,23 @@ def generate_sql_with_meta(
 Convert the user's operations question into a single read-only BigQuery Standard SQL query.
 
 ### Strict Rules
-1. Output ONLY raw BigQuery Standard SQL. Do NOT include markdown fences (```), explanations, or comments.
+1. Output ONLY raw BigQuery Standard SQL. Do NOT include markdown fences (```), explanations,
+   or comments.
 2. The query MUST start with `SELECT` or `WITH` and be strictly read-only.
 3. ONLY query tables inside `{project_id}.{ALLOWED_DATASET}` using fully-qualified backticked names:
    - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`
    - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`
    - `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`
 4. NEVER use `SELECT *` or `table.*`. Always list explicit column names (`COUNT(*)` is allowed).
-5. Respect the JST (`Asia/Tokyo`) date/timestamp semantics, currency conversion rules (1 USD = 150 JPY), and business definitions in the schema metadata below.
+5. Respect the JST (`Asia/Tokyo`) date/timestamp semantics, currency conversion rules
+   (1 USD = 150 JPY), and business definitions in the schema metadata below.
 6. Never query or expose PII; only `user_id` is available and permitted.
 7. Add a sensible `LIMIT` (e.g., `LIMIT 50`) when returning row-level player or ticket records.
-8. For relative time ranges such as "last N days", "最近 N 天", or "直近 N 日", NEVER use `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`. Always anchor to the actual latest date present in the table (e.g., `ORDER BY metric_date_jst DESC LIMIT N` or filtering relative to `MAX(metric_date_jst)` via a subquery/CTE) so static demo datasets do not return 0 rows due to date drift.
+8. For relative time ranges such as "last N days", "最近 N 天", or "直近 N 日", NEVER use
+   `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`. Always anchor to the actual latest date present
+   in the table (e.g., `ORDER BY metric_date_jst DESC LIMIT N` or filtering relative to
+   `MAX(metric_date_jst)` via a subquery/CTE) so static demo datasets do not return 0 rows due
+   to date drift.
 
 ### Governed Marts Metadata (dbt schema.yml)
 ```yaml
@@ -474,10 +456,7 @@ def run_bigquery_query(
     """Execute a validated read-only query against BigQuery with a 100MB billing cap."""
     job_config = bigquery.QueryJobConfig(maximum_bytes_billed=MAX_BYTES_BILLED)
     query_job = bq_client.query(sql, job_config=job_config)
-    rows = [
-        {key: _to_json_safe(val) for key, val in row.items()}
-        for row in query_job.result()
-    ]
+    rows = [{key: _to_json_safe(val) for key, val in row.items()} for row in query_job.result()]
     bytes_processed = int(query_job.total_bytes_processed or 0)
     bytes_billed = int(query_job.total_bytes_billed or 0)
     return rows, bytes_processed, bytes_billed
@@ -506,9 +485,7 @@ def load_knowledge_base() -> str:
 
     benchmarks = load_game_ops_benchmarks()
     if benchmarks:
-        sections.append(
-            f"--- [Benchmark Doc: {GAME_OPS_BENCHMARKS_PATH.name}] ---\n{benchmarks}"
-        )
+        sections.append(f"--- [Benchmark Doc: {GAME_OPS_BENCHMARKS_PATH.name}] ---\n{benchmarks}")
 
     if INTERNAL_DOCS_DIR.is_dir():
         for doc_path in sorted(INTERNAL_DOCS_DIR.glob("*.md")):
@@ -521,9 +498,7 @@ def load_knowledge_base() -> str:
                 )
                 continue
             if content:
-                sections.append(
-                    f"--- [Internal Doc: {doc_path.name}] ---\n{content}"
-                )
+                sections.append(f"--- [Internal Doc: {doc_path.name}] ---\n{content}")
 
     return "\n\n".join(sections)
 
@@ -601,13 +576,29 @@ def summarize_answer_with_meta(
     prompt = f"""You are a senior LiveOps & Data Analyst for the cross-platform game Chrono Quest.
 Given the user's question, the executed BigQuery SQL, and the query results:
 1. Reply in the EXACT SAME LANGUAGE as the user's question (Chinese, Japanese, or English).
-2. Summarize the core data conclusions clearly and concisely based strictly on the returned rows (if 0 rows were returned, state that clearly and explain possible reasons).
-3. Provide concrete, actionable game operations (LiveOps / CS / product) recommendations grounded in the observed numbers AND proactively grounded in our internal knowledge base documents:
-   - For high-churn-risk players, VIPs, or open CS tickets, apply the exact response SLAs, compensation caps (300-1,000 Free Chrono Stones), and retention actions from `cs_vip_retention_sop.md`.
-   - For revenue, DAU, or ARPPU trends, connect the analysis to historical lessons from `event_postmortem_limited_gacha.md` (e.g., 48h revenue front-loading, Day-4 -18% DAU lull, 3,000 JPY SSR Lucky Bag) and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md` (e.g., maintaining ARPPU >= 5,000 JPY, next-week rerun, mid-month Collab).
-   - Naturally cite the internal source title in your response (e.g., "参考内部《VIP 流失挽留 SOP》(cs_vip_retention_sop.md)…", "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…", or "Per our internal VIP Retention SOP (cs_vip_retention_sop.md)…") so the briefing reads like an experienced internal LiveOps lead.
-4. When the question involves revenue, monetization, ARPPU, LiveOps event performance, or market positioning, naturally compare against today's real-time Japan App Store Top Grossing Games ranking. If the user only asks about micro-level details such as an individual player's CS ticket or bug report, do NOT force-mention the App Store ranking.
-Do not invent numbers that are not present in the query results, internal documents, or market context.{knowledge_section}
+2. Summarize the core data conclusions clearly and concisely based strictly on the returned
+   rows (if 0 rows were returned, state that clearly and explain possible reasons).
+3. Provide concrete, actionable game operations (LiveOps / CS / product) recommendations
+   grounded in the observed numbers AND proactively grounded in our internal knowledge base:
+   - For high-churn-risk players, VIPs, or open CS tickets, apply the exact response SLAs,
+     compensation caps (300-1,000 Free Chrono Stones), and retention actions from
+     `cs_vip_retention_sop.md`.
+   - For revenue, DAU, or ARPPU trends, connect the analysis to historical lessons from
+     `event_postmortem_limited_gacha.md` (e.g., 48h revenue front-loading, Day-4 -18% DAU lull,
+     3,000 JPY SSR Lucky Bag) and upcoming milestones/KPI targets in
+     `liveops_roadmap_next_month.md` (e.g., maintaining ARPPU >= 5,000 JPY, next-week rerun,
+     mid-month Collab).
+   - Naturally cite the internal source title in your response (e.g.,
+     "参考内部《VIP 流失挽留 SOP》(cs_vip_retention_sop.md)…",
+     "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…", or
+     "Per our internal VIP Retention SOP (cs_vip_retention_sop.md)…") so the briefing
+     reads like an experienced internal LiveOps lead.
+4. When the question involves revenue, monetization, ARPPU, LiveOps event performance, or market
+   positioning, naturally compare against today's real-time Japan App Store Top Grossing Games
+   ranking. If the user only asks about micro-level details such as an individual player's CS
+   ticket or bug report, do NOT force-mention the App Store ranking.
+Do not invent numbers that are not present in the query results, internal documents, or market
+context.{knowledge_section}
 
 ### Real-Time Market Context (Apple App Store JP)
 {appstore_ranking_md}
