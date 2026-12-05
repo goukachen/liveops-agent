@@ -1,0 +1,111 @@
+name: Cleanup Ephemeral dbt CI Datasets
+
+on:
+  pull_request:
+    types: [ closed ]
+  schedule:
+    # 每天日本时间 03:00 JST (UTC 18:00) 清理超过 72 小时的残留 CI 数据集
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number whose ci_pr_<N>_* datasets should be deleted"
+        required: false
+        type: string
+      stale_hours:
+        description: "Delete ci_pr_* datasets older than this many hours when pr_number is empty"
+        required: false
+        default: "72"
+        type: string
+
+jobs:
+  discover-games:
+    name: Discover Enabled Games
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_games: ${{ steps.set-matrix.outputs.has_games }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install pipeline dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      - name: Build enabled game matrix from registry
+        id: set-matrix
+        run: |
+          uv run --no-sync python - << 'EOF'
+          import json
+          import os
+          from pathlib import Path
+          import yaml
+
+          registry = yaml.safe_load(Path("games/registry.yaml").read_text(encoding="utf-8")) or {}
+          matrix = [
+              {
+                  "game_id": entry["game_id"],
+                  "display_name": entry["display_name"],
+                  "github_environment": entry["github_environment"],
+                  "game_slug": entry["game_id"].replace("_", "-"),
+              }
+              for entry in registry.get("games", [])
+              if entry.get("enabled") is True
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+              fh.write(f"has_games={'true' if matrix else 'false'}\n")
+          EOF
+
+  cleanup-ci-datasets:
+    name: Cleanup CI Datasets (${{ matrix.display_name }})
+    needs: discover-games
+    if: needs.discover-games.outputs.has_games == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    environment: ${{ matrix.github_environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install pipeline dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      - name: Authenticate to Google Cloud (dbt-ci SA)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_CI_SERVICE_ACCOUNT }}
+
+      - name: Clean up ephemeral BigQuery CI datasets
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number || '' }}
+          STALE_HOURS: ${{ inputs.stale_hours || '72' }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$PR_NUMBER" ]; }; then
+            uv run --no-sync python scripts/cleanup_ci_datasets.py --pr-number "$PR_NUMBER"
+          else
+            uv run --no-sync python scripts/cleanup_ci_datasets.py --stale-hours "$STALE_HOURS"
+          fi
