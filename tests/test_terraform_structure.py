@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TERRAFORM_ROOT = PROJECT_ROOT / "infra" / "terraform"
 GAME_PROJECT_MODULE_DIR = TERRAFORM_ROOT / "modules" / "game_project"
@@ -65,7 +67,7 @@ def test_chrono_quest_root_files_exist_and_backend_gcs() -> None:
 
     backend_tf = _read(CHRONO_QUEST_ROOT_DIR / "backend.tf")
     assert re.search(r'backend\s+"gcs"\s*\{\s*\}', backend_tf), (
-        "chrono_quest/backend.tf must declare an empty backend \"gcs\" {} block"
+        'chrono_quest/backend.tf must declare an empty backend "gcs" {} block'
     )
 
     main_tf = _read(CHRONO_QUEST_ROOT_DIR / "main.tf")
@@ -167,3 +169,21 @@ def test_bootstrap_state_bucket_scripts() -> None:
         assert "terraform -chdir=infra/terraform/games/chrono_quest init" in content
         for sig in CREDENTIAL_SIGNATURES:
             assert sig not in content
+
+
+def test_ci_workflow_tflint_uses_cache_and_github_token() -> None:
+    """Verify terraform-static-check caches TFLint plugins and authenticates tflint --init."""
+    workflow_path = PROJECT_ROOT / ".github" / "workflows" / "ci_lint_and_unit.yml"
+    workflow = yaml.safe_load(_read(workflow_path))
+    steps = workflow["jobs"]["terraform-static-check"]["steps"]
+
+    cache_steps = [s for s in steps if s.get("uses") == "actions/cache@v4"]
+    assert len(cache_steps) == 1
+    assert cache_steps[0]["with"]["path"] == "~/.tflint.d/plugins"
+    assert (
+        cache_steps[0]["with"]["key"] == "${{ runner.os }}-tflint-${{ hashFiles('.tflint.hcl') }}"
+    )
+
+    init_steps = [s for s in steps if s.get("name") == "Initialize TFLint plugins"]
+    assert len(init_steps) == 1
+    assert init_steps[0]["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
