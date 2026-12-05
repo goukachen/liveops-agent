@@ -46,13 +46,17 @@ jobs:
           terraform_wrapper: false
 
       - name: Terraform format check
-        run: terraform -chdir=infra/terraform fmt -check -diff
+        run: terraform fmt -check -diff -recursive infra/terraform
 
-      - name: Terraform init (backend disabled)
-        run: terraform -chdir=infra/terraform init -backend=false
+      - name: Terraform init & validate (game_project module)
+        run: |
+          terraform -chdir=infra/terraform/modules/game_project init -backend=false
+          terraform -chdir=infra/terraform/modules/game_project validate
 
-      - name: Terraform validate
-        run: terraform -chdir=infra/terraform validate
+      - name: Terraform init & validate (chrono_quest root)
+        run: |
+          terraform -chdir=infra/terraform/games/chrono_quest init -backend=false
+          terraform -chdir=infra/terraform/games/chrono_quest validate
 
       - name: Set up TFLint
         uses: terraform-linters/setup-tflint@v4
@@ -60,13 +64,18 @@ jobs:
       - name: Initialize TFLint plugins
         run: tflint --init --config="${{ github.workspace }}/.tflint.hcl"
 
-      - name: Run TFLint
-        run: tflint --chdir=infra/terraform --config="${{ github.workspace }}/.tflint.hcl"
+      - name: Run TFLint (game_project module)
+        run: tflint --chdir=infra/terraform/modules/game_project --config="${{ github.workspace }}/.tflint.hcl"
 
-      # Skipped Checkov rules (non-high-risk architectural trade-offs for this minimal single-project setup):
+      - name: Run TFLint (chrono_quest root)
+        run: tflint --chdir=infra/terraform/games/chrono_quest --config="${{ github.workspace }}/.tflint.hcl"
+
+      # Skipped Checkov rules (documented architectural trade-offs):
       # - CKV_GCP_62: GCS access logging requires provisioning a dedicated logging bucket.
       # - CKV_GCP_78: ai_workspace uses 7-day soft_delete_policy + retention lifecycle instead of object versioning.
       # - CKV_GCP_81: BigQuery datasets use Google-managed encryption keys (no Cloud KMS CMEK).
+      # - CKV_GCP_125 (inline skip on github_oidc): Provider serves main, pull_request (dbt-ci), and environment
+      #   triggers; trust is strictly scoped via assertion.repository == var.github_repository and principalSet IAM bindings.
       - name: Run Checkov security scan
         uses: bridgecrewio/checkov-action@v12.1347.0
         with:
