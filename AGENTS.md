@@ -1,11 +1,12 @@
-# AGENTS.md - Chrono Quest 云原生 ELT 与 AI 数据治理底座
+# AGENTS.md - LiveOps Agent 多游戏云原生 ELT 与 AI 数据治理平台
 
 ## 1. 项目背景与目标
-本项目为跨平台手游《Chrono Quest》构建端到端云原生数据工程与生成式 AI（RAG / Text-to-SQL）数据底座。
+本项目（`liveops-agent`）为面向多游戏运营（LiveOps）的端到端云原生 ELT 与生成式 AI（受控 ReAct Agent / RAG / Text-to-SQL）数据治理平台，由 v1 单游戏版本 `chrono-quest-data-platform` 演进而来。架构面向日本区（`asia-northeast1`）采用「每游戏独立 GCP 项目」隔离模式，首款接入租户为跨平台手游《Chrono Quest》（`chrono_quest`）。
 - **核心技术栈**: Terraform (GCP), BigQuery, dbt-bigquery, Docker Compose, GitHub Actions
 - **业务目标**: 清洗多源游戏埋点、支付流水与客服工单，实施自动化数据质量门禁（Data Quality Gate），并产出面向 BI 看板与 LLM 流失预警/客诉分析的语义宽表。
 
 ## 2. 目录结构规范
+- `games/`: 多租户游戏注册与隔离配置目录，包含非敏感游戏注册表 `games/registry.yaml` 与各游戏租户专属配置及知识库占位目录 `games/<game_id>/`（如 `games/chrono_quest/`）。
 - `infra/terraform/`: 管理 GCP 基础设施（GCS Bucket、BigQuery 分层数据集、最小权限 IAM）。
 - `dbt_project/seeds/`: 存放原始模拟数据（CSV）。
 - `dbt_project/models/staging/`: 1:1 源表清洗层（前缀 `stg_`），仅做字段重命名、时区转换（统一转为 JST `Asia/Tokyo`）、测试账号过滤与货币汇率换算。
@@ -25,3 +26,4 @@
 4. **安全与合规 (Security & Privacy)**:
    - 禁止在代码中硬编码 GCP Project ID 或密钥 JSON，统一使用环境变量或 ADC（Application Default Credentials）。
    - `mart_ai_*` 表严禁暴露玩家真实邮箱或支付卡号等 PII（个人敏感信息），必须做脱敏或仅保留 `user_id`。
+   - `games/registry.yaml` 等配置文件严禁包含 GCP Project ID、WIF Provider、Service Account 或任何密钥（环境敏感信息统一由 GitHub Environment / Secret Manager 注入）。
