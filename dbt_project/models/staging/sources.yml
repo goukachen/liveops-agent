@@ -3,7 +3,7 @@ version: 2
 sources:
   - name: raw_market
     description: "External mobile market intelligence datasets ingested by scheduled pipelines (strictly isolated from internal game_ops PII)."
-    schema: raw_market
+    schema: "{{ var('raw_market_schema', 'raw_market') }}"
     tables:
       - name: jp_appstore_daily_ranking
         description: "Daily snapshots of the Japan App Store Top 20 Grossing Games RSS feed (genre=6014), partitioned by ranking_date_jst."
@@ -26,7 +26,7 @@ sources:
 
   - name: raw_game_ops
     description: "Internal Chrono Quest game operations raw datasets (player master, telemetry events, billing transactions, and customer support tickets) stored in BigQuery."
-    schema: raw_game_ops
+    schema: "{{ var('raw_game_ops_schema', 'raw_game_ops') }}"
     tables:
       - name: raw_users
         description: "Raw player account master records including platform, registration country, QA/test account flag, and UTC creation timestamp."

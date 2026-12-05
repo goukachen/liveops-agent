@@ -7,10 +7,63 @@ on:
   workflow_dispatch:
 
 jobs:
+  discover-games:
+    name: Discover Enabled Games
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_games: ${{ steps.set-matrix.outputs.has_games }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install pipeline dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      - name: Build enabled game matrix from registry
+        id: set-matrix
+        run: |
+          uv run --no-sync python - << 'EOF'
+          import json
+          import os
+          from pathlib import Path
+          import yaml
+
+          registry = yaml.safe_load(Path("games/registry.yaml").read_text(encoding="utf-8")) or {}
+          matrix = [
+              {
+                  "game_id": entry["game_id"],
+                  "display_name": entry["display_name"],
+                  "github_environment": entry["github_environment"],
+                  "game_slug": entry["game_id"].replace("_", "-"),
+              }
+              for entry in registry.get("games", [])
+              if entry.get("enabled") is True
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+              fh.write(f"has_games={'true' if matrix else 'false'}\n")
+          EOF
+
   # Job 1：外部日本 App Store 畅销榜幂等采集 + dbt 建模与测试（专用写入 SA: dbt-runner）
   ingest-and-transform-market:
-    name: Ingest & Transform JP Market Ranking
+    name: Ingest & Transform JP Market Ranking (${{ matrix.display_name }})
+    needs: discover-games
+    if: needs.discover-games.outputs.has_games == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    environment: ${{ matrix.github_environment }}
     permissions:
       contents: read
       id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
@@ -34,6 +87,9 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}
 
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
       - name: Ingest JP App Store Top 20 Ranking
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
@@ -44,8 +100,9 @@ jobs:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
         run: |
           uv run --no-sync dbt run \
-            --profiles-dir dbt_project/ci_profiles \
+            --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
+            --target prod \
             --select +fct_jp_appstore_daily_ranking
 
       - name: Test dbt market models
@@ -53,16 +110,35 @@ jobs:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
         run: |
           uv run --no-sync dbt test \
-            --profiles-dir dbt_project/ci_profiles \
+            --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
+            --target prod \
             --select fct_jp_appstore_daily_ranking
+
+      - name: Compile dbt project and upload prod manifest
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_SLUG: ${{ matrix.game_slug }}
+        run: |
+          uv run --no-sync dbt compile \
+            --profiles-dir dbt_project/profiles \
+            --project-dir dbt_project \
+            --target prod
+          gcloud storage cp \
+            dbt_project/target/manifest.json \
+            "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
 
   # Job 2：每日运营巡检与 HITL 知识库提案（绝对只读 SA: ai-agent-reader，即使 Job 1 失败也继续运行）
   daily-liveops-report:
-    name: Run Daily LiveOps Inspection Agent
-    needs: ingest-and-transform-market
-    if: ${{ !cancelled() }}
+    name: Run Daily LiveOps Inspection Agent (${{ matrix.display_name }})
+    needs: [discover-games, ingest-and-transform-market]
+    if: ${{ !cancelled() && needs.discover-games.outputs.has_games == 'true' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    environment: ${{ matrix.github_environment }}
     permissions:
       contents: write
       pull-requests: write
@@ -85,7 +161,7 @@ jobs:
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
-          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          service_account: ${{ secrets.GCP_READER_SERVICE_ACCOUNT }}
 
       - name: Run Daily LiveOps Report Agent
         env:
@@ -100,7 +176,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: daily-liveops-report-${{ github.run_id }}
+          name: daily-liveops-report-${{ matrix.game_id }}-${{ github.run_id }}
           path: reports/daily_report_*.md
           if-no-files-found: warn
           retention-days: 30
@@ -123,7 +199,7 @@ jobs:
         uses: peter-evans/create-pull-request@v6
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          branch: chore/kb-auto-insights
+          branch: chore/kb-auto-insights-${{ matrix.game_slug }}
           base: main
           add-paths: ai_demo/knowledge_base/internal_docs/auto_insights_log.md
           commit-message: "docs(kb): propose LiveOps insight (${{ steps.check_kb.outputs.jst_date }})"

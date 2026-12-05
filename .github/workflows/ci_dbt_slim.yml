@@ -1,0 +1,180 @@
+name: dbt Slim CI & AI SQL Review
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'dbt_project/**'
+      - 'games/registry.yaml'
+      - 'AGENTS.md'
+      - '.github/workflows/ci_dbt_slim.yml'
+      - '.github/scripts/ai_sql_reviewer.py'
+  workflow_dispatch:
+
+jobs:
+  discover-games:
+    name: Discover Enabled Games
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_games: ${{ steps.set-matrix.outputs.has_games }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install pipeline dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      - name: Build enabled game matrix from registry
+        id: set-matrix
+        run: |
+          uv run --no-sync python - << 'EOF'
+          import json
+          import os
+          from pathlib import Path
+          import yaml
+
+          registry = yaml.safe_load(Path("games/registry.yaml").read_text(encoding="utf-8")) or {}
+          matrix = [
+              {
+                  "game_id": entry["game_id"],
+                  "display_name": entry["display_name"],
+                  "github_environment": entry["github_environment"],
+                  "game_slug": entry["game_id"].replace("_", "-"),
+              }
+              for entry in registry.get("games", [])
+              if entry.get("enabled") is True
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+              fh.write(f"has_games={'true' if matrix else 'false'}\n")
+          EOF
+
+  dbt-slim-ci:
+    name: dbt Slim CI (${{ matrix.display_name }})
+    needs: discover-games
+    if: needs.discover-games.outputs.has_games == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    environment: ${{ matrix.github_environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install dbt dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      - name: Authenticate to Google Cloud (dbt-ci SA)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_CI_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Pull prod dbt manifest for Slim CI
+        id: fetch_manifest
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_SLUG: ${{ matrix.game_slug }}
+        run: |
+          if [ -z "${GCP_PROJECT_ID:-}" ]; then
+            echo "Error: GCP_PROJECT_ID secret is not set." >&2
+            exit 1
+          fi
+          mkdir -p dbt_project/prod_artifacts
+          MANIFEST_URI="gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
+          if gcloud storage cp "$MANIFEST_URI" dbt_project/prod_artifacts/manifest.json; then
+            echo "Fetched prod manifest from ${MANIFEST_URI}"
+            echo "has_manifest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "首次无 prod manifest，自动退回全量构建 (${MANIFEST_URI} 尚不存在)"
+            rm -f dbt_project/prod_artifacts/manifest.json
+            echo "has_manifest=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run dbt Slim CI build (state:modified+ --defer)
+        if: steps.fetch_manifest.outputs.has_manifest == 'true'
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          DBT_PR_NUMBER: ${{ github.event.pull_request.number || github.run_number }}
+        run: |
+          uv run --no-sync dbt build \
+            --profiles-dir dbt_project/profiles \
+            --project-dir dbt_project \
+            --target ci \
+            --select state:modified+ \
+            --defer \
+            --state dbt_project/prod_artifacts \
+            --exclude resource_type:seed
+
+      - name: Run dbt CI full build fallback (no prod manifest)
+        if: steps.fetch_manifest.outputs.has_manifest != 'true'
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          DBT_PR_NUMBER: ${{ github.event.pull_request.number || github.run_number }}
+        run: |
+          uv run --no-sync dbt build \
+            --profiles-dir dbt_project/profiles \
+            --project-dir dbt_project \
+            --target ci \
+            --exclude resource_type:seed
+
+  ai-sql-review:
+    name: AI SQL Governance Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install AI review dependencies
+        run: uv sync --frozen --only-group agent --no-dev
+
+      - name: Extract SQL and YAML diff
+        run: |
+          git diff "origin/${{ github.base_ref }}...HEAD" -- 'dbt_project/**/*.sql' 'dbt_project/**/*.yml' > pr_diff.txt
+
+      - name: Run AI SQL Reviewer
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: uv run --no-sync python .github/scripts/ai_sql_reviewer.py
+
+      - name: Post Review Comment to PR
+        if: hashFiles('review_comment.md') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file review_comment.md
