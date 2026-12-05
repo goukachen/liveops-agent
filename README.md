@@ -1,7 +1,7 @@
-# Chrono Quest Cloud-Native ELT & AI Data Governance Platform
+# LiveOps Agent — Multi-Game Cloud-Native ELT & AI Data Governance Platform
 
-**クロスプラットフォームRPG『Chrono Quest』向け GCP クラウドネイティブ ELT・受控 ReAct AI エージェント・データガバナンス基盤**  
-**Cloud-Native ELT, Bounded ReAct AI Agent & Data Governance Platform on Google Cloud**
+**マルチゲーム対応 LiveOps Agent 向け GCP クラウドネイティブ ELT・受控 ReAct AI エージェント・データガバナンス基盤**  
+**Multi-Game LiveOps Agent Platform: Cloud-Native ELT, Bounded ReAct AI Agent & Data Governance on Google Cloud**
 
 [![Terraform](https://img.shields.io/badge/IaC-Terraform_v1.5%2B-7B42BC?logo=terraform)](infra/terraform/)
 [![Google Cloud](https://img.shields.io/badge/Cloud-GCP_%7C_BigQuery_%7C_GCS_%7C_Cloud_Run_%7C_Secret_Manager-4285F4?logo=googlecloud)](infra/terraform/main.tf)
@@ -15,12 +15,12 @@
 ## 1. プロジェクト概要 / Project Overview
 
 **[JA]**  
-本リポジトリは、マルチプラットフォーム向けモバイルゲーム **『Chrono Quest』**（iOS / Android / PC）のゲーム内テレメトリログ・課金トランザクション・カスタマーサポート（CS）問い合わせデータに加え、**Apple 日本 App Store ゲームセールスランキング（Top 20・日次冪等 ELT）** を統合し、**BI可視化**および**生成AI（受控 ReAct 多段階エージェント / RAG / Text-to-SQL による離脱予兆検知・CS分析・自律日次巡検）**へ安全かつ低コストに供給するエンドツーエンド・データ基盤です。  
-Terraform による最小権限 IAM（GitHub OIDC / Workload Identity Federation 連携）・GCS Raw Data Lake・BigQuery 4データセット構成から、dbt による 4 層モデリング・**82 項目の自動データ品質ゲート**・**20 項目のオフライン `pytest` 単体テスト**、Cloud Run（Scale-to-Zero + Secret Manager）上での Gemini/DeepSeek 断点フォールバック対応 ReAct エージェント実行、さらには**無鍵 WIF デュアルジョブ構成の日次自律巡検＋Human-in-the-Loop（HITL）ナレッジベース自動 PR** および 3 本の GitHub Actions CI/CD ワークフローまでを一貫してコード化しています。
+本リポジトリ（`liveops-agent`）は、v1 の単一ゲーム向け基盤 `chrono-quest-data-platform` から進化した、**マルチゲーム運営（LiveOps）向けクラウドネイティブ ELT・生成AI データガバナンス基盤**です。日本リージョン（`asia-northeast1`）向けに**ゲーム単位の独立 GCP プロジェクト分離（Per-Game GCP Project Isolation）**アーキテクチャを採用し、最初のオンボード済みテナントとしてクロスプラットフォームRPG **『Chrono Quest』**（`chrono_quest`、[`games/registry.yaml`](games/registry.yaml) にて登録）を収容しています。各ゲームのゲーム内テレメトリログ・課金トランザクション・カスタマーサポート（CS）問い合わせデータに加え、**Apple 日本 App Store ゲームセールスランキング（Top 20・日次冪等 ELT）** を統合し、**BI可視化**および**生成AI（受控 ReAct 多段階エージェント / RAG / Text-to-SQL による離脱予兆検知・CS分析・自律日次巡検）**へ安全かつ低コストに供給します。  
+Terraform による最小権限 IAM（GitHub OIDC / Workload Identity Federation 連携）・GCS Raw Data Lake・BigQuery 4データセット構成から、dbt による 4 層モデリング・**82 項目の自動データ品質ゲート**・オフライン `pytest` 単体テスト群、Cloud Run（Scale-to-Zero + Secret Manager）上での Gemini/DeepSeek 断点フォールバック対応 ReAct エージェント実行、さらには**無鍵 WIF デュアルジョブ構成の日次自律巡検＋Human-in-the-Loop（HITL）ナレッジベース自動 PR** および 3 本の GitHub Actions CI/CD ワークフローまでを一貫してコード化しています。
 
 **[EN]**  
-This repository implements an end-to-end, cloud-native data platform for the cross-platform mobile game **Chrono Quest** (iOS / Android / PC). It unifies internal gameplay telemetry, multi-currency payment logs, and customer support tickets with **daily idempotent Apple Japan App Store Top 20 Grossing Games ELT** into governed BigQuery datasets serving **BI dashboards**, **Text-to-SQL / RAG**, and **autonomous LiveOps inspection**.  
-From least-privilege Terraform IaC (4 BigQuery datasets including `raw_market`, GCS Raw Data Lake, and keyless GitHub OIDC/WIF), 4-layer dbt modeling with **82 dbt quality tests** and **20 offline `pytest` unit tests**, to a **Bounded ReAct Multi-Step Agent** on Cloud Run (Scale-to-Zero + Secret Manager with Gemini → DeepSeek checkpoint fallback), **keyless WIF dual-job daily LiveOps reporting with HITL Knowledge Base PRs**, and **3 GitHub Actions CI/CD pipelines**, every rule in `AGENTS.md` is enforced as code.
+This repository (`liveops-agent`) implements an end-to-end, **multi-game LiveOps cloud-native ELT and AI data governance platform**, evolved from the v1 single-game codebase (`chrono-quest-data-platform`). Architected for the Japan region (`asia-northeast1`) with **per-game GCP project isolation**, its first onboarded tenant is the cross-platform mobile game **Chrono Quest** (`chrono_quest`, registered in [`games/registry.yaml`](games/registry.yaml)). It unifies internal gameplay telemetry, multi-currency payment logs, and customer support tickets with **daily idempotent Apple Japan App Store Top 20 Grossing Games ELT** into governed BigQuery datasets serving **BI dashboards**, **Text-to-SQL / RAG**, and **autonomous LiveOps inspection**.  
+From least-privilege Terraform IaC (4 BigQuery datasets including `raw_market`, GCS Raw Data Lake, and keyless GitHub OIDC/WIF), 4-layer dbt modeling with **82 dbt quality tests** and offline `pytest` unit tests, to a **Bounded ReAct Multi-Step Agent** on Cloud Run (Scale-to-Zero + Secret Manager with Gemini → DeepSeek checkpoint fallback), **keyless WIF dual-job daily LiveOps reporting with HITL Knowledge Base PRs**, and **3 GitHub Actions CI/CD pipelines**, every rule in `AGENTS.md` is enforced as code.
 
 ### 技術スタック / Tech Stack
 
@@ -102,7 +102,7 @@ flowchart LR
 ## 3. リポジトリ構成 / Repository Structure
 
 ```text
-chrono-quest-data-platform/
+liveops-agent/
 ├── AGENTS.md                                            # プロジェクト横断のデータガバナンス・セキュリティ規約
 ├── README.md                                            # 本ドキュメント（日英バイリンガル技術解説）
 ├── Dockerfile                                           # Cloud Run 向け Streamlit + AI Agent コンテナ定義
@@ -121,6 +121,10 @@ chrono-quest-data-platform/
 │       ├── dbt_ci_and_ai_review.yml                     # PR トリガー: dbt parse 静的検証 + AI SQL レビュー
 │       ├── python_and_terraform_ci.yml                  # PR トリガー: py_compile + 20 pytest + Terraform 検証
 │       └── daily_liveops_report.yml                     # 日次 09:00 JST: 無鍵 WIF デュアルジョブ巡検 + HITL KB PR
+├── games/
+│   ├── registry.yaml                                    # 非機密マルチゲーム登録台帳（リージョン・GitHub Environment 対応表）
+│   └── chrono_quest/
+│       └── README.md                                    # 初期テナント『Chrono Quest』専用設定・ナレッジベース配置用ディレクトリ
 ├── infra/
 │   └── terraform/
 │       ├── versions.tf                                  # Terraform (>=1.5) & Google Provider (~>7.0) 設定

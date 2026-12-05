@@ -1,0 +1,10 @@
+# 非敏感多游戏租户注册表 (Non-sensitive multi-game tenant registry)
+# 严禁写入 GCP Project ID、WIF Provider、Service Account 或任何密钥
+# （环境敏感信息统一由 GitHub Environment / Secret Manager 注入）。
+
+games:
+  - game_id: chrono_quest
+    display_name: "Chrono Quest"
+    region: asia-northeast1
+    enabled: true
+    github_environment: chrono_quest
