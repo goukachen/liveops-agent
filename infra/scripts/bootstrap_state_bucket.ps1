@@ -54,7 +54,7 @@ if ($bucketExists) {
         --project="$ProjectId" `
         --location="$Region" `
         --uniform-bucket-level-access `
-        --public-access-prevention=enforced `
+        --public-access-prevention `
         --soft-delete-duration=7d
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Failed to create state bucket gs://$BucketName."

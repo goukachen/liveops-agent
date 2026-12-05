@@ -163,7 +163,8 @@ def test_bootstrap_state_bucket_scripts() -> None:
         assert "asia-northeast1" in content
         assert "-tfstate" in content
         assert "--uniform-bucket-level-access" in content
-        assert "--public-access-prevention=enforced" in content
+        assert "--public-access-prevention" in content
+        assert "--public-access-prevention=enforced" not in content
         assert "--soft-delete-duration=7d" in content
         assert "--versioning" in content
         assert "terraform -chdir=infra/terraform/games/chrono_quest init" in content

@@ -70,7 +70,7 @@ else
     --project="${PROJECT_ID}" \
     --location="${REGION}" \
     --uniform-bucket-level-access \
-    --public-access-prevention=enforced \
+    --public-access-prevention \
     --soft-delete-duration=7d
 
   echo "Enabling object versioning on gs://${BUCKET_NAME}..."
