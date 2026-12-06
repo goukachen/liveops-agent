@@ -4,9 +4,19 @@ sources:
   - name: raw_market
     description: "External mobile market intelligence datasets ingested by scheduled pipelines (strictly isolated from internal game_ops PII)."
     schema: "{{ var('raw_market_schema', 'raw_market') }}"
+    config:
+      freshness:
+        warn_after:
+          count: 36
+          period: hour
+        error_after:
+          count: 72
+          period: hour
     tables:
       - name: jp_appstore_daily_ranking
         description: "Daily snapshots of the Japan App Store Top 20 Grossing Games RSS feed (genre=6014), partitioned by ranking_date_jst."
+        config:
+          loaded_at_field: ingested_at_utc
         columns:
           - name: ranking_date_jst
             tests:
@@ -27,9 +37,19 @@ sources:
   - name: raw_game_ops
     description: "Internal Chrono Quest game operations raw datasets (player master, telemetry events, billing transactions, and customer support tickets) stored in BigQuery."
     schema: "{{ var('raw_game_ops_schema', 'raw_game_ops') }}"
+    config:
+      freshness:
+        warn_after:
+          count: 24
+          period: hour
+        error_after:
+          count: 72
+          period: hour
     tables:
       - name: raw_users
         description: "Raw player account master records including platform, registration country, QA/test account flag, and UTC creation timestamp."
+        config:
+          loaded_at_field: created_at_utc
         columns:
           - name: user_id
             description: "Player account identifier."
@@ -58,6 +78,8 @@ sources:
 
       - name: raw_events
         description: "Raw gameplay telemetry events (may contain duplicate event_id records deduplicated in stg_events)."
+        config:
+          loaded_at_field: event_timestamp_utc
         columns:
           - name: event_id
             description: "Telemetry event identifier (uniqueness intentionally enforced downstream in stg_events via QUALIFY ROW_NUMBER)."
@@ -84,6 +106,8 @@ sources:
 
       - name: raw_payments
         description: "Raw in-app purchase transactions (may contain non-positive refund anomalies filtered in stg_payments)."
+        config:
+          loaded_at_field: paid_at_utc
         columns:
           - name: payment_id
             description: "Payment transaction identifier."
@@ -112,6 +136,8 @@ sources:
 
       - name: raw_cs_tickets
         description: "Raw customer support inquiry tickets with category, status, message text, and UTC creation timestamp."
+        config:
+          loaded_at_field: created_at_utc
         columns:
           - name: ticket_id
             description: "Customer support ticket identifier."

@@ -1,0 +1,110 @@
+version: 2
+
+snapshots:
+  - name: snap_users
+    description: >
+      SCD Type 2 snapshot tracking historical player dimension attribute changes
+      (platform, country, is_test_account) from stg_users. Retained in staging
+      in prod because it contains username PII and must remain isolated from analytics_marts.
+    columns:
+      - name: dbt_scd_id
+        description: "dbt-generated surrogate primary key uniquely identifying each SCD Type 2 version row."
+        tests:
+          - unique
+          - not_null
+      - name: game_id
+        description: "Game tenant identifier injected via dbt var('game_id', 'chrono_quest')."
+        tests:
+          - not_null
+      - name: user_id
+        description: "Business key identifying the player across historical SCD Type 2 versions."
+        tests:
+          - not_null
+      - name: username
+        description: "In-game player display name (PII; restricted to staging/snapshots, never exposed in analytics_marts)."
+        tests:
+          - not_null
+      - name: platform
+        description: "Tracked player device platform (iOS, Android, PC)."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['iOS', 'Android', 'PC']
+      - name: country
+        description: "Tracked uppercase ISO-3166 alpha-2 registration country code."
+        tests:
+          - not_null
+      - name: is_test_account
+        description: "Tracked QA/internal test account flag."
+        tests:
+          - not_null
+      - name: created_at_jst
+        description: "Account creation timestamp converted to Asia/Tokyo (JST) DATETIME."
+        tests:
+          - not_null
+      - name: dbt_updated_at
+        description: "dbt snapshot execution timestamp when this version was recorded."
+        tests:
+          - not_null
+      - name: dbt_valid_from
+        description: "Start timestamp of the SCD Type 2 validity window."
+        tests:
+          - not_null
+      - name: dbt_valid_to
+        description: "End timestamp of the SCD Type 2 validity window (NULL for the currently active record)."
+
+  - name: snap_cs_tickets
+    description: >
+      SCD Type 2 snapshot tracking customer support ticket lifecycle transitions
+      (ticket_category, ticket_status, ticket_message) from stg_cs_tickets.
+    columns:
+      - name: dbt_scd_id
+        description: "dbt-generated surrogate primary key uniquely identifying each SCD Type 2 ticket version."
+        tests:
+          - unique
+          - not_null
+      - name: game_id
+        description: "Game tenant identifier injected via dbt var('game_id', 'chrono_quest')."
+        tests:
+          - not_null
+      - name: ticket_id
+        description: "Business key identifying the customer support ticket across historical SCD Type 2 versions."
+        tests:
+          - not_null
+      - name: user_id
+        description: "Identifier of the player who submitted the support ticket."
+        tests:
+          - not_null
+      - name: ticket_category
+        description: "Tracked support ticket category (bug_report, billing, account)."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['bug_report', 'billing', 'account']
+      - name: ticket_status
+        description: "Tracked support ticket lifecycle status (open, in_progress, resolved, closed)."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['open', 'in_progress', 'resolved', 'closed']
+      - name: ticket_message
+        description: "Tracked customer support inquiry message body."
+        tests:
+          - not_null
+      - name: created_at_jst
+        description: "Ticket creation timestamp converted to Asia/Tokyo (JST) DATETIME."
+        tests:
+          - not_null
+      - name: dbt_updated_at
+        description: "dbt snapshot execution timestamp when this version was recorded."
+        tests:
+          - not_null
+      - name: dbt_valid_from
+        description: "Start timestamp of the SCD Type 2 validity window."
+        tests:
+          - not_null
+      - name: dbt_valid_to
+        description: "End timestamp of the SCD Type 2 validity window (NULL for the currently active record)."

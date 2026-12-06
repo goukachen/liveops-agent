@@ -2,6 +2,7 @@
     config(
         materialized = 'incremental',
         incremental_strategy = 'insert_overwrite',
+        on_schema_change = 'fail',
         partition_by = {
             'field': 'event_date_jst',
             'data_type': 'date',

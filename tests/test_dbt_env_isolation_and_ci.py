@@ -546,6 +546,13 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert writer_auth["with"]["service_account"] == "${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}"
     assert any(s.get("uses") == "google-github-actions/setup-gcloud@v2" for s in ingest_steps)
 
+    freshness_step = _step_by_name(ingest_steps, "dbt source freshness")
+    assert freshness_step["env"]["GCP_PROJECT_ID"] == "${{ secrets.GCP_PROJECT_ID }}"
+    assert "--profiles-dir dbt_project/profiles" in freshness_step["run"]
+    assert "--project-dir dbt_project" in freshness_step["run"]
+    assert "--target prod" in freshness_step["run"]
+    assert "::warning::" in freshness_step["run"]
+
     dbt_run_step = _step_by_name(ingest_steps, "Run dbt market models")
     assert "--profiles-dir dbt_project/profiles" in dbt_run_step["run"]
     assert "--project-dir dbt_project" in dbt_run_step["run"]
@@ -555,6 +562,13 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert "--profiles-dir dbt_project/profiles" in dbt_test_step["run"]
     assert "--project-dir dbt_project" in dbt_test_step["run"]
     assert "--target prod" in dbt_test_step["run"]
+
+    snapshot_step = _step_by_name(ingest_steps, "Run dbt snapshots")
+    assert snapshot_step["env"]["GCP_PROJECT_ID"] == "${{ secrets.GCP_PROJECT_ID }}"
+    assert "dbt snapshot" in snapshot_step["run"]
+    assert "--profiles-dir dbt_project/profiles" in snapshot_step["run"]
+    assert "--project-dir dbt_project" in snapshot_step["run"]
+    assert "--target prod" in snapshot_step["run"]
 
     upload_step = _step_by_name(ingest_steps, "upload prod manifest")
     assert "dbt compile" in upload_step["run"]

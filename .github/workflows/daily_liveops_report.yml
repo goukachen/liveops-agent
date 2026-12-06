@@ -95,6 +95,15 @@ jobs:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
         run: uv run --no-sync python scripts/ingest_jp_appstore_ranking.py
 
+      - name: Check dbt source freshness (non-blocking)
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          uv run --no-sync dbt source freshness \
+            --profiles-dir dbt_project/profiles \
+            --project-dir dbt_project \
+            --target prod || echo "::warning::dbt source freshness reported stale or empty source tables; continuing daily pipeline."
+
       - name: Run dbt market models
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
@@ -114,6 +123,15 @@ jobs:
             --project-dir dbt_project \
             --target prod \
             --select fct_jp_appstore_daily_ranking
+
+      - name: Run dbt snapshots
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          uv run --no-sync dbt snapshot \
+            --profiles-dir dbt_project/profiles \
+            --project-dir dbt_project \
+            --target prod
 
       - name: Compile dbt project and upload prod manifest
         env:

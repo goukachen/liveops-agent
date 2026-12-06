@@ -2,11 +2,15 @@ version: 2
 
 models:
   - name: fct_daily_kpi_summary
+    config:
+      contract:
+        enforced: true
     description: >
       [JA] ゲーム全体のJST日次KPIサマリーテーブル（BIダッシュボード向け）。insert_overwrite による日次増分パーティション物化（metric_date_jst）および game_id クラスタリングを採用し、テストアカウントを除外して DAU・課金ユーザー数・総売上（JPY）・ARPPU を集計します。
       [EN] Daily game-wide KPI summary table in JST for BI dashboards. Materialized incrementally via insert_overwrite partitioned by metric_date_jst and clustered by game_id, aggregating DAU, paying users, total revenue (JPY), and ARPPU while excluding test accounts.
     columns:
       - name: metric_date_jst
+        data_type: date
         description: >
           [JA] 集計対象日（日本標準時 Asia/Tokyo の DATE 型）。本テーブルの主キー兼パーティションキー。
           [EN] Target aggregation date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the primary key and partition column.
@@ -14,52 +18,61 @@ models:
           - unique
           - not_null
       - name: game_id
+        data_type: string
         description: >
           [JA] ゲームテナント識別子（dbt 変数 var('game_id', 'chrono_quest') により注入）。クラスタリングキー。
           [EN] Game tenant identifier injected via dbt var('game_id', 'chrono_quest'). Used as the clustering column.
         tests:
           - not_null
       - name: dau
+        data_type: int64
         description: >
           [JA] 日次アクティブユーザー数。対象JST日に1件以上のゲーム内イベント（重複排除済み）を発生させた非テストユーザーのユニーク数。
           [EN] Daily Active Users. Distinct count of non-test players who generated at least one deduplicated gameplay event on the target JST date.
         tests:
           - not_null
       - name: paying_users
+        data_type: int64
         description: >
           [JA] 日次課金ユーザー数。対象JST日の純課金額（daily_revenue_jpy）が 0 より大きいユニークプレイヤー数。
           [EN] Daily paying users. Distinct count of non-test players whose net daily revenue (daily_revenue_jpy) on the target JST date is strictly greater than 0.
         tests:
           - not_null
       - name: total_revenue_jpy
+        data_type: numeric
         description: >
           [JA] 対象JST日の総売上金額（日本円 NUMERIC）。stg_payments にて dim_fx_rates の日次為替レート（通貨 × 決済JST日）を用いて JPY 換算した売上を合算します。
           [EN] Total daily gross revenue in Japanese Yen (NUMERIC). Multi-currency transactions are converted in stg_payments using daily exchange rates from dim_fx_rates (by currency and payment JST date).
         tests:
           - not_null
       - name: arppu_jpy
+        data_type: numeric
         description: >
           [JA] 課金ユーザー1人あたり平均売上（円）。total_revenue_jpy / NULLIF(paying_users, 0) を小数第2位で丸めた値（課金ユーザー0人の場合は NULL）。
           [EN] Average Revenue Per Paying User in JPY, computed as ROUND(SAFE_DIVIDE(total_revenue_jpy, NULLIF(paying_users, 0)), 2). Returns NULL when paying_users is 0.
       - name: total_login_count
+        data_type: int64
         description: >
           [JA] 対象JST日に発生した非テストユーザーの総ログインイベント回数。
           [EN] Total count of deduplicated login events triggered by non-test players on the target JST date.
         tests:
           - not_null
       - name: total_stage_clear_count
+        data_type: int64
         description: >
           [JA] 対象JST日に発生した非テストユーザーの総ステージクリア回数。
           [EN] Total count of stage_clear events triggered by non-test players on the target JST date.
         tests:
           - not_null
       - name: total_stage_fail_count
+        data_type: int64
         description: >
           [JA] 対象JST日に発生した非テストユーザーの総ステージ失敗回数。
           [EN] Total count of stage_fail events triggered by non-test players on the target JST date.
         tests:
           - not_null
       - name: total_cs_ticket_count
+        data_type: int64
         description: >
           [JA] 対象JST日に起票された非テストユーザーのカスタマーサポート問い合わせ件数。
           [EN] Total count of customer support tickets created by non-test players on the target JST date.
@@ -67,17 +80,22 @@ models:
           - not_null
 
   - name: fct_game_events
+    config:
+      contract:
+        enforced: true
     description: >
       [JA] ゲーム内テレメトリの統一イベントファクトテーブル。stg_events を基にテストアカウントを除外し、event_date_jst による日次パーティションと insert_overwrite 増分更新（直近3日間の遅延データ再処理）、game_id・event_type・user_id クラスタリング、および拡張可能な JSON 構造列 event_params を提供します。
       [EN] Unified gameplay telemetry event fact table built from stg_events while excluding QA/test accounts. Uses insert_overwrite incremental materialization partitioned by event_date_jst with a 3-day lookback window for late-arriving events, clustered by game_id, event_type, and user_id, with an extensible JSON event_params payload.
     columns:
       - name: game_id
+        data_type: string
         description: >
           [JA] ゲームテナント識別子（dbt 変数 var('game_id', 'chrono_quest') により注入）。クラスタリングキーの1つ。
           [EN] Game tenant identifier injected via dbt var('game_id', 'chrono_quest'). Used as a clustering column.
         tests:
           - not_null
       - name: event_id
+        data_type: string
         description: >
           [JA] 重複排除済みイベントを一意に識別する主キー。
           [EN] Primary key uniquely identifying each deduplicated gameplay event.
@@ -85,12 +103,14 @@ models:
           - unique
           - not_null
       - name: user_id
+        data_type: string
         description: >
           [JA] イベントを発生させた非テストプレイヤーの識別子（stg_users でテストアカウントを除外済み）。クラスタリングキーの1つ。
           [EN] Non-test player identifier who triggered the event (filtered against stg_users). Used as a clustering column.
         tests:
           - not_null
       - name: event_type
+        data_type: string
         description: >
           [JA] 標準化されたゲーム内イベント種別（login / stage_clear / stage_fail）。クラスタリングキーの1つ。
           [EN] Standardized telemetry event type (login, stage_clear, or stage_fail). Used as a clustering column.
@@ -100,28 +120,33 @@ models:
               arguments:
                 values: ['login', 'stage_clear', 'stage_fail']
       - name: stage_id
+        data_type: string
         description: >
           [JA] ステージ関連イベントの対象ステージID。login などステージ非関連イベントでは NULL。
           [EN] Stage identifier for stage-related events; NULL for non-stage events such as login.
       - name: duration_sec
+        data_type: int64
         description: >
           [JA] イベントの継続時間・所要秒数（INT64）。
           [EN] Event duration in seconds (INT64).
         tests:
           - not_null
       - name: event_params
+        data_type: json
         description: >
           [JA] ステージIDや所要秒数などのイベント固有属性を格納する BigQuery JSON 拡張ペイロード。
           [EN] Extensible BigQuery JSON payload storing event-specific attributes such as stage_id and duration_sec.
         tests:
           - not_null
       - name: event_date_jst
+        data_type: date
         description: >
           [JA] イベント発生日（日本標準時 Asia/Tokyo の DATE 型）。パーティションキー兼増分リフレッシュ基準日。
           [EN] Event occurrence date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the partition and incremental lookback column.
         tests:
           - not_null
       - name: event_timestamp_jst
+        data_type: datetime
         description: >
           [JA] イベント発生日時（日本標準時 Asia/Tokyo の DATETIME 型）。
           [EN] Event occurrence timestamp converted to Japan Standard Time (Asia/Tokyo, DATETIME).
@@ -129,84 +154,109 @@ models:
           - not_null
 
   - name: mart_ai_player_churn_context
+    config:
+      contract:
+        enforced: true
     description: >
       [JA] 生成AI（RAG / Text-to-SQL / 離脱予兆分析）向けのプレイヤー単位ワイドテーブル。username やメールアドレスなどのPIIを完全に除外し、累計LTV・直近ステージ失敗・未解決CS問い合わせ・自然言語サマリーを保持します。
       [EN] Player-grain wide semantic mart for Generative AI (RAG / Text-to-SQL / churn prediction). Strictly excludes PII such as username or email while combining cumulative LTV, latest stage failures, open CS tickets, churn risk tier, and a natural-language context summary.
     columns:
       - name: user_id
+        data_type: string
         description: >
           [JA] 非テストプレイヤーを一意に識別する主キー。PII保護のため username は保持せず user_id のみを利用します。
           [EN] Primary key uniquely identifying each non-test player. Only user_id is retained to comply with PII isolation policies.
         tests:
           - unique
           - not_null
+      - name: game_id
+        data_type: string
+        description: >
+          [JA] ゲームテナント識別子（dbt 変数 var('game_id', 'chrono_quest') により注入）。
+          [EN] Game tenant identifier injected via dbt var('game_id', 'chrono_quest').
+        tests:
+          - not_null
       - name: platform
+        data_type: string
         description: >
           [JA] プレイヤーの利用プラットフォーム（例: iOS, Android, PC）。クラスタリングキーの1つ。
           [EN] Player device platform (e.g., iOS, Android, PC). Used as a clustering column.
         tests:
           - not_null
       - name: country
+        data_type: string
         description: >
           [JA] プレイヤーの登録国コード（大文字 ISO-3166 alpha-2）。
           [EN] Player registration country code in uppercase ISO-3166 alpha-2 format.
         tests:
           - not_null
       - name: created_at_jst
+        data_type: datetime
         description: >
           [JA] アカウント作成日時（日本標準時 Asia/Tokyo の DATETIME 型）。
           [EN] Account registration timestamp converted to Japan Standard Time (Asia/Tokyo, DATETIME).
         tests:
           - not_null
       - name: lifetime_value_jpy
+        data_type: numeric
         description: >
           [JA] プレイヤーの累計課金額（日本円 NUMERIC、dim_fx_rates の日次為替レートを用いて stg_payments で JPY 換算）。決済履歴がない場合は 0。
           [EN] Cumulative Lifetime Value in JPY (NUMERIC, converted in stg_payments using daily exchange rates from dim_fx_rates). Defaults to 0 when the player has no payment records.
         tests:
           - not_null
       - name: total_payment_count
+        data_type: int64
         description: >
           [JA] プレイヤーの累計決済レコード件数。決済履歴がない場合は 0。
           [EN] Total count of payment records for the player. Defaults to 0 when none exist.
         tests:
           - not_null
       - name: total_stage_fail_count
+        data_type: int64
         description: >
           [JA] プレイヤーの累計ステージ失敗（stage_fail）回数。失敗がない場合は 0。
           [EN] Cumulative count of stage_fail events for the player. Defaults to 0 when none exist.
         tests:
           - not_null
       - name: last_failed_stage_id
+        data_type: string
         description: >
           [JA] 最も直近（event_timestamp_jst 降順）で失敗したステージID。失敗履歴がない場合は NULL。
           [EN] Stage ID of the most recent stage_fail event (ordered by event_timestamp_jst DESC). NULL if the player has never failed a stage.
       - name: last_stage_fail_at_jst
+        data_type: datetime
         description: >
           [JA] 直近ステージ失敗の発生日時（JST DATETIME）。失敗履歴がない場合は NULL。
           [EN] Timestamp (JST DATETIME) of the player's most recent stage_fail event. NULL if none exist.
       - name: last_active_at_jst
+        data_type: datetime
         description: >
           [JA] 直近のゲーム内イベント発生日時（JST DATETIME）。イベント履歴がない場合は NULL。
           [EN] Timestamp (JST DATETIME) of the player's latest gameplay event. NULL if no events exist.
       - name: open_ticket_count
+        data_type: int64
         description: >
           [JA] 現在未解決（ticket_status が open または in_progress）のカスタマーサポート問い合わせ件数。
           [EN] Count of currently unresolved customer support tickets (ticket_status in 'open', 'in_progress').
         tests:
           - not_null
       - name: latest_open_ticket_category
+        data_type: string
         description: >
           [JA] 直近の未解決CS問い合わせカテゴリ（bug_report, billing, account 等）。未解決チケットがない場合は NULL。
           [EN] Category of the most recent unresolved CS ticket. NULL when open_ticket_count is 0.
       - name: latest_open_ticket_message
+        data_type: string
         description: >
           [JA] 直近の未解決CS問い合わせ本文。LLM/RAGによる離脱要因分析に利用します。
           [EN] Message text of the most recent unresolved CS ticket, used by LLMs/RAG for churn root-cause analysis.
       - name: latest_open_ticket_at_jst
+        data_type: datetime
         description: >
           [JA] 直近の未解決CS問い合わせ起票日時（JST DATETIME）。未解決チケットがない場合は NULL。
           [EN] Creation timestamp (JST DATETIME) of the most recent unresolved CS ticket. NULL when none exist.
       - name: churn_risk_level
+        data_type: string
         description: >
           [JA] 離脱リスク区分（High / Medium / Low）。High: 未解決CSチケットあり かつ（ステージ失敗あり または 最新未解決チケットが bug_report）、Medium: 未解決CSチケットあり または ステージ失敗あり、Low: その他。
           [EN] Player churn risk tier (High / Medium / Low). High: open_ticket_count > 0 AND (total_stage_fail_count > 0 OR latest_open_ticket_category = 'bug_report'); Medium: open_ticket_count > 0 OR total_stage_fail_count > 0; Low: all others.
@@ -216,6 +266,7 @@ models:
               arguments:
                 values: ['High', 'Medium', 'Low']
       - name: ai_context_summary
+        data_type: string
         description: >
           [JA] CONCAT で生成された構造化自然言語コンテキスト要約。プレイヤー属性・リスク区分・累計LTV・ステージ失敗・未解決CS内容を1文字列に統合し、RAG検索やプロンプト注入に直接利用します。
           [EN] Structured natural-language context summary built with CONCAT. Combines player attributes, churn risk tier, LTV, stage failures, and open CS details into a non-null string ready for RAG retrieval and LLM prompting.
@@ -223,11 +274,15 @@ models:
           - not_null
 
   - name: fct_jp_appstore_daily_ranking
+    config:
+      contract:
+        enforced: true
     description: >
       [JA] Apple 日本App Store ゲームセールスランキング（Top 20・genre=6014）の日次時系列ファクトテーブル。単純なLAGではなく「直近の前回集計日」をLEFT JOINで厳密照合し、圏外からの返り咲き・新規ランクイン（is_new_entry）および急上昇（rank_delta / is_top5_mover）を算出します。初回日（比較ベースラインなし）は誤報防止のため has_prev_day_baseline=false とし、新規・急上昇フラグをすべて FALSE に抑止します。
       [EN] Daily time-series fact table for the Japan App Store Top 20 Grossing Games (genre=6014). Joins strictly against the previous available ranking snapshot date via (app_id, prev_ranking_date_jst) rather than cross-gap LAG(rank) so re-entries from outside Top 20 are accurately flagged as is_new_entry=TRUE. Includes cold-start protection (has_prev_day_baseline=FALSE suppresses anomaly flags when fewer than 2 snapshot dates exist).
     columns:
       - name: ranking_record_id
+        data_type: string
         description: >
           [JA] 決定論的サロゲート主キー（'<ranking_date_jst>_<app_id>' 形式）。日次×アプリ粒度の重複を防止します。
           [EN] Deterministic surrogate primary key formatted as '<ranking_date_jst>_<app_id>', uniquely identifying each daily chart entry.
@@ -235,72 +290,85 @@ models:
           - unique
           - not_null
       - name: ranking_date_jst
+        data_type: date
         description: >
           [JA] ランキング取得日（日本標準時 Asia/Tokyo の DATE 型）。パーティションキー。
           [EN] Chart snapshot date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the partition key.
         tests:
           - not_null
       - name: prev_ranking_date_jst
+        data_type: date
         description: >
           [JA] 当該日付の直前に存在する前回データ取得日（JST DATE）。初回日（履歴1日のみ）の場合は NULL。
           [EN] Immediately preceding available snapshot date in JST (DATE). NULL on the initial day when no prior baseline exists.
       - name: has_prev_day_baseline
+        data_type: bool
         description: >
           [JA] 比較対象となる前回取得日が存在するかを示す冷間起動保護フラグ（TRUE/FALSE）。FALSE の場合は is_new_entry と is_top5_mover が強制的に FALSE になります。
           [EN] Cold-start guard flag indicating whether a prior snapshot date exists (TRUE/FALSE). When FALSE, is_new_entry and is_top5_mover are forced to FALSE to prevent Day-1 false positives.
         tests:
           - not_null
       - name: rank
+        data_type: int64
         description: >
           [JA] 日本 App Store ゲームセールスランキング順位（1〜20 の INT64）。
           [EN] Chart position in the Japan App Store Top 20 Grossing Games (INT64, 1 to 20).
         tests:
           - not_null
       - name: app_id
+        data_type: string
         description: >
           [JA] Apple App Store のアプリ固有ID（im:id）。クラスタリングキーの1つ。
           [EN] Unique Apple App Store application identifier (im:id). Used as a clustering column.
         tests:
           - not_null
       - name: app_name
+        data_type: string
         description: >
           [JA] タイトル名（日本語 App Store 表示名称）。
           [EN] Game title as listed on the Japan App Store.
         tests:
           - not_null
       - name: publisher
+        data_type: string
         description: >
           [JA] パブリッシャー / デベロッパー名。
           [EN] Publisher or developer name.
         tests:
           - not_null
       - name: category
+        data_type: string
         description: >
           [JA] App Store 上のカテゴリ表記（例: ゲーム、ロールプレイング等）。
           [EN] App Store genre or category label.
         tests:
           - not_null
       - name: prev_day_rank
+        data_type: int64
         description: >
           [JA] 前回取得日（prev_ranking_date_jst）における当該アプリの順位。前回 Top 20 圏外または初回日の場合は NULL。
           [EN] Application rank on prev_ranking_date_jst. NULL if the game was outside Top 20 on that date or if has_prev_day_baseline is FALSE.
       - name: rank_delta
+        data_type: int64
         description: >
           [JA] 前回取得日比の順位変動（prev_day_rank - rank）。正の値は順位上昇、負の値は順位下落、比較不可時は NULL。
           [EN] Rank change versus prev_ranking_date_jst computed as (prev_day_rank - rank). Positive values indicate rank climb; negative values indicate rank drop; NULL when unavailable.
       - name: is_new_entry
+        data_type: bool
         description: >
           [JA] 前回取得日の Top 20 圏外から新規ランクイン・返り咲きしたかを示すフラグ。has_prev_day_baseline=FALSE の場合は常に FALSE。
           [EN] Boolean flag indicating whether the game entered or re-entered the Top 20 vs prev_ranking_date_jst. Always FALSE when has_prev_day_baseline is FALSE.
         tests:
           - not_null
       - name: is_top5_mover
+        data_type: bool
         description: >
           [JA] 当日 Top 5 入り かつ（前回圏外 または 3ランク以上急上昇）を示す注目競合フラグ。has_prev_day_baseline=FALSE の場合は常に FALSE。
           [EN] Boolean flag highlighting games in today's Top 5 that either newly entered Top 20 or climbed by 3+ ranks vs prev_ranking_date_jst. Always FALSE when has_prev_day_baseline is FALSE.
         tests:
           - not_null
       - name: ingested_at_jst
+        data_type: datetime
         description: >
           [JA] 外部 RSS データの取り込み実行日時（JST DATETIME）。
           [EN] Ingestion timestamp converted to Japan Standard Time (Asia/Tokyo, DATETIME).
@@ -308,11 +376,15 @@ models:
           - not_null
 
   - name: dim_games
+    config:
+      contract:
+        enforced: true
     description: >
       [JA] マルチゲームLiveOpsプラットフォームに登録されたゲームテナントのマスターディメンションテーブル（games/registry.yaml と同期）。プロジェクトIDや秘密情報は一切保持しません。
       [EN] Master dimension table of onboarded game tenants in the multi-game LiveOps platform (aligned with games/registry.yaml). Contains strictly non-sensitive tenant metadata without project IDs or secrets.
     columns:
       - name: game_id
+        data_type: string
         description: >
           [JA] ゲームテナントを一意に識別する小文字スネークケースの主キー（例: chrono_quest）。
           [EN] Lowercase snake_case primary key uniquely identifying each game tenant (e.g., chrono_quest).
@@ -320,30 +392,35 @@ models:
           - unique
           - not_null
       - name: display_name
+        data_type: string
         description: >
           [JA] ゲームの表示タイトル名称（例: Chrono Quest）。
           [EN] Human-readable display title of the game (e.g., Chrono Quest).
         tests:
           - not_null
       - name: region
+        data_type: string
         description: >
           [JA] 当該ゲームテナントのGCPデータ処理・BigQueryリージョン（例: asia-northeast1）。
           [EN] GCP hosting and BigQuery data residency region for the game tenant (e.g., asia-northeast1).
         tests:
           - not_null
       - name: is_enabled
+        data_type: bool
         description: >
           [JA] 本ゲームテナントのパイプラインおよび自動巡検が有効化されているかを示すブールフラグ（TRUE / FALSE）。
           [EN] Boolean flag indicating whether automated ELT and LiveOps inspection pipelines are enabled for this tenant.
         tests:
           - not_null
       - name: github_environment
+        data_type: string
         description: >
           [JA] CI/CD デプロイ時にシークレットやOIDC設定を解決するための GitHub Environment 名。
           [EN] GitHub Environment name used by CI/CD workflows to bind tenant-specific OIDC and project secrets.
         tests:
           - not_null
       - name: base_currency
+        data_type: string
         description: >
           [JA] 当該ゲームのKPI集計および売上レポートにおける基準通貨コード（ISO-4217 大文字、例: JPY）。
           [EN] Reporting base currency code (uppercase ISO-4217) used for KPI aggregation and revenue reporting (e.g., JPY).
@@ -353,6 +430,7 @@ models:
               arguments:
                 values: ['JPY', 'USD', 'KRW', 'TWD']
       - name: timezone
+        data_type: string
         description: >
           [JA] 日次集計およびレポート基準に用いる IANA タイムゾーン名（例: Asia/Tokyo）。
           [EN] IANA timezone identifier governing daily aggregation boundaries and reporting (e.g., Asia/Tokyo).
@@ -360,11 +438,15 @@ models:
           - not_null
 
   - name: dim_fx_rates
+    config:
+      contract:
+        enforced: true
     description: >
       [JA] 日次×通貨粒度の為替レートディメンションテーブル（対JPY換算）。dim_fx_rates_seed から連続カレンダーを生成し、休場日・未更新日は直近の有効レートを前方補完（forward-fill）します。rate_date_jst でパーティション分割、currency でクラスタリングされます。
       [EN] Daily currency exchange rate dimension table (quoted to JPY). Generates a continuous JST date spine from dim_fx_rates_seed and forward-fills missing/holiday dates using the most recent valid rate. Partitioned by rate_date_jst and clustered by currency.
     columns:
       - name: fx_rate_id
+        data_type: string
         description: >
           [JA] 決定論的単一列サロゲート主キー（'<rate_date_jst>_<currency>' 形式）。日付×通貨粒度の重複を防止します。
           [EN] Deterministic single-column surrogate primary key formatted as '<rate_date_jst>_<currency>', enforcing uniqueness at the date x currency grain.
@@ -372,12 +454,14 @@ models:
           - unique
           - not_null
       - name: rate_date_jst
+        data_type: date
         description: >
           [JA] 為替レートの適用対象日（日本標準時 Asia/Tokyo の DATE 型）。パーティションキー。
           [EN] Applicable exchange rate date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the partition key.
         tests:
           - not_null
       - name: currency
+        data_type: string
         description: >
           [JA] 取引元通貨の ISO-4217 コード（JPY, USD, KRW, TWD）。クラスタリングキー。
           [EN] Source billing ISO-4217 currency code (JPY, USD, KRW, TWD). Used as the clustering column.
@@ -387,18 +471,21 @@ models:
               arguments:
                 values: ['JPY', 'USD', 'KRW', 'TWD']
       - name: fx_rate_to_jpy
+        data_type: numeric
         description: >
           [JA] 対象通貨1単位あたりの日本円（JPY）換算レート（NUMERIC 型、常に正値で JPY は 1.0000 固定）。
           [EN] Exchange rate converting 1 unit of source currency to JPY (NUMERIC, strictly positive and always 1.0000 for JPY).
         tests:
           - not_null
       - name: is_forward_filled
+        data_type: bool
         description: >
           [JA] 当該日の生シードが存在せず直近有効レートを前方補完したかを示すフラグ（TRUE: 前方補完 / FALSE: 当日シード値）。
           [EN] Boolean flag indicating whether the rate was forward-filled from a prior anchor date (TRUE) or directly provided in the seed (FALSE).
         tests:
           - not_null
       - name: source_name
+        data_type: string
         description: >
           [JA] 適用された為替レートの参照元識別子（前方補完行には補完元レコードの source_name を継承）。
           [EN] Identifier of the reference source providing the exchange rate (inherited on forward-filled rows).
