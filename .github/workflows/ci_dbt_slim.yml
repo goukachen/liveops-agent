@@ -127,7 +127,7 @@ jobs:
             --select state:modified+ \
             --defer \
             --state dbt_project/prod_artifacts \
-            --exclude resource_type:seed
+            --exclude tag:raw_mock_seed
 
       - name: Run dbt CI full build fallback (no prod manifest)
         if: steps.fetch_manifest.outputs.has_manifest != 'true'
@@ -139,7 +139,7 @@ jobs:
             --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
             --target ci \
-            --exclude resource_type:seed
+            --exclude tag:raw_mock_seed
 
   llm-sql-review:
     name: LLM SQL Governance Review

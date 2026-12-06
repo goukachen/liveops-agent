@@ -27,8 +27,8 @@ models:
           - not_null
       - name: total_revenue_jpy
         description: >
-          [JA] 対象JST日の総売上金額（日本円 NUMERIC）。USD 決済は 1 USD = 150 JPY で換算して合算します。
-          [EN] Total daily gross revenue in Japanese Yen (NUMERIC). USD transactions are converted at 1 USD = 150 JPY.
+          [JA] 対象JST日の総売上金額（日本円 NUMERIC）。stg_payments にて dim_fx_rates の日次為替レート（通貨 × 決済JST日）を用いて JPY 換算した売上を合算します。
+          [EN] Total daily gross revenue in Japanese Yen (NUMERIC). Multi-currency transactions are converted in stg_payments using daily exchange rates from dim_fx_rates (by currency and payment JST date).
         tests:
           - not_null
       - name: arppu_jpy
@@ -92,8 +92,8 @@ models:
           - not_null
       - name: lifetime_value_jpy
         description: >
-          [JA] プレイヤーの累計課金額（日本円 NUMERIC、1 USD = 150 JPY 換算）。決済履歴がない場合は 0。
-          [EN] Cumulative Lifetime Value in JPY (NUMERIC, 1 USD = 150 JPY). Defaults to 0 when the player has no payment records.
+          [JA] プレイヤーの累計課金額（日本円 NUMERIC、dim_fx_rates の日次為替レートを用いて stg_payments で JPY 換算）。決済履歴がない場合は 0。
+          [EN] Cumulative Lifetime Value in JPY (NUMERIC, converted in stg_payments using daily exchange rates from dim_fx_rates). Defaults to 0 when the player has no payment records.
         tests:
           - not_null
       - name: total_payment_count
@@ -239,6 +239,104 @@ models:
         tests:
           - not_null
 
+  - name: dim_games
+    description: >
+      [JA] マルチゲームLiveOpsプラットフォームに登録されたゲームテナントのマスターディメンションテーブル（games/registry.yaml と同期）。プロジェクトIDや秘密情報は一切保持しません。
+      [EN] Master dimension table of onboarded game tenants in the multi-game LiveOps platform (aligned with games/registry.yaml). Contains strictly non-sensitive tenant metadata without project IDs or secrets.
+    columns:
+      - name: game_id
+        description: >
+          [JA] ゲームテナントを一意に識別する小文字スネークケースの主キー（例: chrono_quest）。
+          [EN] Lowercase snake_case primary key uniquely identifying each game tenant (e.g., chrono_quest).
+        tests:
+          - unique
+          - not_null
+      - name: display_name
+        description: >
+          [JA] ゲームの表示タイトル名称（例: Chrono Quest）。
+          [EN] Human-readable display title of the game (e.g., Chrono Quest).
+        tests:
+          - not_null
+      - name: region
+        description: >
+          [JA] 当該ゲームテナントのGCPデータ処理・BigQueryリージョン（例: asia-northeast1）。
+          [EN] GCP hosting and BigQuery data residency region for the game tenant (e.g., asia-northeast1).
+        tests:
+          - not_null
+      - name: is_enabled
+        description: >
+          [JA] 本ゲームテナントのパイプラインおよび自動巡検が有効化されているかを示すブールフラグ（TRUE / FALSE）。
+          [EN] Boolean flag indicating whether automated ELT and LiveOps inspection pipelines are enabled for this tenant.
+        tests:
+          - not_null
+      - name: github_environment
+        description: >
+          [JA] CI/CD デプロイ時にシークレットやOIDC設定を解決するための GitHub Environment 名。
+          [EN] GitHub Environment name used by CI/CD workflows to bind tenant-specific OIDC and project secrets.
+        tests:
+          - not_null
+      - name: base_currency
+        description: >
+          [JA] 当該ゲームのKPI集計および売上レポートにおける基準通貨コード（ISO-4217 大文字、例: JPY）。
+          [EN] Reporting base currency code (uppercase ISO-4217) used for KPI aggregation and revenue reporting (e.g., JPY).
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['JPY', 'USD', 'KRW', 'TWD']
+      - name: timezone
+        description: >
+          [JA] 日次集計およびレポート基準に用いる IANA タイムゾーン名（例: Asia/Tokyo）。
+          [EN] IANA timezone identifier governing daily aggregation boundaries and reporting (e.g., Asia/Tokyo).
+        tests:
+          - not_null
+
+  - name: dim_fx_rates
+    description: >
+      [JA] 日次×通貨粒度の為替レートディメンションテーブル（対JPY換算）。dim_fx_rates_seed から連続カレンダーを生成し、休場日・未更新日は直近の有効レートを前方補完（forward-fill）します。rate_date_jst でパーティション分割、currency でクラスタリングされます。
+      [EN] Daily currency exchange rate dimension table (quoted to JPY). Generates a continuous JST date spine from dim_fx_rates_seed and forward-fills missing/holiday dates using the most recent valid rate. Partitioned by rate_date_jst and clustered by currency.
+    columns:
+      - name: fx_rate_id
+        description: >
+          [JA] 決定論的単一列サロゲート主キー（'<rate_date_jst>_<currency>' 形式）。日付×通貨粒度の重複を防止します。
+          [EN] Deterministic single-column surrogate primary key formatted as '<rate_date_jst>_<currency>', enforcing uniqueness at the date x currency grain.
+        tests:
+          - unique
+          - not_null
+      - name: rate_date_jst
+        description: >
+          [JA] 為替レートの適用対象日（日本標準時 Asia/Tokyo の DATE 型）。パーティションキー。
+          [EN] Applicable exchange rate date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the partition key.
+        tests:
+          - not_null
+      - name: currency
+        description: >
+          [JA] 取引元通貨の ISO-4217 コード（JPY, USD, KRW, TWD）。クラスタリングキー。
+          [EN] Source billing ISO-4217 currency code (JPY, USD, KRW, TWD). Used as the clustering column.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['JPY', 'USD', 'KRW', 'TWD']
+      - name: fx_rate_to_jpy
+        description: >
+          [JA] 対象通貨1単位あたりの日本円（JPY）換算レート（NUMERIC 型、常に正値で JPY は 1.0000 固定）。
+          [EN] Exchange rate converting 1 unit of source currency to JPY (NUMERIC, strictly positive and always 1.0000 for JPY).
+        tests:
+          - not_null
+      - name: is_forward_filled
+        description: >
+          [JA] 当該日の生シードが存在せず直近有効レートを前方補完したかを示すフラグ（TRUE: 前方補完 / FALSE: 当日シード値）。
+          [EN] Boolean flag indicating whether the rate was forward-filled from a prior anchor date (TRUE) or directly provided in the seed (FALSE).
+        tests:
+          - not_null
+      - name: source_name
+        description: >
+          [JA] 適用された為替レートの参照元識別子（前方補完行には補完元レコードの source_name を継承）。
+          [EN] Identifier of the reference source providing the exchange rate (inherited on forward-filled rows).
+        tests:
+          - not_null
+
 sources:
   - name: analytics_marts_ml
     schema: analytics_marts
@@ -281,8 +379,8 @@ sources:
               - not_null
           - name: lifetime_value_jpy
             description: >
-              [JA] 基準日（as_of_date_jst）時点までのプレイヤー累計課金額（日本円 NUMERIC、1 USD = 150 JPY 換算）。
-              [EN] Cumulative player Lifetime Value in JPY (NUMERIC, 1 USD = 150 JPY) accrued on or before as_of_date_jst.
+              [JA] 基準日（as_of_date_jst）時点までのプレイヤー累計課金額（日本円 NUMERIC、dim_fx_rates の日次為替レートを用いて JPY 換算）。
+              [EN] Cumulative player Lifetime Value in JPY (NUMERIC, converted via daily exchange rates from dim_fx_rates) accrued on or before as_of_date_jst.
             tests:
               - not_null
           - name: churn_probability

@@ -17,6 +17,7 @@ from scripts import cleanup_ci_datasets
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DBT_DIR = PROJECT_ROOT / "dbt_project"
+DBT_PROJECT_YML_PATH = DBT_DIR / "dbt_project.yml"
 PROFILES_PATH = DBT_DIR / "profiles" / "profiles.yml"
 MACRO_PATH = DBT_DIR / "macros" / "generate_schema_name.sql"
 SOURCES_PATH = DBT_DIR / "models" / "staging" / "sources.yml"
@@ -140,6 +141,45 @@ def test_sources_yml_uses_schema_vars_with_defaults() -> None:
         sources_by_name["raw_game_ops"]["schema"]
         == "{{ var('raw_game_ops_schema', 'raw_game_ops') }}"
     )
+
+
+def test_dbt_project_seed_tag_and_schema_layering() -> None:
+    """Verify raw mock seeds and reference dimension seeds use isolated schemas and tags."""
+    parsed = _load_yaml(DBT_PROJECT_YML_PATH)
+    seeds_cfg = parsed["seeds"]["chrono_quest"]
+
+    # Must not attach raw_mock_seed globally at seeds.chrono_quest where dbt appends list configs.
+    assert "raw_mock_seed" not in (seeds_cfg.get("+tags") or [])
+
+    raw_mock_seeds = ("raw_users", "raw_events", "raw_payments", "raw_cs_tickets")
+    for seed_name in raw_mock_seeds:
+        cfg = seeds_cfg[seed_name]
+        assert cfg["+schema"] == "raw_game_ops"
+        assert cfg["+tags"] == ["raw_mock_seed"]
+        assert isinstance(cfg["+column_types"], dict)
+
+    dim_games_cfg = seeds_cfg["dim_games_seed"]
+    assert dim_games_cfg["+schema"] == "staging"
+    assert dim_games_cfg["+tags"] == ["reference_seed"]
+    assert dim_games_cfg["+column_types"] == {
+        "game_id": "string",
+        "display_name": "string",
+        "region": "string",
+        "enabled": "bool",
+        "github_environment": "string",
+        "base_currency": "string",
+        "timezone": "string",
+    }
+
+    dim_fx_cfg = seeds_cfg["dim_fx_rates_seed"]
+    assert dim_fx_cfg["+schema"] == "staging"
+    assert dim_fx_cfg["+tags"] == ["reference_seed"]
+    assert dim_fx_cfg["+column_types"] == {
+        "rate_date_jst": "date",
+        "currency": "string",
+        "fx_rate_to_jpy": "numeric",
+        "source_name": "string",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -419,16 +459,18 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
         "--select state:modified+",
         "--defer",
         "--state dbt_project/prod_artifacts",
-        "--exclude resource_type:seed",
+        "--exclude tag:raw_mock_seed",
     ):
         assert token in defer_step["run"]
+    assert "--exclude resource_type:seed" not in defer_step["run"]
 
     fallback_step = _step_by_name(slim_steps, "full build fallback")
     assert "has_manifest != 'true'" in fallback_step["if"]
     assert "--profiles-dir dbt_project/profiles" in fallback_step["run"]
     assert "--project-dir dbt_project" in fallback_step["run"]
     assert "--target ci" in fallback_step["run"]
-    assert "--exclude resource_type:seed" in fallback_step["run"]
+    assert "--exclude tag:raw_mock_seed" in fallback_step["run"]
+    assert "--exclude resource_type:seed" not in fallback_step["run"]
     assert "--defer" not in fallback_step["run"]
 
     review = jobs["llm-sql-review"]

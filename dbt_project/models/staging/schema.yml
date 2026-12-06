@@ -64,7 +64,7 @@ models:
           - not_null
 
   - name: stg_payments
-    description: "Standardized payment transactions view with USD converted to JPY (1 USD = 150 JPY) and timestamps converted to JST."
+    description: "Standardized payment transactions view with multi-currency amounts converted to JPY via daily rates from dim_fx_rates and timestamps converted to JST."
     columns:
       - name: payment_id
         description: "Primary key identifying each payment transaction."
@@ -89,9 +89,13 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: ['JPY', 'USD']
+                values: ['JPY', 'USD', 'KRW', 'TWD']
+      - name: fx_rate_to_jpy
+        description: "Daily exchange rate to JPY joined from dim_fx_rates on (currency, DATE(paid_at_jst))."
+        tests:
+          - not_null
       - name: amount_jpy
-        description: "Transaction amount normalized to JPY (1 USD = 150 JPY)."
+        description: "Transaction amount normalized to JPY using daily exchange rates from dim_fx_rates (ROUND(original_amount * fx_rate_to_jpy, 2))."
         tests:
           - not_null
       - name: paid_at_jst

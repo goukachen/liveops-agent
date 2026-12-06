@@ -17,9 +17,10 @@ clean-targets:
 
 seeds:
   chrono_quest:
-    +schema: raw_game_ops
     +quote_columns: false
     raw_users:
+      +schema: raw_game_ops
+      +tags: ['raw_mock_seed']
       +column_types:
         user_id: string
         username: string
@@ -28,6 +29,8 @@ seeds:
         is_test_account: bool
         created_at_utc: timestamp
     raw_events:
+      +schema: raw_game_ops
+      +tags: ['raw_mock_seed']
       +column_types:
         event_id: string
         user_id: string
@@ -36,6 +39,8 @@ seeds:
         duration_sec: int64
         event_timestamp_utc: timestamp
     raw_payments:
+      +schema: raw_game_ops
+      +tags: ['raw_mock_seed']
       +column_types:
         payment_id: string
         user_id: string
@@ -44,6 +49,8 @@ seeds:
         currency: string
         paid_at_utc: timestamp
     raw_cs_tickets:
+      +schema: raw_game_ops
+      +tags: ['raw_mock_seed']
       +column_types:
         ticket_id: string
         user_id: string
@@ -51,6 +58,25 @@ seeds:
         status: string
         message: string
         created_at_utc: timestamp
+    dim_games_seed:
+      +schema: staging
+      +tags: ['reference_seed']
+      +column_types:
+        game_id: string
+        display_name: string
+        region: string
+        enabled: bool
+        github_environment: string
+        base_currency: string
+        timezone: string
+    dim_fx_rates_seed:
+      +schema: staging
+      +tags: ['reference_seed']
+      +column_types:
+        rate_date_jst: date
+        currency: string
+        fx_rate_to_jpy: numeric
+        source_name: string
 
 models:
   chrono_quest:
