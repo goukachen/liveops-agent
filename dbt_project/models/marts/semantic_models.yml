@@ -1,0 +1,220 @@
+version: 2
+
+semantic_models:
+  - name: daily_kpi_metrics
+    model: ref('fct_daily_kpi_summary')
+    description: >
+      [JA] ゲーム全体のJST日次KPIサマリー（fct_daily_kpi_summary）に基づくセマンティックモデル。DAU・課金ユーザー数・総売上（JPY）・ログイン数・ステージクリア/失敗数・CS問い合わせ数を日次×ゲーム粒度で集計します。
+      [EN] Semantic model built on fct_daily_kpi_summary at the JST daily x game grain, exposing DAU, paying users, total revenue (JPY), logins, stage clears/fails, and CS ticket counts.
+    defaults:
+      agg_time_dimension: metric_date_jst
+    entities:
+      - name: daily_kpi_day
+        type: primary
+        expr: concat(game_id, '_', cast(metric_date_jst as string))
+        description: >
+          [JA] 日次KPIレコードを一意に識別する主エンティティキー（game_id と metric_date_jst の複合識別子）。
+          [EN] Primary entity key uniquely identifying each daily KPI summary row (game_id combined with metric_date_jst).
+      - name: game
+        type: foreign
+        expr: game_id
+        description: >
+          [JA] ゲームテナントを識別する外部エンティティキー。
+          [EN] Foreign entity key identifying the game tenant.
+    dimensions:
+      - name: metric_date_jst
+        type: time
+        type_params:
+          time_granularity: day
+        description: >
+          [JA] 集計対象日（日本標準時 Asia/Tokyo の日次時間ディメンション）。
+          [EN] Target KPI aggregation date (daily time dimension in Asia/Tokyo).
+      - name: game_id
+        type: categorical
+        description: >
+          [JA] ゲームテナント識別子（例: chrono_quest）。
+          [EN] Game tenant identifier (e.g., chrono_quest).
+    measures:
+      - name: dau
+        agg: sum
+        description: >
+          [JA] 日次アクティブユーザー数の日次合算メジャー。
+          [EN] Sum of Daily Active Users across selected days.
+      - name: paying_users
+        agg: sum
+        description: >
+          [JA] 日次課金ユーザー数の日次合算メジャー。
+          [EN] Sum of daily paying users across selected days.
+      - name: total_revenue_jpy
+        agg: sum
+        description: >
+          [JA] 総売上金額（日本円 JPY）の合算メジャー。
+          [EN] Sum of gross daily revenue in Japanese Yen (JPY).
+      - name: total_login_count
+        agg: sum
+        description: >
+          [JA] 総ログインイベント回数の合算メジャー。
+          [EN] Sum of login events across selected days.
+      - name: total_stage_clear_count
+        agg: sum
+        description: >
+          [JA] 総ステージクリア回数の合算メジャー。
+          [EN] Sum of stage_clear events across selected days.
+      - name: total_stage_fail_count
+        agg: sum
+        description: >
+          [JA] 総ステージ失敗回数の合算メジャー。
+          [EN] Sum of stage_fail events across selected days.
+      - name: total_cs_ticket_count
+        agg: sum
+        description: >
+          [JA] 総カスタマーサポート問い合わせ件数の合算メジャー。
+          [EN] Sum of customer support tickets created across selected days.
+
+  - name: game_events_metrics
+    model: ref('fct_game_events')
+    description: >
+      [JA] 統一ゲーム内イベントファクト（fct_game_events）に基づくセマンティックモデル。ステージ別・イベント種別ごとの試行回数や失敗率分析を可能にします（PII非保持）。
+      [EN] Semantic model built on fct_game_events at the gameplay event grain for stage-level and event-type funnel/failure analysis without PII.
+    defaults:
+      agg_time_dimension: event_date_jst
+    entities:
+      - name: event
+        type: primary
+        expr: event_id
+        description: >
+          [JA] 重複排除済みゲーム内イベントの主エンティティキー。
+          [EN] Primary entity key uniquely identifying each deduplicated gameplay event.
+      - name: player
+        type: foreign
+        expr: user_id
+        description: >
+          [JA] PIIを含まないプレイヤー識別子（user_id）の外部エンティティキー。
+          [EN] Foreign entity key for the PII-free player identifier (user_id).
+      - name: game
+        type: foreign
+        expr: game_id
+        description: >
+          [JA] ゲームテナントを識別する外部エンティティキー。
+          [EN] Foreign entity key identifying the game tenant.
+    dimensions:
+      - name: event_date_jst
+        type: time
+        type_params:
+          time_granularity: day
+        description: >
+          [JA] イベント発生日（日本標準時 Asia/Tokyo の日次時間ディメンション）。
+          [EN] Event occurrence date (daily time dimension in Asia/Tokyo).
+      - name: game_id
+        type: categorical
+        description: >
+          [JA] ゲームテナント識別子。
+          [EN] Game tenant identifier.
+      - name: event_type
+        type: categorical
+        description: >
+          [JA] 標準化されたゲーム内イベント種別（login / stage_clear / stage_fail）。
+          [EN] Standardized telemetry event type (login, stage_clear, or stage_fail).
+      - name: stage_id
+        type: categorical
+        description: >
+          [JA] 対象ステージ識別子（例: STG_08, STG_10）。ログインイベントでは NULL。
+          [EN] Target stage identifier (e.g., STG_08, STG_10); NULL for login events.
+    measures:
+      - name: event_count
+        agg: count
+        expr: event_id
+        description: >
+          [JA] ゲーム内イベントの総件数。
+          [EN] Total count of gameplay events.
+      - name: stage_clear_events
+        agg: sum
+        expr: case when event_type = 'stage_clear' then 1 else 0 end
+        description: >
+          [JA] ステージクリア（stage_clear）イベントの件数。
+          [EN] Count of stage_clear gameplay events.
+      - name: stage_fail_events
+        agg: sum
+        expr: case when event_type = 'stage_fail' then 1 else 0 end
+        create_metric: true
+        description: >
+          [JA] ステージ失敗（stage_fail）イベントの件数。
+          [EN] Count of stage_fail gameplay events.
+      - name: stage_attempt_events
+        agg: sum
+        expr: case when event_type in ('stage_clear', 'stage_fail') then 1 else 0 end
+        create_metric: true
+        description: >
+          [JA] ステージ挑戦イベント（stage_clear および stage_fail）の合計件数。
+          [EN] Total count of stage attempt events (stage_clear plus stage_fail).
+
+  - name: player_churn_metrics
+    model: ref('mart_ai_player_churn_context')
+    description: >
+      [JA] AI離脱予測コンテキストマート（mart_ai_player_churn_context）に基づくプレイヤー粒度セマンティックモデル。PIIを完全に除外し、プラットフォーム・国・離脱リスク区分別のプレイヤー数や累計LTVを集計します。
+      [EN] Player-grain semantic model built on mart_ai_player_churn_context. Strictly PII-free, enabling player counts, high-risk churn cohorts, and cumulative LTV breakdowns by platform, country, and churn risk tier.
+    defaults:
+      agg_time_dimension: created_date_jst
+    entities:
+      - name: player
+        type: primary
+        expr: user_id
+        description: >
+          [JA] PIIを含まない非テストプレイヤー識別子（user_id）の主エンティティキー。
+          [EN] Primary entity key uniquely identifying each non-test player via PII-free user_id.
+      - name: game
+        type: foreign
+        expr: game_id
+        description: >
+          [JA] ゲームテナントを識別する外部エンティティキー。
+          [EN] Foreign entity key identifying the game tenant.
+    dimensions:
+      - name: created_date_jst
+        type: time
+        expr: date(created_at_jst)
+        type_params:
+          time_granularity: day
+        description: >
+          [JA] アカウント作成日（created_at_jst を JST DATE 型へ変換した日次時間ディメンション）。
+          [EN] Account registration date in JST (derived via DATE(created_at_jst) at day granularity).
+      - name: game_id
+        type: categorical
+        description: >
+          [JA] ゲームテナント識別子。
+          [EN] Game tenant identifier.
+      - name: platform
+        type: categorical
+        description: >
+          [JA] プレイヤーの利用プラットフォーム（iOS / Android / PC）。
+          [EN] Player device platform (iOS, Android, or PC).
+      - name: country
+        type: categorical
+        description: >
+          [JA] プレイヤーの登録国コード（ISO-3166 alpha-2）。
+          [EN] Player registration country code (ISO-3166 alpha-2).
+      - name: churn_risk_level
+        type: categorical
+        description: >
+          [JA] 離脱リスク区分（High / Medium / Low）。
+          [EN] Player churn risk tier (High, Medium, or Low).
+    measures:
+      - name: player_count
+        agg: count
+        expr: user_id
+        create_metric: true
+        description: >
+          [JA] 非テストプレイヤーの総数。
+          [EN] Count of non-test players.
+      - name: high_risk_player_count
+        agg: sum
+        expr: case when churn_risk_level = 'High' then 1 else 0 end
+        description: >
+          [JA] 離脱リスク区分が高リスク（churn_risk_level = 'High'）のプレイヤー数。
+          [EN] Count of players classified in the High churn risk tier.
+      - name: cumulative_ltv_jpy
+        agg: sum
+        expr: lifetime_value_jpy
+        create_metric: true
+        description: >
+          [JA] プレイヤー累計課金額（lifetime_value_jpy、日本円 JPY）の合計値。
+          [EN] Sum of cumulative player Lifetime Value in JPY (lifetime_value_jpy).
