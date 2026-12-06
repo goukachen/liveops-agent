@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
+from google.genai import errors as genai_errors
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 REVIEWER_SCRIPT_PATH = PROJECT_ROOT / ".github" / "scripts" / "llm_sql_reviewer.py"
@@ -294,9 +295,9 @@ def test_main_sdk_or_network_exception_exits_1(
 
     if provider == "gemini":
         mock_client = MagicMock()
-        mock_client.models.generate_content.side_effect = OSError("Gemini API timeout")
+        mock_client.models.generate_content.side_effect = OSError("Gemini API bad request (400)")
         monkeypatch.setattr(reviewer.genai, "Client", MagicMock(return_value=mock_client))
-        expected_msg = "Gemini API timeout"
+        expected_msg = "Gemini API bad request (400)"
     else:
         mock_openai = MagicMock()
         mock_openai.chat.completions.create.side_effect = OSError("DeepSeek connection reset")
@@ -307,9 +308,256 @@ def test_main_sdk_or_network_exception_exits_1(
         reviewer.main()
 
     assert exc_info.value.code == 1
+    if provider == "gemini":
+        assert mock_client.models.generate_content.call_count == 1
+    else:
+        assert mock_openai.chat.completions.create.call_count == 1
     err = capsys.readouterr().err
     assert "Error:" in err
     assert expected_msg in err
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (
+            genai_errors.ServerError(
+                503,
+                {
+                    "error": {
+                        "code": 503,
+                        "message": "This model is currently experiencing high demand.",
+                        "status": "UNAVAILABLE",
+                    }
+                },
+            ),
+            True,
+        ),
+        (RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded"), True),
+        (RuntimeError("HTTP 500 Internal Server Error"), True),
+        (RuntimeError("502 Bad Gateway"), True),
+        (RuntimeError("504 Gateway Timeout"), True),
+        (RuntimeError("Model overloaded, please try again"), True),
+        (RuntimeError("Rate limit reached"), True),
+        (RuntimeError("Request timed out"), True),
+        (OSError("Gemini API timeout"), True),
+        (TimeoutError("deadline exceeded"), True),
+        (RuntimeError("Gemini API returned an empty review response."), False),
+        (RuntimeError("DeepSeek API returned an empty review response."), False),
+        (RuntimeError("Unexpected response from DeepSeek API: None"), False),
+        (ValueError("400 INVALID_ARGUMENT"), False),
+        (OSError("DeepSeek connection reset"), False),
+    ],
+)
+def test_is_transient_llm_error_classification(exc: Exception, expected: bool) -> None:
+    """Verify transient 503/429/timeout detection never misclassifies empty-response errors."""
+    reviewer = _load_reviewer_module()
+    assert reviewer.is_transient_llm_error(exc) is expected
+
+
+def test_main_transient_503_retries_and_succeeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """503 UNAVAILABLE triggers exponential backoff retries and succeeds on later attempt."""
+    reviewer = _load_reviewer_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    (tmp_path / "pr_diff.txt").write_text("+select 1", encoding="utf-8")
+
+    err_503 = genai_errors.ServerError(
+        503,
+        {
+            "error": {
+                "code": 503,
+                "message": "This model is currently experiencing high demand.",
+                "status": "UNAVAILABLE",
+            }
+        },
+    )
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = [
+        err_503,
+        err_503,
+        SimpleNamespace(text="1. **总体结论**：`PASS`\n重试成功。"),
+    ]
+    monkeypatch.setattr(reviewer.genai, "Client", MagicMock(return_value=mock_client))
+
+    sleep_calls: list[float] = []
+    reviewer.main(sleep_fn=sleep_calls.append)
+
+    assert mock_client.models.generate_content.call_count == 3
+    assert sleep_calls == [2.0, 4.0]
+    comment_text = (tmp_path / "review_comment.md").read_text(encoding="utf-8")
+    assert comment_text.startswith("## 🤖 LLM SQL Governance Review (Gemini)\n\n")
+    assert "重试成功。" in comment_text
+    assert "retrying in" in capsys.readouterr().err
+
+
+def test_main_gemini_503_exhausts_retries_and_falls_back_to_deepseek(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Persistent Gemini 503 errors fall back to DeepSeek and use DeepSeek's comment header."""
+    reviewer = _load_reviewer_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "dummy-deepseek-key")
+    (tmp_path / "pr_diff.txt").write_text(
+        "+select user_id from staging.stg_users",
+        encoding="utf-8",
+    )
+
+    err_503 = genai_errors.ServerError(
+        503,
+        {
+            "error": {
+                "code": 503,
+                "message": "This model is currently experiencing high demand.",
+                "status": "UNAVAILABLE",
+            }
+        },
+    )
+    mock_gemini = MagicMock()
+    mock_gemini.models.generate_content.side_effect = err_503
+    monkeypatch.setattr(reviewer.genai, "Client", MagicMock(return_value=mock_gemini))
+
+    mock_openai = MagicMock()
+    mock_openai.chat.completions.create.return_value = SimpleNamespace(
+        choices=[
+            SimpleNamespace(message=SimpleNamespace(content="1. **总体结论**：`PASS`\n降级完成。"))
+        ]
+    )
+    monkeypatch.setattr(reviewer, "OpenAI", MagicMock(return_value=mock_openai))
+
+    sleep_calls: list[float] = []
+    reviewer.main(sleep_fn=sleep_calls.append)
+
+    assert mock_gemini.models.generate_content.call_count == reviewer.DEFAULT_MAX_RETRIES + 1
+    assert sleep_calls == [2.0, 4.0, 8.0]
+    assert mock_openai.chat.completions.create.call_count == 1
+
+    comment_text = (tmp_path / "review_comment.md").read_text(encoding="utf-8")
+    assert comment_text.startswith("## 🤖 LLM SQL Governance Review (DeepSeek)\n\n")
+    assert "降级完成。" in comment_text
+
+    err = capsys.readouterr().err
+    assert "Falling back to DeepSeek" in err
+
+
+def test_main_gemini_503_without_fallback_key_exits_1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Persistent Gemini 503 without DEEPSEEK_API_KEY exits 1 after exhausting retries."""
+    reviewer = _load_reviewer_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    (tmp_path / "pr_diff.txt").write_text("+select 1", encoding="utf-8")
+
+    err_503 = genai_errors.ServerError(
+        503,
+        {
+            "error": {
+                "code": 503,
+                "message": "This model is currently experiencing high demand.",
+                "status": "UNAVAILABLE",
+            }
+        },
+    )
+    mock_gemini = MagicMock()
+    mock_gemini.models.generate_content.side_effect = err_503
+    monkeypatch.setattr(reviewer.genai, "Client", MagicMock(return_value=mock_gemini))
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(reviewer.time, "sleep", sleep_calls.append)
+
+    with pytest.raises(SystemExit) as exc_info:
+        reviewer.main()
+
+    assert exc_info.value.code == 1
+    assert mock_gemini.models.generate_content.call_count == reviewer.DEFAULT_MAX_RETRIES + 1
+    assert sleep_calls == [2.0, 4.0, 8.0]
+    assert not (tmp_path / "review_comment.md").exists()
+    err = capsys.readouterr().err
+    assert "503" in err
+    assert "UNAVAILABLE" in err
+
+
+def test_main_deepseek_429_falls_back_to_gemini(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Symmetric fallback: persistent DeepSeek 429 falls back to Gemini when key is set."""
+    reviewer = _load_reviewer_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "dummy-deepseek-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    (tmp_path / "pr_diff.txt").write_text("+select 1", encoding="utf-8")
+
+    mock_openai = MagicMock()
+    mock_openai.chat.completions.create.side_effect = RuntimeError("429 Too Many Requests")
+    monkeypatch.setattr(reviewer, "OpenAI", MagicMock(return_value=mock_openai))
+
+    mock_gemini = MagicMock()
+    mock_gemini.models.generate_content.return_value = SimpleNamespace(text="Gemini fallback OK")
+    monkeypatch.setattr(reviewer.genai, "Client", MagicMock(return_value=mock_gemini))
+
+    sleep_calls: list[float] = []
+    reviewer.main(sleep_fn=sleep_calls.append)
+
+    assert mock_openai.chat.completions.create.call_count == reviewer.DEFAULT_MAX_RETRIES + 1
+    assert sleep_calls == [2.0, 4.0, 8.0]
+    assert mock_gemini.models.generate_content.call_count == 1
+    comment_text = (tmp_path / "review_comment.md").read_text(encoding="utf-8")
+    assert comment_text.startswith("## 🤖 LLM SQL Governance Review (Gemini)\n\n")
+    assert "Gemini fallback OK" in comment_text
+    assert "Falling back to Gemini" in capsys.readouterr().err
+
+
+def test_main_gemini_503_and_deepseek_fallback_failure_exits_1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When both primary Gemini and fallback DeepSeek fail, exits with code 1."""
+    reviewer = _load_reviewer_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "dummy-deepseek-key")
+    (tmp_path / "pr_diff.txt").write_text("+select 1", encoding="utf-8")
+
+    mock_gemini = MagicMock()
+    mock_gemini.models.generate_content.side_effect = RuntimeError("503 UNAVAILABLE")
+    monkeypatch.setattr(reviewer.genai, "Client", MagicMock(return_value=mock_gemini))
+
+    mock_openai = MagicMock()
+    mock_openai.chat.completions.create.side_effect = RuntimeError("DeepSeek 502 Bad Gateway")
+    monkeypatch.setattr(reviewer, "OpenAI", MagicMock(return_value=mock_openai))
+
+    sleep_calls: list[float] = []
+    with pytest.raises(SystemExit) as exc_info:
+        reviewer.main(sleep_fn=sleep_calls.append)
+
+    assert exc_info.value.code == 1
+    assert mock_gemini.models.generate_content.call_count == reviewer.DEFAULT_MAX_RETRIES + 1
+    assert mock_openai.chat.completions.create.call_count == reviewer.DEFAULT_MAX_RETRIES + 1
+    assert len(sleep_calls) == reviewer.DEFAULT_MAX_RETRIES * 2
+    assert not (tmp_path / "review_comment.md").exists()
+    err = capsys.readouterr().err
+    assert "503 UNAVAILABLE" in err
+    assert "502 Bad Gateway" in err
 
 
 # ---------------------------------------------------------------------------

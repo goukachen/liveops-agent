@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from google import genai
@@ -16,12 +19,41 @@ SUPPORTED_PROVIDERS: tuple[str, ...] = ("gemini", "deepseek")
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BASE_DELAY_SEC = 2.0
 MAX_DIFF_CHARS = 25_000
 SKIP_REVIEW_MESSAGE = "No SQL or YAML changes detected. Skipping LLM SQL Governance Review."
+
+_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_STATUS_CODE_RE = re.compile(r"\b(?:429|500|502|503|504)\b")
+_TRANSIENT_ERROR_TOKENS: tuple[str, ...] = (
+    "UNAVAILABLE",
+    "RESOURCE_EXHAUSTED",
+    "HIGH DEMAND",
+    "OVERLOADED",
+    "RATE LIMIT",
+    "RATE_LIMIT",
+    "TOO MANY REQUESTS",
+    "TIMED OUT",
+    "TIMEOUT",
+    "DEADLINE_EXCEEDED",
+    "BAD GATEWAY",
+    "GATEWAY TIMEOUT",
+    "SERVICE UNAVAILABLE",
+    "TRY AGAIN",
+)
 
 _PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "gemini": "Gemini",
     "deepseek": "DeepSeek",
+}
+_PROVIDER_ENV_KEYS: dict[str, str] = {
+    "gemini": "GEMINI_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+}
+_FALLBACK_PROVIDERS: dict[str, str] = {
+    "gemini": "deepseek",
+    "deepseek": "gemini",
 }
 
 
@@ -109,7 +141,81 @@ def call_deepseek(
     return review_text
 
 
-def main() -> None:
+def _is_single_transient_error(exc: BaseException) -> bool:
+    """Check whether a single exception instance represents a transient LLM error."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if any("timeout" in cls.__name__.lower() for cls in type(exc).__mro__):
+        return True
+
+    for attr in ("code", "status_code"):
+        raw_code = getattr(exc, attr, None)
+        if isinstance(raw_code, int) and raw_code in _TRANSIENT_STATUS_CODES:
+            return True
+        if isinstance(raw_code, str) and raw_code.strip().isdigit():
+            if int(raw_code.strip()) in _TRANSIENT_STATUS_CODES:
+                return True
+
+    raw_status = getattr(exc, "status", None)
+    if isinstance(raw_status, str) and raw_status.strip().upper() in _TRANSIENT_ERROR_TOKENS:
+        return True
+
+    err_upper = str(exc).upper()
+    if _TRANSIENT_STATUS_CODE_RE.search(err_upper):
+        return True
+    return any(token in err_upper for token in _TRANSIENT_ERROR_TOKENS)
+
+
+def is_transient_llm_error(exc: Exception) -> bool:
+    """Return True for transient service-unavailable, rate-limit, or timeout errors."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _is_single_transient_error(current):
+            return True
+        current = current.__cause__
+    return False
+
+
+def call_with_retry(
+    fn: Callable[[], str],
+    *,
+    provider_label: str,
+    max_retries: int | None = None,
+    base_delay_sec: float | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> str:
+    """Invoke fn with exponential backoff retries when encountering transient LLM errors."""
+    retries = max(0, DEFAULT_MAX_RETRIES if max_retries is None else max_retries)
+    base_delay = DEFAULT_RETRY_BASE_DELAY_SEC if base_delay_sec is None else base_delay_sec
+    resolved_sleep = time.sleep if sleep_fn is None else sleep_fn
+
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= retries or not is_transient_llm_error(exc):
+                raise
+            delay = base_delay * (2**attempt)
+            print(
+                f"Warning: {provider_label} transient error ({exc}); "
+                f"retrying in {delay:.1f}s (retry {attempt + 1}/{retries})...",
+                file=sys.stderr,
+            )
+            resolved_sleep(delay)
+
+    raise AssertionError("Unreachable")  # pragma: no cover
+
+
+def _invoke_provider(provider: str, prompt: str, api_key: str) -> str:
+    """Dispatch a review prompt to the requested LLM provider."""
+    if provider == "gemini":
+        return call_gemini(prompt, api_key=api_key)
+    return call_deepseek(prompt, api_key=api_key)
+
+
+def main(sleep_fn: Callable[[float], None] | None = None) -> None:
     """Read PR SQL/YAML diff, invoke configured LLM review, and write review_comment.md."""
     diff_path = Path("pr_diff.txt")
     if not diff_path.exists():
@@ -131,28 +237,51 @@ def main() -> None:
     agents_md = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
     prompt = build_review_prompt(agents_md, diff_content)
 
-    if provider == "gemini":
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            print("Error: GEMINI_API_KEY environment variable is not set.", file=sys.stderr)
-            sys.exit(1)
-        try:
-            review_text = call_gemini(prompt, api_key=api_key)
-        except Exception as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-        if not api_key:
-            print("Error: DEEPSEEK_API_KEY environment variable is not set.", file=sys.stderr)
-            sys.exit(1)
-        try:
-            review_text = call_deepseek(prompt, api_key=api_key)
-        except Exception as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+    primary_env_key = _PROVIDER_ENV_KEYS[provider]
+    primary_api_key = os.environ.get(primary_env_key, "").strip()
+    if not primary_api_key:
+        print(f"Error: {primary_env_key} environment variable is not set.", file=sys.stderr)
+        sys.exit(1)
+
+    primary_label = _PROVIDER_DISPLAY_NAMES[provider]
+    active_provider = provider
+    try:
+        review_text = call_with_retry(
+            lambda: _invoke_provider(provider, prompt, primary_api_key),
+            provider_label=primary_label,
+            sleep_fn=sleep_fn,
+        )
+    except Exception as primary_exc:
+        fallback_provider = _FALLBACK_PROVIDERS[provider]
+        fallback_env_key = _PROVIDER_ENV_KEYS[fallback_provider]
+        fallback_api_key = os.environ.get(fallback_env_key, "").strip()
+
+        if not is_transient_llm_error(primary_exc) or not fallback_api_key:
+            print(f"Error: {primary_exc}", file=sys.stderr)
             sys.exit(1)
 
-    provider_label = _PROVIDER_DISPLAY_NAMES[provider]
+        fallback_label = _PROVIDER_DISPLAY_NAMES[fallback_provider]
+        print(
+            f"Warning: {primary_label} failed after retries with transient error "
+            f"({primary_exc}). Falling back to {fallback_label}...",
+            file=sys.stderr,
+        )
+        try:
+            review_text = call_with_retry(
+                lambda: _invoke_provider(fallback_provider, prompt, fallback_api_key),
+                provider_label=fallback_label,
+                sleep_fn=sleep_fn,
+            )
+            active_provider = fallback_provider
+        except Exception as fallback_exc:
+            print(
+                f"Error: {primary_label} failed ({primary_exc}); "
+                f"fallback {fallback_label} also failed ({fallback_exc}).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    provider_label = _PROVIDER_DISPLAY_NAMES[active_provider]
     comment_body = f"## 🤖 LLM SQL Governance Review ({provider_label})\n\n{review_text}\n"
     Path("review_comment.md").write_text(comment_body, encoding="utf-8")
     print(f"Generated review_comment.md using provider '{provider_label}'.")
