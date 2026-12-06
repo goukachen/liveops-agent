@@ -24,6 +24,11 @@ if str(_MODULE_DIR) not in sys.path:
 
 from security_guardrails import mask_pii_data  # noqa: E402
 
+try:
+    from ai_demo import tenant_config as _tenant_config  # noqa: E402
+except ImportError:
+    import tenant_config as _tenant_config  # noqa: E402
+
 ALLOWED_DATASET = "analytics_marts"
 MAX_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cost circuit breaker
 MAX_PREVIEW_ROWS = 50
@@ -36,9 +41,12 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-chat"
 DEFAULT_BQ_LOCATION = "asia-northeast1"
 JST = datetime.timezone(datetime.timedelta(hours=9))
-KNOWLEDGE_BASE_DIR = Path(__file__).resolve().parent / "knowledge_base"
-GAME_OPS_BENCHMARKS_PATH = KNOWLEDGE_BASE_DIR / "game_ops_benchmarks.md"
-INTERNAL_DOCS_DIR = KNOWLEDGE_BASE_DIR / "internal_docs"
+_DEFAULT_KB_DIR = _tenant_config.get_tenant_knowledge_base_dir(_tenant_config.DEFAULT_GAME_ID)
+_DEFAULT_BENCHMARKS_PATH = _DEFAULT_KB_DIR / "game_ops_benchmarks.md"
+_DEFAULT_INTERNAL_DOCS_DIR = _DEFAULT_KB_DIR / "internal_docs"
+KNOWLEDGE_BASE_DIR = _DEFAULT_KB_DIR
+GAME_OPS_BENCHMARKS_PATH = _DEFAULT_BENCHMARKS_PATH
+INTERNAL_DOCS_DIR = _DEFAULT_INTERNAL_DOCS_DIR
 JP_APPSTORE_RSS_URL_TEMPLATE = (
     "https://itunes.apple.com/jp/rss/topgrossingapplications/limit={limit}/genre=6014/json"
 )
@@ -465,30 +473,77 @@ def run_bigquery_query(
 run_safe_query = run_bigquery_query
 
 
-def load_game_ops_benchmarks() -> str:
-    """Load optional static game operations benchmarks Markdown if present."""
-    if not GAME_OPS_BENCHMARKS_PATH.is_file():
+def _resolve_kb_paths(
+    game_id: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> tuple[Path, Path]:
+    """Resolve benchmarks file and internal_docs dir via tenant_config or monkeypatched globals."""
+    if (
+        game_id is None
+        and project_root is None
+        and (
+            KNOWLEDGE_BASE_DIR != _DEFAULT_KB_DIR
+            or GAME_OPS_BENCHMARKS_PATH != _DEFAULT_BENCHMARKS_PATH
+            or INTERNAL_DOCS_DIR != _DEFAULT_INTERNAL_DOCS_DIR
+        )
+    ):
+        benchmarks_path = (
+            GAME_OPS_BENCHMARKS_PATH
+            if GAME_OPS_BENCHMARKS_PATH != _DEFAULT_BENCHMARKS_PATH
+            else KNOWLEDGE_BASE_DIR / "game_ops_benchmarks.md"
+        )
+        internal_docs_dir = (
+            INTERNAL_DOCS_DIR
+            if INTERNAL_DOCS_DIR != _DEFAULT_INTERNAL_DOCS_DIR
+            else KNOWLEDGE_BASE_DIR / "internal_docs"
+        )
+        return benchmarks_path, internal_docs_dir
+
+    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id, project_root=project_root)
+    return tenant_cfg.game_ops_benchmarks_path, tenant_cfg.internal_docs_dir
+
+
+def load_game_ops_benchmarks(
+    game_id: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> str:
+    """Load optional static game operations benchmarks Markdown for the active tenant."""
+    benchmarks_path, _ = _resolve_kb_paths(game_id=game_id, project_root=project_root)
+    if not benchmarks_path.is_file():
         return ""
     try:
-        return GAME_OPS_BENCHMARKS_PATH.read_text(encoding="utf-8").strip()
+        return benchmarks_path.read_text(encoding="utf-8").strip()
     except OSError as exc:
         print(
-            f"[Warning] Failed to read game_ops_benchmarks.md: {exc}",
+            f"[Warning] Failed to read {benchmarks_path.name}: {exc}",
             file=sys.stderr,
         )
         return ""
 
 
-def load_knowledge_base() -> str:
-    """Load game_ops_benchmarks.md and all internal_docs/*.md files as UTF-8 context."""
+def load_knowledge_base(
+    game_id: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> str:
+    """Load game_ops_benchmarks.md and all internal_docs/*.md files for the active tenant."""
+    benchmarks_path, internal_docs_dir = _resolve_kb_paths(
+        game_id=game_id,
+        project_root=project_root,
+    )
     sections: list[str] = []
 
-    benchmarks = load_game_ops_benchmarks()
+    if game_id is None and project_root is None:
+        benchmarks = load_game_ops_benchmarks()
+    else:
+        benchmarks = load_game_ops_benchmarks(game_id=game_id, project_root=project_root)
     if benchmarks:
-        sections.append(f"--- [Benchmark Doc: {GAME_OPS_BENCHMARKS_PATH.name}] ---\n{benchmarks}")
+        sections.append(f"--- [Benchmark Doc: {benchmarks_path.name}] ---\n{benchmarks}")
 
-    if INTERNAL_DOCS_DIR.is_dir():
-        for doc_path in sorted(INTERNAL_DOCS_DIR.glob("*.md")):
+    if internal_docs_dir.is_dir():
+        for doc_path in sorted(internal_docs_dir.glob("*.md")):
             try:
                 content = doc_path.read_text(encoding="utf-8").strip()
             except OSError as exc:

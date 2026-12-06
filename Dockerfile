@@ -12,6 +12,7 @@ RUN uv sync --frozen --only-group agent --no-install-project --no-dev
 
 ENV PATH="/app/.venv/bin:$PATH"
 
+COPY games/ ./games/
 COPY ai_demo/ ./ai_demo/
 COPY dbt_project/models/marts/schema.yml ./dbt_project/models/marts/schema.yml
 

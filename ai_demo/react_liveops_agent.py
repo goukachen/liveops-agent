@@ -191,6 +191,7 @@ class LiveOpsToolkit:
         budget: AgentBudget | None = None,
         memory_store: Any | None = None,
         actor_id: str = DEFAULT_ACTOR_ID,
+        game_id: str | None = None,
     ) -> None:
         self.bq_client = bq_client
         self.project_id = project_id
@@ -198,6 +199,7 @@ class LiveOpsToolkit:
         self.budget = budget or AgentBudget()
         self.memory_store = memory_store
         self.actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
+        self.game_id = game_id
 
     def get_dbt_schema(self) -> str:
         """Return the governed dbt analytics_marts schema.yml metadata."""
@@ -264,8 +266,12 @@ class LiveOpsToolkit:
         return masked_json
 
     def search_internal_knowledge(self, query: str = "") -> str:
-        """Retrieve relevant Chrono Quest benchmarks, internal SOPs, and durable memories."""
-        kb_text = load_knowledge_base()
+        """Retrieve relevant tenant benchmarks, internal SOPs, and durable memories."""
+        kb_text = (
+            load_knowledge_base()
+            if self.game_id is None
+            else load_knowledge_base(game_id=self.game_id)
+        )
         clean_query = query.strip()
 
         kb_section = ""
@@ -769,6 +775,7 @@ def run_react_agent(
     attachments: list[Any] | None = None,
     memory_store: Any | None = None,
     actor_id: str = DEFAULT_ACTOR_ID,
+    game_id: str | None = None,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
     clean_question = question.strip()
@@ -815,6 +822,7 @@ def run_react_agent(
         budget=budget,
         memory_store=memory_store,
         actor_id=resolved_actor_id,
+        game_id=game_id,
     )
     system_prompt = _build_system_prompt(
         resolved_project_id,

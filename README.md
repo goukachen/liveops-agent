@@ -142,7 +142,15 @@ liveops-agent/
 ├── games/
 │   ├── registry.yaml                                    # 非機密マルチゲーム登録台帳（リージョン・GitHub Environment 対応表）
 │   └── chrono_quest/
-│       └── README.md                                    # 初期テナント『Chrono Quest』専用設定・ナレッジベース配置用ディレクトリ
+│       ├── README.md                                    # 初期テナント『Chrono Quest』ディレクトリ説明
+│       ├── config.yaml                                  # テナント非機密ビジネス設定（基準通貨・監視閾値・KB パス）
+│       └── knowledge_base/                              # テナント分離ナレッジベース（ai_demo/ から移管済み）
+│           ├── game_ops_benchmarks.md                   # 日本市場 KPI ベンチマーク（DAU / ARPPU / Stage Fail 閾値）
+│           └── internal_docs/
+│               ├── cs_vip_retention_sop.md              # VIP・高離脱リスク CS 対応 SLA & 補償上限 SOP
+│               ├── event_postmortem_limited_gacha.md    # 過去限定ガチャ復盤レポート（Day-4 長草期 -18% DAU 等）
+│               ├── liveops_roadmap_next_month.md        # 来月運営ロードマップ・四半期 KPI 目標
+│               └── auto_insights_log.md                 # HITL 自動提案専用・追記オンリーのナレッジログ
 ├── infra/
 │   ├── scripts/
 │   │   ├── bootstrap_state_bucket.sh                    # GCS Terraform Remote State バケット冪等作成スクリプト（Bash）
@@ -200,20 +208,14 @@ liveops-agent/
 │       └── assert_valid_ml_churn_probability.sql        # ML 離脱確率範囲検証（0.0 <= churn_probability <= 1.0）
 ├── ai_demo/
 │   ├── app.py                                           # Streamlit UI（マルチモーダル入力・セッション履歴・ReAct/単発切替）
+│   ├── tenant_config.py                                 # GAME_ID 駆動マルチテナント設定＆ナレッジベース解決モジュール
 │   ├── react_liveops_agent.py                           # 受控 ReAct 多段階エージェント（5 ツール・予算/時間上限・断点降級）
 │   ├── text_to_sql_demo.py                              # Read-Only SQL 検証器・100MB 上限実行・Gemini/DeepSeek 連携・KB 読込
 │   ├── daily_report_agent.py                            # 日次巡検エージェント（鮮度ゲート・ML コンテキスト統合・HITL KB PR 提案）
 │   ├── security_guardrails.py                           # PII 脱敏（mask_pii_data）・データ鮮度・24h BQ ジョブ異常監視
 │   ├── attachment_parser.py                             # 画像・PDF・CSV・テキスト添付パーサー（サイズ/ページ上限 & PII 保護）
 │   ├── memory_store.py                                  # GCS（AI_WORKSPACE_BUCKET）/ ローカル両対応のセッション＆長期メモリ永続化
-│   ├── memory_distiller.py                              # 会話履歴からの高信頼知見蒸留（confidence >= 0.80 & PII 除去）
-│   └── knowledge_base/
-│       ├── game_ops_benchmarks.md                       # 日本市場 KPI ベンチマーク（DAU / ARPPU / Stage Fail 閾値）
-│       └── internal_docs/
-│           ├── cs_vip_retention_sop.md                  # VIP・高離脱リスク CS 対応 SLA & 補償上限 SOP
-│           ├── event_postmortem_limited_gacha.md        # 過去限定ガチャ復盤レポート（Day-4 長草期 -18% DAU 等）
-│           ├── liveops_roadmap_next_month.md            # 来月運営ロードマップ・四半期 KPI 目標
-│           └── auto_insights_log.md                     # HITL 自動提案専用・追記オンリーのナレッジログ
+│   └── memory_distiller.py                              # 会話履歴からの高信頼知見蒸留（confidence >= 0.80 & PII 除去）
 ├── tests/
 │   ├── conftest.py                                      # pytest 共通パス設定
 │   ├── test_agent_ml_integration.py                     # BQML 連携・マルチモーダル・Streamlit AppTest オフライン検証
@@ -317,7 +319,7 @@ To prevent corrupted records from propagating into BI and AI marts, the pipeline
 
 ### 6.2 RAG / Text-to-SQL メタデータ・マルチモーダル・二重記憶層 / Metadata, Multimodal & Dual-Layer Memory
 
-- **日英バイリンガル・データカタログ & 社内知識ベース**: [`dbt_project/models/marts/schema.yml`](dbt_project/models/marts/schema.yml) に全 BI マート・AI マート・BigQuery ML テーブルの `[JA]` / `[EN]` 算出定義を網羅し、[`game_ops_benchmarks.md`](ai_demo/knowledge_base/game_ops_benchmarks.md) と `internal_docs/*.md` を統合して根拠ある提案を行います。
+- **日英バイリンガル・データカタログ & テナント分離ナレッジベース**: [`dbt_project/models/marts/schema.yml`](dbt_project/models/marts/schema.yml) に全 BI マート・AI マート・BigQuery ML テーブルの `[JA]` / `[EN]` 算出定義を網羅し、[`tenant_config.py`](ai_demo/tenant_config.py) が `GAME_ID` に応じて [`games/chrono_quest/knowledge_base/game_ops_benchmarks.md`](games/chrono_quest/knowledge_base/game_ops_benchmarks.md) と `internal_docs/*.md` を動的ロードして根拠ある提案を行います。
 - **マルチモーダル添付 & 永続メモリ**: [`attachment_parser.py`](ai_demo/attachment_parser.py)（画像・PDF・CSV・テキストの容量/ページ数制限と PII マスク）、[`memory_store.py`](ai_demo/memory_store.py)（`AI_WORKSPACE_BUCKET` 指定時は GCS、未指定時は `./local_ai_workspace` へ自動フォールバック）、[`memory_distiller.py`](ai_demo/memory_distiller.py)（高信頼知見の自動蒸留と上書き管理）を搭載しています。
 
 ### 6.3 受控 ReAct 多段階エージェントと安全護欄 / Bounded ReAct Agent & Guardrails
@@ -346,7 +348,7 @@ To prevent corrupted records from propagating into BI and AI marts, the pipeline
    - `dbt-ci` SA（WIF）で [`scripts/cleanup_ci_datasets.py`](scripts/cleanup_ci_datasets.py) を実行。厳格な Allowlist `^ci_pr_[0-9]+_[a-z0-9_]+$` により `prod` / `dev_*` を絶対保護しつつ、クローズされた PR の `ci_pr_<N>_*` データセット、および **72 時間超過**の残留 CI データセットを自動削除します。
 4. **[`.github/workflows/daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)**（毎日 09:00 JST + 手動実行）
    - **Job 1 (`ingest-and-transform-market`, `dbt-runner` WIF)**: [`ingest_jp_appstore_ranking.py`](scripts/ingest_jp_appstore_ranking.py) で日次冪等ロード → `dbt run --target prod --select +fct_jp_appstore_daily_ranking` → `dbt test --target prod --select fct_jp_appstore_daily_ranking` → `dbt compile --target prod` 実行後に最新の `manifest.json` を GCS `dbt_artifacts` バケットへアップロード（翌日の Slim CI `--defer` 用ベースライン更新）。
-   - **Job 2 (`daily-liveops-report`, `ai-agent-reader` WIF, `if: !cancelled()`)**: [`daily_report_agent.py`](ai_demo/daily_report_agent.py) が鮮度ゲート・ML コンテキスト・KPI 深掘り・日本語日報生成・30日 Artifact 保存を実施し、再現性の高い知見があれば [`auto_insights_log.md`](ai_demo/knowledge_base/internal_docs/auto_insights_log.md) への Append-Only HITL PR（`peter-evans/create-pull-request@v6`）を自動起票します。
+   - **Job 2 (`daily-liveops-report`, `ai-agent-reader` WIF, `if: !cancelled()`)**: [`daily_report_agent.py`](ai_demo/daily_report_agent.py) が `GAME_ID` に応じた鮮度ゲート・ML コンテキスト・KPI 深掘り・日本語日報生成・30日 Artifact 保存を実施し、再現性の高い知見があれば `games/<game_id>/knowledge_base/internal_docs/auto_insights_log.md`（初期テナントは [`auto_insights_log.md`](games/chrono_quest/knowledge_base/internal_docs/auto_insights_log.md)）への Append-Only HITL PR（`peter-evans/create-pull-request@v6`）を自動起票します。
 
 #### LLM による PR SQL ガバナンス自動レビュー結果 / Automated PR Review Preview
 ![LLM SQL Governance Review PR comment preview](docs/images/ai_pr_review.png)
@@ -498,15 +500,15 @@ gcloud run deploy chrono-quest-ai-demo \
    - [`infra/terraform/games/chrono_quest/`](infra/terraform/games/chrono_quest/) を `infra/terraform/games/<game_id>/` にコピーし、`main.tf` の `game_id` / `game_display_name` および `terraform.tfvars` を新ゲーム用に書き換えて `terraform init -backend-config=...` と `terraform apply` を実行します（GCS バケット 3 つ・BigQuery 4 データセット・3 SA・GitHub WIF が自動構築されます）。
 3. **GitHub Environment 設定**:
    - GitHub リポジトリに同名 Environment（例：`star_odyssey`）を作成し、Terraform 出力から `GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`, `GCP_WRITER_SERVICE_ACCOUNT`, `GCP_READER_SERVICE_ACCOUNT`, `GCP_CI_SERVICE_ACCOUNT` および LLM API キーを登録します。
-4. **[`games/registry.yaml`](games/registry.yaml) に 1 エントリ追記（＋テナントディレクトリ作成）**:
-   - `games/<game_id>/README.md` を作成し、[`games/registry.yaml`](games/registry.yaml) の `games:` 配下へ非機密エントリ（`game_id`, `display_name`, `region: asia-northeast1`, `enabled: true`, `github_environment`）を 1 件追記します。以降の PR Slim CI・CI データセット削除・日次巡検が自動マトリクスで新ゲームを認識します。
+4. **[`games/registry.yaml`](games/registry.yaml) に 1 エントリ追記（＋テナント設定・KB 作成）**:
+   - `games/<game_id>/README.md`、`games/<game_id>/config.yaml`、および `games/<game_id>/knowledge_base/`（`game_ops_benchmarks.md` + `internal_docs/*.md`）を作成し、[`games/registry.yaml`](games/registry.yaml) の `games:` 配下へ非機密エントリ（`game_id`, `display_name`, `region: asia-northeast1`, `enabled: true`, `github_environment`）を 1 件追記します。以降の PR Slim CI・CI データセット削除・日次巡検（`GAME_ID=${{ matrix.game_id }}`）・AI エージェント（`tenant_config.py`）がコード変更ゼロで新ゲームを認識します。
 
 **[EN]** To onboard a new Japan-region game tenant (e.g., `star_odyssey`) under the isolated per-game GCP project architecture, complete this **4-step checklist**:
 
 1. **Create an isolated GCP project & bootstrap TFState**: Provision a dedicated GCP project for the game and run `./infra/scripts/bootstrap_state_bucket.sh --project-id "<NEW_GAME_PROJECT_ID>"` (in `asia-northeast1`).
 2. **Copy & apply Terraform tenant root**: Copy `infra/terraform/games/chrono_quest/` to `infra/terraform/games/<game_id>/`, update `game_id` and `game_display_name` in `main.tf` (keep `source = "../../modules/game_project"`), and run `terraform init -backend-config=...` + `terraform apply`.
 3. **Configure GitHub Environment**: Create a matching GitHub Environment (e.g., `star_odyssey`) and store `GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`, `GCP_WRITER_SERVICE_ACCOUNT`, `GCP_READER_SERVICE_ACCOUNT`, `GCP_CI_SERVICE_ACCOUNT`, and LLM API secrets.
-4. **Register 1 entry in [`games/registry.yaml`](games/registry.yaml)**: Create `games/<game_id>/README.md` (no secrets or PII) and append one non-sensitive game entry (`game_id`, `display_name`, `region: asia-northeast1`, `enabled: true`, `github_environment`) to [`games/registry.yaml`](games/registry.yaml). All matrix workflows (`ci_dbt_slim.yml`, `ci_dbt_cleanup.yml`, `daily_liveops_report.yml`) will automatically include the new tenant.
+4. **Register 1 entry in [`games/registry.yaml`](games/registry.yaml) & add tenant config/KB**: Create `games/<game_id>/README.md`, `games/<game_id>/config.yaml`, and `games/<game_id>/knowledge_base/` (no secrets or PII), and append one non-sensitive game entry (`game_id`, `display_name`, `region: asia-northeast1`, `enabled: true`, `github_environment`) to [`games/registry.yaml`](games/registry.yaml). All matrix workflows (`ci_dbt_slim.yml`, `ci_dbt_cleanup.yml`, `daily_liveops_report.yml` passing `GAME_ID`) and `ai_demo/tenant_config.py` will automatically isolate and serve the new tenant with zero code changes.
 
 ---
 

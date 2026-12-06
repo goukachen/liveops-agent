@@ -1,0 +1,28 @@
+# Non-sensitive business configuration for Chrono Quest (chrono_quest).
+# Strictly exclude cloud platform identifiers, tokens, or player PII.
+
+game_id: chrono_quest
+display_name: "Chrono Quest"
+base_currency: JPY
+timezone: Asia/Tokyo
+
+focus_stages:
+  - STG_08
+  - STG_10
+  - STG_12
+
+alert_thresholds:
+  dau_drop_pct: 15.0
+  revenue_drop_pct: 20.0
+  churn_critical_probability: 0.75
+  stage_fail_rate_warn: 0.50
+
+appstore_watchlist_keywords:
+  - "Chrono Quest"
+  - "RPG"
+  - "ガチャ"
+  - "モンスターストライク"
+  - "Fate/Grand Order"
+  - "原神"
+
+knowledge_base_dir: knowledge_base

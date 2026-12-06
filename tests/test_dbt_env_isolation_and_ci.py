@@ -587,3 +587,23 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
 
     reader_auth = _step_by_name(report["steps"], "Reader SA")
     assert reader_auth["with"]["service_account"] == "${{ secrets.GCP_READER_SERVICE_ACCOUNT }}"
+
+    agent_step = _step_by_name(report["steps"], "Run Daily LiveOps Report Agent")
+    assert agent_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
+    assert agent_step["env"]["GCP_PROJECT_ID"] == "${{ secrets.GCP_PROJECT_ID }}"
+
+    check_kb_step = _step_by_name(report["steps"], "Check Knowledge Base Proposal")
+    assert check_kb_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
+    assert (
+        "games/${GAME_ID}/knowledge_base/internal_docs/auto_insights_log.md" in check_kb_step["run"]
+    )
+    assert "ai_demo/knowledge_base" not in check_kb_step["run"]
+
+    pr_step = _step_by_name(report["steps"], "Create Knowledge Base Update PR")
+    assert (
+        pr_step["with"]["add-paths"]
+        == "games/${{ matrix.game_id }}/knowledge_base/internal_docs/auto_insights_log.md"
+    )
+    assert "ai_demo/knowledge_base" not in (WORKFLOWS_DIR / "daily_liveops_report.yml").read_text(
+        encoding="utf-8"
+    )

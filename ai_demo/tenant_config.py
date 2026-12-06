@@ -1,0 +1,255 @@
+"""Multi-tenant game configuration and knowledge base path resolver."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_GAME_ID = "chrono_quest"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_SNAKE_CASE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+
+
+@dataclass(frozen=True)
+class TenantConfig:
+    """Resolved non-sensitive configuration and knowledge base paths for one game tenant."""
+
+    game_id: str
+    display_name: str
+    region: str
+    enabled: bool
+    github_environment: str
+    base_currency: str
+    timezone: str
+    focus_stages: tuple[str, ...]
+    alert_thresholds: dict[str, int | float]
+    appstore_watchlist_keywords: tuple[str, ...]
+    tenant_dir: Path
+    config_path: Path
+    knowledge_base_dir: Path
+    game_ops_benchmarks_path: Path
+    internal_docs_dir: Path
+    auto_insights_log_path: Path
+    auto_insights_log_relpath: str
+    raw_config: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+def resolve_game_id(game_id: str | None = None) -> str:
+    """Resolve and validate game_id from arg -> GAME_ID env var -> DEFAULT_GAME_ID."""
+    if game_id is not None and not isinstance(game_id, str):
+        raise ValueError(
+            f"Invalid game_id type: expected str or None, got {type(game_id).__name__}."
+        )
+    raw_arg = (game_id or "").strip()
+    raw_env = os.environ.get("GAME_ID", "").strip()
+    candidate = (raw_arg or raw_env or DEFAULT_GAME_ID).lower()
+    if not _SNAKE_CASE_GAME_ID_RE.fullmatch(candidate):
+        raise ValueError(
+            f"Invalid game_id {candidate!r}: must be a lowercase snake_case identifier."
+        )
+    return candidate
+
+
+def load_registry(registry_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Parse games/registry.yaml and return tenant metadata indexed by game_id."""
+    target_path = (registry_path or (PROJECT_ROOT / "games" / "registry.yaml")).resolve()
+    if not target_path.is_file():
+        raise FileNotFoundError(f"Game registry file not found: {target_path}")
+
+    raw_data = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_data, dict) or not isinstance(raw_data.get("games"), list):
+        raise ValueError(
+            f"Invalid game registry format in {target_path}: expected top-level 'games' list."
+        )
+
+    indexed: dict[str, dict[str, Any]] = {}
+    for entry in raw_data["games"]:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid game registry entry in {target_path}: expected mapping.")
+        raw_id = entry.get("game_id")
+        if not isinstance(raw_id, str):
+            raise ValueError(f"Invalid game_id {raw_id!r} in registry {target_path}.")
+        norm_id = raw_id.strip().lower()
+        if not _SNAKE_CASE_GAME_ID_RE.fullmatch(norm_id):
+            raise ValueError(f"Invalid game_id {raw_id!r} in registry {target_path}.")
+        if norm_id in indexed:
+            raise ValueError(f"Duplicate game_id {norm_id!r} in registry {target_path}.")
+        indexed[norm_id] = dict(entry)
+    return indexed
+
+
+def _parse_str_tuple(raw_value: Any, field_name: str, config_path: Path) -> tuple[str, ...]:
+    """Validate and normalize an optional YAML list of non-empty strings."""
+    if raw_value is None:
+        return ()
+    if not isinstance(raw_value, list):
+        raise ValueError(f"Invalid '{field_name}' in {config_path}: expected list of strings.")
+    items: list[str] = []
+    for element in raw_value:
+        if not isinstance(element, str) or not element.strip():
+            raise ValueError(
+                f"Invalid item in '{field_name}' in {config_path}: expected non-empty string."
+            )
+        items.append(element.strip())
+    return tuple(items)
+
+
+def _parse_thresholds(raw_value: Any, config_path: Path) -> dict[str, int | float]:
+    """Validate and normalize numeric alert thresholds from tenant config."""
+    if raw_value is None:
+        return {}
+    if not isinstance(raw_value, dict):
+        raise ValueError(f"Invalid 'alert_thresholds' in {config_path}: expected mapping.")
+    parsed: dict[str, int | float] = {}
+    for key, value in raw_value.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"Invalid threshold key {key!r} in {config_path}.")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Invalid threshold value for {key!r} in {config_path}: expected numeric."
+            )
+        parsed[key.strip()] = value
+    return parsed
+
+
+def load_tenant_config(
+    game_id: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> TenantConfig:
+    """Resolve, validate, and load non-sensitive config and KB paths for a registered game."""
+    resolved_game_id = resolve_game_id(game_id)
+    resolved_root = (project_root or PROJECT_ROOT).resolve()
+    registry_path = resolved_root / "games" / "registry.yaml"
+    registry = load_registry(registry_path)
+
+    if resolved_game_id not in registry:
+        raise ValueError(
+            f"Unregistered game_id {resolved_game_id!r}: not found in {registry_path}."
+        )
+    reg_entry = registry[resolved_game_id]
+
+    games_root = (resolved_root / "games").resolve()
+    tenant_dir = (games_root / resolved_game_id).resolve()
+    if tenant_dir == games_root or not tenant_dir.is_relative_to(games_root):
+        raise ValueError(f"Tenant directory {tenant_dir} escapes games root {games_root}.")
+
+    config_path = tenant_dir / "config.yaml"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Tenant config file not found: {config_path}")
+
+    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Invalid tenant config in {config_path}: expected YAML mapping.")
+
+    cfg_game_id = cfg.get("game_id")
+    if not isinstance(cfg_game_id, str) or cfg_game_id.strip().lower() != resolved_game_id:
+        raise ValueError(
+            f"Tenant config game_id mismatch in {config_path}: "
+            f"expected {resolved_game_id!r}, got {cfg_game_id!r}."
+        )
+
+    kb_dir_raw = cfg.get("knowledge_base_dir", "knowledge_base")
+    if not isinstance(kb_dir_raw, str) or not kb_dir_raw.strip():
+        raise ValueError(
+            f"Invalid 'knowledge_base_dir' in {config_path}: expected non-empty relative path."
+        )
+    kb_rel = Path(kb_dir_raw.strip())
+    if kb_rel.is_absolute():
+        raise ValueError(
+            f"Invalid 'knowledge_base_dir' {kb_dir_raw!r} in {config_path}: "
+            "absolute paths are not allowed."
+        )
+    knowledge_base_dir = (tenant_dir / kb_rel).resolve()
+    if not knowledge_base_dir.is_relative_to(tenant_dir):
+        raise ValueError(
+            f"Invalid 'knowledge_base_dir' {kb_dir_raw!r} in {config_path}: "
+            f"path escapes tenant directory {tenant_dir}."
+        )
+
+    display_name = str(
+        cfg.get("display_name") or reg_entry.get("display_name") or resolved_game_id
+    ).strip()
+    region = str(reg_entry.get("region") or "").strip()
+    enabled = bool(reg_entry.get("enabled", False))
+    github_environment = str(reg_entry.get("github_environment") or resolved_game_id).strip()
+    base_currency = str(cfg.get("base_currency") or "JPY").strip().upper()
+    timezone = str(cfg.get("timezone") or "Asia/Tokyo").strip()
+    focus_stages = _parse_str_tuple(cfg.get("focus_stages"), "focus_stages", config_path)
+    alert_thresholds = _parse_thresholds(cfg.get("alert_thresholds"), config_path)
+    appstore_watchlist_keywords = _parse_str_tuple(
+        cfg.get("appstore_watchlist_keywords"),
+        "appstore_watchlist_keywords",
+        config_path,
+    )
+
+    game_ops_benchmarks_path = knowledge_base_dir / "game_ops_benchmarks.md"
+    internal_docs_dir = knowledge_base_dir / "internal_docs"
+    auto_insights_log_path = internal_docs_dir / "auto_insights_log.md"
+    auto_insights_log_relpath = auto_insights_log_path.relative_to(resolved_root).as_posix()
+
+    return TenantConfig(
+        game_id=resolved_game_id,
+        display_name=display_name,
+        region=region,
+        enabled=enabled,
+        github_environment=github_environment,
+        base_currency=base_currency,
+        timezone=timezone,
+        focus_stages=focus_stages,
+        alert_thresholds=alert_thresholds,
+        appstore_watchlist_keywords=appstore_watchlist_keywords,
+        tenant_dir=tenant_dir,
+        config_path=config_path,
+        knowledge_base_dir=knowledge_base_dir,
+        game_ops_benchmarks_path=game_ops_benchmarks_path,
+        internal_docs_dir=internal_docs_dir,
+        auto_insights_log_path=auto_insights_log_path,
+        auto_insights_log_relpath=auto_insights_log_relpath,
+        raw_config=dict(cfg),
+    )
+
+
+def get_tenant_knowledge_base_dir(
+    game_id: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> Path:
+    """Return the validated knowledge_base directory path for the resolved game tenant."""
+    return load_tenant_config(game_id, project_root=project_root).knowledge_base_dir
+
+
+def get_tenant_auto_insights_log_path(
+    game_id: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> Path:
+    """Return the auto_insights_log.md path for the resolved game tenant."""
+    return load_tenant_config(game_id, project_root=project_root).auto_insights_log_path
+
+
+def get_tenant_auto_insights_log_relpath(
+    game_id: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> str:
+    """Return the repo-relative POSIX path to auto_insights_log.md for PR bodies."""
+    return load_tenant_config(game_id, project_root=project_root).auto_insights_log_relpath
+
+
+__all__ = [
+    "DEFAULT_GAME_ID",
+    "PROJECT_ROOT",
+    "TenantConfig",
+    "get_tenant_auto_insights_log_path",
+    "get_tenant_auto_insights_log_relpath",
+    "get_tenant_knowledge_base_dir",
+    "load_registry",
+    "load_tenant_config",
+    "resolve_game_id",
+]
