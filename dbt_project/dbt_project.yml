@@ -93,3 +93,7 @@ models:
     marts:
       +schema: analytics_marts
       +materialized: table
+
+snapshots:
+  chrono_quest:
+    +schema: "{{ 'staging' if target.name == 'prod' else 'snapshots' }}"

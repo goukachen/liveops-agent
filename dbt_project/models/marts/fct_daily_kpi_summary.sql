@@ -2,6 +2,7 @@
     config(
         materialized = 'incremental',
         incremental_strategy = 'insert_overwrite',
+        on_schema_change = 'fail',
         partition_by = {
             'field': 'metric_date_jst',
             'data_type': 'date',
@@ -37,22 +38,28 @@ with user_daily as (
 
 daily_kpis as (
     select
-        game_id,
-        activity_date_jst as metric_date_jst,
-        count(distinct case when total_event_count > 0 then user_id end) as dau,
-        count(distinct case when daily_revenue_jpy > 0 then user_id end) as paying_users,
+        cast(game_id as string) as game_id,
+        cast(activity_date_jst as date) as metric_date_jst,
+        cast(
+            count(distinct case when total_event_count > 0 then user_id end) as int64
+        ) as dau,
+        cast(
+            count(distinct case when daily_revenue_jpy > 0 then user_id end) as int64
+        ) as paying_users,
         cast(sum(daily_revenue_jpy) as numeric) as total_revenue_jpy,
-        round(
-            safe_divide(
-                cast(sum(daily_revenue_jpy) as numeric),
-                nullif(count(distinct case when daily_revenue_jpy > 0 then user_id end), 0)
-            ),
-            2
+        cast(
+            round(
+                safe_divide(
+                    cast(sum(daily_revenue_jpy) as numeric),
+                    nullif(count(distinct case when daily_revenue_jpy > 0 then user_id end), 0)
+                ),
+                2
+            ) as numeric
         ) as arppu_jpy,
-        sum(login_count) as total_login_count,
-        sum(stage_clear_count) as total_stage_clear_count,
-        sum(stage_fail_count) as total_stage_fail_count,
-        sum(cs_ticket_count) as total_cs_ticket_count
+        cast(sum(login_count) as int64) as total_login_count,
+        cast(sum(stage_clear_count) as int64) as total_stage_clear_count,
+        cast(sum(stage_fail_count) as int64) as total_stage_fail_count,
+        cast(sum(cs_ticket_count) as int64) as total_cs_ticket_count
     from user_daily
     group by
         game_id,
