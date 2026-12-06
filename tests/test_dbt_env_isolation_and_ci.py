@@ -444,6 +444,7 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
     assert (
         "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json" in pull_step["run"]
     )
+    assert '"${GITHUB_WORKSPACE}/dbt_project/prod_artifacts/manifest.json"' in pull_step["run"]
     assert "has_manifest=true" in pull_step["run"]
     assert "has_manifest=false" in pull_step["run"]
     assert "首次无 prod manifest，自动退回全量构建" in pull_step["run"]
@@ -458,10 +459,11 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
         "--target ci",
         "--select state:modified+",
         "--defer",
-        "--state dbt_project/prod_artifacts",
+        '--state "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts"',
         "--exclude tag:raw_mock_seed",
     ):
         assert token in defer_step["run"]
+    assert "--state dbt_project/prod_artifacts" not in defer_step["run"]
     assert "--exclude resource_type:seed" not in defer_step["run"]
 
     fallback_step = _step_by_name(slim_steps, "full build fallback")

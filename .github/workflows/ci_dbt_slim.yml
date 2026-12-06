@@ -103,14 +103,14 @@ jobs:
             echo "Error: GCP_PROJECT_ID secret is not set." >&2
             exit 1
           fi
-          mkdir -p dbt_project/prod_artifacts
+          mkdir -p "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts"
           MANIFEST_URI="gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
-          if gcloud storage cp "$MANIFEST_URI" dbt_project/prod_artifacts/manifest.json; then
+          if gcloud storage cp "$MANIFEST_URI" "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts/manifest.json"; then
             echo "Fetched prod manifest from ${MANIFEST_URI}"
             echo "has_manifest=true" >> "$GITHUB_OUTPUT"
           else
             echo "首次无 prod manifest，自动退回全量构建 (${MANIFEST_URI} 尚不存在)"
-            rm -f dbt_project/prod_artifacts/manifest.json
+            rm -f "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts/manifest.json"
             echo "has_manifest=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -126,7 +126,7 @@ jobs:
             --target ci \
             --select state:modified+ \
             --defer \
-            --state dbt_project/prod_artifacts \
+            --state "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts" \
             --exclude tag:raw_mock_seed
 
       - name: Run dbt CI full build fallback (no prod manifest)
