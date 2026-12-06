@@ -3,8 +3,8 @@ version: 2
 models:
   - name: fct_daily_kpi_summary
     description: >
-      [JA] ゲーム全体のJST日次KPIサマリーテーブル（BIダッシュボード向け）。テストアカウントを除外し、DAU・課金ユーザー数・総売上（JPY）・ARPPUを集計します。
-      [EN] Daily game-wide KPI summary table in JST for BI dashboards. Aggregates DAU, paying users, total revenue (JPY), and ARPPU while excluding test accounts.
+      [JA] ゲーム全体のJST日次KPIサマリーテーブル（BIダッシュボード向け）。insert_overwrite による日次増分パーティション物化（metric_date_jst）および game_id クラスタリングを採用し、テストアカウントを除外して DAU・課金ユーザー数・総売上（JPY）・ARPPU を集計します。
+      [EN] Daily game-wide KPI summary table in JST for BI dashboards. Materialized incrementally via insert_overwrite partitioned by metric_date_jst and clustered by game_id, aggregating DAU, paying users, total revenue (JPY), and ARPPU while excluding test accounts.
     columns:
       - name: metric_date_jst
         description: >
@@ -12,6 +12,12 @@ models:
           [EN] Target aggregation date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the primary key and partition column.
         tests:
           - unique
+          - not_null
+      - name: game_id
+        description: >
+          [JA] ゲームテナント識別子（dbt 変数 var('game_id', 'chrono_quest') により注入）。クラスタリングキー。
+          [EN] Game tenant identifier injected via dbt var('game_id', 'chrono_quest'). Used as the clustering column.
+        tests:
           - not_null
       - name: dau
         description: >
@@ -57,6 +63,68 @@ models:
         description: >
           [JA] 対象JST日に起票された非テストユーザーのカスタマーサポート問い合わせ件数。
           [EN] Total count of customer support tickets created by non-test players on the target JST date.
+        tests:
+          - not_null
+
+  - name: fct_game_events
+    description: >
+      [JA] ゲーム内テレメトリの統一イベントファクトテーブル。stg_events を基にテストアカウントを除外し、event_date_jst による日次パーティションと insert_overwrite 増分更新（直近3日間の遅延データ再処理）、game_id・event_type・user_id クラスタリング、および拡張可能な JSON 構造列 event_params を提供します。
+      [EN] Unified gameplay telemetry event fact table built from stg_events while excluding QA/test accounts. Uses insert_overwrite incremental materialization partitioned by event_date_jst with a 3-day lookback window for late-arriving events, clustered by game_id, event_type, and user_id, with an extensible JSON event_params payload.
+    columns:
+      - name: game_id
+        description: >
+          [JA] ゲームテナント識別子（dbt 変数 var('game_id', 'chrono_quest') により注入）。クラスタリングキーの1つ。
+          [EN] Game tenant identifier injected via dbt var('game_id', 'chrono_quest'). Used as a clustering column.
+        tests:
+          - not_null
+      - name: event_id
+        description: >
+          [JA] 重複排除済みイベントを一意に識別する主キー。
+          [EN] Primary key uniquely identifying each deduplicated gameplay event.
+        tests:
+          - unique
+          - not_null
+      - name: user_id
+        description: >
+          [JA] イベントを発生させた非テストプレイヤーの識別子（stg_users でテストアカウントを除外済み）。クラスタリングキーの1つ。
+          [EN] Non-test player identifier who triggered the event (filtered against stg_users). Used as a clustering column.
+        tests:
+          - not_null
+      - name: event_type
+        description: >
+          [JA] 標準化されたゲーム内イベント種別（login / stage_clear / stage_fail）。クラスタリングキーの1つ。
+          [EN] Standardized telemetry event type (login, stage_clear, or stage_fail). Used as a clustering column.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['login', 'stage_clear', 'stage_fail']
+      - name: stage_id
+        description: >
+          [JA] ステージ関連イベントの対象ステージID。login などステージ非関連イベントでは NULL。
+          [EN] Stage identifier for stage-related events; NULL for non-stage events such as login.
+      - name: duration_sec
+        description: >
+          [JA] イベントの継続時間・所要秒数（INT64）。
+          [EN] Event duration in seconds (INT64).
+        tests:
+          - not_null
+      - name: event_params
+        description: >
+          [JA] ステージIDや所要秒数などのイベント固有属性を格納する BigQuery JSON 拡張ペイロード。
+          [EN] Extensible BigQuery JSON payload storing event-specific attributes such as stage_id and duration_sec.
+        tests:
+          - not_null
+      - name: event_date_jst
+        description: >
+          [JA] イベント発生日（日本標準時 Asia/Tokyo の DATE 型）。パーティションキー兼増分リフレッシュ基準日。
+          [EN] Event occurrence date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the partition and incremental lookback column.
+        tests:
+          - not_null
+      - name: event_timestamp_jst
+        description: >
+          [JA] イベント発生日時（日本標準時 Asia/Tokyo の DATETIME 型）。
+          [EN] Event occurrence timestamp converted to Japan Standard Time (Asia/Tokyo, DATETIME).
         tests:
           - not_null
 

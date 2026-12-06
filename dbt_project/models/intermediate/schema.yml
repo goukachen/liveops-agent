@@ -1,0 +1,55 @@
+version: 2
+
+models:
+  - name: int_user_daily_summary
+    description: "Incremental daily user-activity summary (insert_overwrite partitioned by activity_date_jst, clustered by game_id and user_id) combining non-test gameplay events, JPY payments, and CS tickets."
+    columns:
+      - name: user_activity_id
+        description: "Deterministic surrogate primary key formatted as '<game_id>_<user_id>_<activity_date_jst>'."
+        tests:
+          - unique
+          - not_null
+      - name: game_id
+        description: "Game tenant identifier injected via dbt var('game_id', 'chrono_quest')."
+        tests:
+          - not_null
+      - name: user_id
+        description: "Non-test player identifier."
+        tests:
+          - not_null
+      - name: activity_date_jst
+        description: "Activity calendar date in Asia/Tokyo (JST DATE). Partition key."
+        tests:
+          - not_null
+      - name: login_count
+        description: "Daily login event count for the player on activity_date_jst."
+        tests:
+          - not_null
+      - name: stage_clear_count
+        description: "Daily stage_clear event count for the player on activity_date_jst."
+        tests:
+          - not_null
+      - name: stage_fail_count
+        description: "Daily stage_fail event count for the player on activity_date_jst."
+        tests:
+          - not_null
+      - name: total_event_count
+        description: "Total daily deduplicated gameplay events for the player on activity_date_jst."
+        tests:
+          - not_null
+      - name: payment_count
+        description: "Total daily valid payment transactions for the player on activity_date_jst."
+        tests:
+          - not_null
+      - name: daily_revenue_jpy
+        description: "Total daily payment revenue normalized to JPY (NUMERIC) for the player on activity_date_jst."
+        tests:
+          - not_null
+      - name: cs_ticket_count
+        description: "Total customer support tickets created by the player on activity_date_jst."
+        tests:
+          - not_null
+      - name: open_cs_ticket_count
+        description: "Count of customer support tickets created on activity_date_jst that remain open or in_progress."
+        tests:
+          - not_null
