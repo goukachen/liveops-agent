@@ -1,0 +1,186 @@
+version: 2
+
+metrics:
+  - name: dau
+    label: "DAU (Daily Active Users)"
+    type: simple
+    type_params:
+      measure: dau
+    description: >
+      [JA] 日次アクティブユーザー数（DAU）。非テストユーザーが対象JST日に1件以上の重複排除済みゲーム内イベントを発生させたユニークプレイヤー数の集計指標です。
+      [EN] Daily Active Users (DAU). Aggregates the count of distinct non-test players who generated at least one deduplicated gameplay event on the target JST date.
+    config:
+      meta:
+        source_model: fct_daily_kpi_summary
+        canonical_sql: "SUM(dau)"
+        unit: players
+        aliases:
+          - "DAU"
+          - "Daily Active Users"
+          - "日次アクティブユーザー"
+          - "アクティブユーザー"
+          - "日活跃用户"
+          - "日活"
+
+  - name: paying_users
+    label: "Paying Users"
+    type: simple
+    type_params:
+      measure: paying_users
+    description: >
+      [JA] 課金ユーザー数。対象JST日に純課金額（daily_revenue_jpy > 0）が発生した非テストプレイヤー数の集計指標です。
+      [EN] Paying users count. Aggregates the count of distinct non-test players with net positive daily JPY revenue (daily_revenue_jpy > 0) on the target JST date.
+    config:
+      meta:
+        source_model: fct_daily_kpi_summary
+        canonical_sql: "SUM(paying_users)"
+        unit: players
+        aliases:
+          - "Paying Users"
+          - "Payers"
+          - "課金ユーザー"
+          - "課金ユーザー数"
+          - "課金プレイヤー"
+          - "付费用户"
+          - "付费玩家"
+
+  - name: total_revenue_jpy
+    label: "Total Revenue (JPY)"
+    type: simple
+    type_params:
+      measure: total_revenue_jpy
+    description: >
+      [JA] 総売上（日本円 JPY）。dim_fx_rates の日次為替レートを用いて全通貨の決済額を日本円換算した総売上金額です。
+      [EN] Total gross revenue in Japanese Yen (JPY), summing multi-currency transactions converted via daily exchange rates in dim_fx_rates.
+    config:
+      meta:
+        source_model: fct_daily_kpi_summary
+        canonical_sql: "SUM(total_revenue_jpy)"
+        unit: JPY
+        aliases:
+          - "Revenue"
+          - "Gross Revenue"
+          - "Total Revenue"
+          - "総売上"
+          - "売上"
+          - "課金額"
+          - "总流水"
+          - "总收入"
+          - "营收"
+
+  - name: arppu_jpy
+    label: "ARPPU (JPY)"
+    type: ratio
+    type_params:
+      numerator: total_revenue_jpy
+      denominator: paying_users
+    description: >
+      [JA] 課金ユーザー1人あたり平均売上（ARPPU、日本円）。複数日集計時の比率歪みを防ぐため、日次 arppu_jpy の単純平均ではなく総売上（SUM(total_revenue_jpy)）を総課金ユーザー数（SUM(paying_users)）で除算して算出します。
+      [EN] Average Revenue Per Paying User (ARPPU) in JPY. Computed strictly as SUM(total_revenue_jpy) divided by NULLIF(SUM(paying_users), 0) rather than averaging daily arppu_jpy values.
+    config:
+      meta:
+        source_model: fct_daily_kpi_summary
+        canonical_sql: "ROUND(SAFE_DIVIDE(SUM(total_revenue_jpy), NULLIF(SUM(paying_users), 0)), 2)"
+        unit: JPY
+        aliases:
+          - "ARPPU"
+          - "Average Revenue Per Paying User"
+          - "課金単価"
+          - "課金ユーザー平均売上"
+          - "付费用户平均收入"
+
+  - name: payer_conversion_rate
+    label: "Payer Conversion Rate"
+    type: ratio
+    type_params:
+      numerator: paying_users
+      denominator: dau
+    description: >
+      [JA] 課金転換率（Payer Conversion Rate）。総課金ユーザー数（SUM(paying_users)）を総DAU（SUM(dau)）で除算したマネタイズ転換比率です。
+      [EN] Payer conversion rate, computed as SUM(paying_users) divided by NULLIF(SUM(dau), 0) to measure monetization efficiency across active players.
+    config:
+      meta:
+        source_model: fct_daily_kpi_summary
+        canonical_sql: "SAFE_DIVIDE(SUM(paying_users), NULLIF(SUM(dau), 0))"
+        unit: ratio
+        aliases:
+          - "Payer Conversion Rate"
+          - "Paying Rate"
+          - "PUR"
+          - "課金率"
+          - "課金転換率"
+          - "付费率"
+          - "付费转化率"
+
+  - name: stage_fail_rate
+    label: "Stage Fail Rate"
+    type: ratio
+    type_params:
+      numerator: stage_fail_events
+      denominator: stage_attempt_events
+    description: >
+      [JA] ステージ失敗率（Stage Fail Rate）。ステージ失敗イベント（stage_fail）件数を全ステージ挑戦イベント（stage_clear + stage_fail）件数で除算し、ステージ別の難易度・バランス調整指標として利用します。
+      [EN] Stage fail rate, computed as stage_fail event count divided by total stage attempts (stage_clear + stage_fail) to monitor stage difficulty and game balance.
+    config:
+      meta:
+        source_model: fct_game_events
+        canonical_sql: >-
+          SAFE_DIVIDE(
+            COUNTIF(event_type = 'stage_fail'),
+            NULLIF(COUNTIF(event_type IN ('stage_clear', 'stage_fail')), 0)
+          )
+        unit: ratio
+        aliases:
+          - "Stage Fail Rate"
+          - "Stage Failure Rate"
+          - "stage_fail"
+          - "ステージ失敗率"
+          - "敗北率"
+          - "关卡失败率"
+          - "卡关率"
+
+  - name: high_risk_churn_players
+    label: "High-Risk Churn Players"
+    type: simple
+    type_params:
+      measure: high_risk_player_count
+    description: >
+      [JA] 高離脱リスクプレイヤー数。mart_ai_player_churn_context において churn_risk_level = 'High'（未解決CSチケットあり かつ ステージ失敗あり または bug_report）に分類された非テストプレイヤー数です。
+      [EN] High-risk churn player count. Counts non-test players classified as churn_risk_level = 'High' (open CS tickets plus stage failures or a bug_report ticket) in mart_ai_player_churn_context.
+    config:
+      meta:
+        source_model: mart_ai_player_churn_context
+        canonical_sql: "COUNTIF(churn_risk_level = 'High')"
+        unit: players
+        aliases:
+          - "High Risk Churn Players"
+          - "Churn Risk"
+          - "高リスク離脱プレイヤー"
+          - "離脱リスク"
+          - "離脱予兆"
+          - "流失风险"
+          - "高流失风险玩家"
+          - "流失预警"
+
+  - name: avg_ltv_jpy
+    label: "Average LTV (JPY)"
+    type: ratio
+    type_params:
+      numerator: cumulative_ltv_jpy
+      denominator: player_count
+    description: >
+      [JA] プレイヤー1人あたり平均累計課金額（平均LTV、日本円）。全対象プレイヤーの累計LTV合計（SUM(lifetime_value_jpy)）を総プレイヤー数（COUNT(user_id)）で除算し小数第2位で丸めて算出します。
+      [EN] Average player Lifetime Value (LTV) in JPY, computed as ROUND(SAFE_DIVIDE(SUM(lifetime_value_jpy), NULLIF(COUNT(user_id), 0)), 2) across non-test players.
+    config:
+      meta:
+        source_model: mart_ai_player_churn_context
+        canonical_sql: "ROUND(SAFE_DIVIDE(SUM(lifetime_value_jpy), NULLIF(COUNT(user_id), 0)), 2)"
+        unit: JPY
+        aliases:
+          - "Average LTV"
+          - "Avg LTV"
+          - "LTV"
+          - "平均LTV"
+          - "累計課金額平均"
+          - "平均生命周期价值"
+          - "人均LTV"

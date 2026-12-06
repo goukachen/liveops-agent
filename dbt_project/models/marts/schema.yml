@@ -492,6 +492,26 @@ models:
         tests:
           - not_null
 
+  - name: metricflow_time_spine
+    config:
+      contract:
+        enforced: true
+    time_spine:
+      standard_granularity_column: date_day
+    description: >
+      [JA] dbt Semantic Layer / MetricFlow 用の日粒度 JST タイムスパインテーブル。2020-01-01 から 2027-12-31（または現在JST日付の最大値）までの連続した日付カレンダー（date_day）を保持し、date_day で日次パーティション分割されます。
+      [EN] Daily JST time spine table for the dbt Semantic Layer / MetricFlow. Generates a continuous calendar spine (date_day) from 2020-01-01 through GREATEST(2027-12-31, CURRENT_DATE('Asia/Tokyo')) and is partitioned by date_day.
+    columns:
+      - name: date_day
+        data_type: date
+        granularity: day
+        description: >
+          [JA] 連続する日本標準時（Asia/Tokyo）の日付主キー（DATE 型）。タイムスパインの標準粒度（day）列兼パーティションキー。
+          [EN] Continuous calendar date primary key in Japan Standard Time (Asia/Tokyo, DATE). Serves as the standard day-granularity time spine column and partition key.
+        tests:
+          - unique
+          - not_null
+
 sources:
   - name: analytics_marts_ml
     schema: analytics_marts
