@@ -183,6 +183,7 @@ jobs:
 
       - name: Run Daily LiveOps Report Agent
         env:
+          GAME_ID: ${{ matrix.game_id }}
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -202,8 +203,10 @@ jobs:
       - name: Check Knowledge Base Proposal
         id: check_kb
         if: success()
+        env:
+          GAME_ID: ${{ matrix.game_id }}
         run: |
-          KB_LOG="ai_demo/knowledge_base/internal_docs/auto_insights_log.md"
+          KB_LOG="games/${GAME_ID}/knowledge_base/internal_docs/auto_insights_log.md"
           PR_BODY="reports/kb_pr_body.md"
           if ! git diff --quiet -- "$KB_LOG" && [ -f "$PR_BODY" ]; then
             echo "has_kb_update=true" >> "$GITHUB_OUTPUT"
@@ -219,7 +222,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: chore/kb-auto-insights-${{ matrix.game_slug }}
           base: main
-          add-paths: ai_demo/knowledge_base/internal_docs/auto_insights_log.md
+          add-paths: games/${{ matrix.game_id }}/knowledge_base/internal_docs/auto_insights_log.md
           commit-message: "docs(kb): propose LiveOps insight (${{ steps.check_kb.outputs.jst_date }})"
           title: "docs(kb): LiveOps Agent 知识库自动更新提案 (${{ steps.check_kb.outputs.jst_date }})"
           body-path: reports/kb_pr_body.md

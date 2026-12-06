@@ -22,6 +22,11 @@ from security_guardrails import (  # noqa: E402
     check_data_freshness,
     mask_pii_data,
 )
+
+try:
+    from ai_demo import tenant_config as _tenant_config  # noqa: E402
+except ImportError:
+    import tenant_config as _tenant_config  # noqa: E402
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
     DEEPSEEK_MODEL,
@@ -42,7 +47,10 @@ from text_to_sql_demo import (  # noqa: E402
 )
 
 REPORTS_DIR = _APP_DIR.parent / "reports"
-AUTO_INSIGHTS_LOG_PATH = _APP_DIR / "knowledge_base" / "internal_docs" / "auto_insights_log.md"
+_DEFAULT_AUTO_INSIGHTS_LOG_PATH = _tenant_config.get_tenant_auto_insights_log_path(
+    _tenant_config.DEFAULT_GAME_ID
+)
+AUTO_INSIGHTS_LOG_PATH = _DEFAULT_AUTO_INSIGHTS_LOG_PATH
 KB_PR_BODY_PATH = REPORTS_DIR / "kb_pr_body.md"
 KB_CONFIDENCE_THRESHOLD = 0.8
 VALID_KB_CATEGORIES = (
@@ -424,9 +432,12 @@ def generate_daily_report(
     freshness: dict[str, Any] | None = None,
     market_context: dict[str, Any] | None = None,
     ml_context: dict[str, Any] | None = None,
+    game_id: str | None = None,
 ) -> LLMResult:
     """Step C: Synthesize KPIs, drill-down, market ranking, ML predictions, and SOPs into report."""
-    knowledge_base_md = load_knowledge_base()
+    knowledge_base_md = (
+        load_knowledge_base() if game_id is None else load_knowledge_base(game_id=game_id)
+    )
     kpi_json = _mask_json_for_llm(kpi_rows)
     high_risk_json = _mask_json_for_llm(high_risk_rows)
     drilldown_rows_json = _mask_json_for_llm(list(drilldown.rows))
@@ -743,6 +754,8 @@ def propose_kb_update(
     log_path: Path | None = None,
     pr_body_path: Path | None = None,
     has_market_baseline: bool = True,
+    game_id: str | None = None,
+    project_root: Path | None = None,
 ) -> bool:
     """Apply deterministic anti-pollution gates and stage a PR proposal for auto_insights_log.md."""
     if insight.get("should_update_kb") is not True:
@@ -788,8 +801,22 @@ def propose_kb_update(
     if total_masked > 0:
         print(f"[Security] Masked {total_masked} PII items before writing KB insight.")
 
-    target_log = log_path or AUTO_INSIGHTS_LOG_PATH
+    tenant_cfg = _tenant_config.load_tenant_config(
+        game_id=game_id,
+        project_root=project_root,
+    )
+    if log_path is not None:
+        target_log = log_path
+    elif (
+        game_id is None
+        and project_root is None
+        and AUTO_INSIGHTS_LOG_PATH != _DEFAULT_AUTO_INSIGHTS_LOG_PATH
+    ):
+        target_log = AUTO_INSIGHTS_LOG_PATH
+    else:
+        target_log = tenant_cfg.auto_insights_log_path
     target_pr_body = pr_body_path or KB_PR_BODY_PATH
+    log_relpath = tenant_cfg.auto_insights_log_relpath
 
     target_log.parent.mkdir(parents=True, exist_ok=True)
     existing_content = target_log.read_text(encoding="utf-8") if target_log.is_file() else ""
@@ -819,7 +846,7 @@ def propose_kb_update(
     pr_body_content = f"""## 🤖 LiveOps Agent 知识库自动更新提案 ({report_date_jst})
 
 > 本 PR 由 `ai_demo/daily_report_agent.py` 自动生成，
-> 仅追加更新 [auto_insights_log.md](ai_demo/knowledge_base/internal_docs/auto_insights_log.md)，
+> 仅追加更新 [auto_insights_log.md]({log_relpath})，
 > 需要人工审核确认后方可合并（Human-in-the-Loop）。
 
 ### 1. 洞察元数据
@@ -860,13 +887,17 @@ def main() -> None:
         _require_env("DEEPSEEK_API_KEY")
         primary_model = DEEPSEEK_MODEL
 
+    tenant_cfg = _tenant_config.load_tenant_config()
     bq_location = os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip() or DEFAULT_BQ_LOCATION
     now_jst = datetime.datetime.now(JST)
     report_date_jst = now_jst.strftime("%Y-%m-%d")
     generated_at_jst = now_jst.strftime("%Y-%m-%d %H:%M JST")
 
     print("=" * 64)
-    print(f"Chrono Quest - Daily LiveOps Inspection Agent ({report_date_jst})")
+    print(
+        f"{tenant_cfg.display_name} ({tenant_cfg.game_id}) - "
+        f"Daily LiveOps Inspection Agent ({report_date_jst})"
+    )
     print(
         f"Project: {project_id} | Dataset: {ALLOWED_DATASET} | "
         f"Primary LLM: {provider} ({primary_model}) | "

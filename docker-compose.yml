@@ -4,6 +4,7 @@ services:
     ports:
       - "8080:8080"
     environment:
+      GAME_ID: "${GAME_ID:-chrono_quest}"
       GCP_PROJECT_ID: "${GCP_PROJECT_ID:-}"
       LLM_PROVIDER: "${LLM_PROVIDER:-gemini}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
