@@ -1,16 +1,19 @@
 {{
     config(
-        materialized = 'table',
+        materialized = 'incremental',
+        incremental_strategy = 'insert_overwrite',
         partition_by = {
             'field': 'metric_date_jst',
             'data_type': 'date',
             'granularity': 'day',
         },
+        cluster_by = ['game_id'],
     )
 }}
 
 with user_daily as (
     select
+        game_id,
         user_id,
         activity_date_jst,
         login_count,
@@ -20,10 +23,21 @@ with user_daily as (
         daily_revenue_jpy,
         cs_ticket_count
     from {{ ref('int_user_daily_summary') }}
+    {% if is_incremental() %}
+        where
+            activity_date_jst >= date_sub(
+                coalesce(
+                    (select max(existing.metric_date_jst) from {{ this }} as existing),
+                    date('1970-01-01')
+                ),
+                interval {{ var('incremental_lookback_days', 3) }} day
+            )
+    {% endif %}
 ),
 
 daily_kpis as (
     select
+        game_id,
         activity_date_jst as metric_date_jst,
         count(distinct case when total_event_count > 0 then user_id end) as dau,
         count(distinct case when daily_revenue_jpy > 0 then user_id end) as paying_users,
@@ -40,11 +54,14 @@ daily_kpis as (
         sum(stage_fail_count) as total_stage_fail_count,
         sum(cs_ticket_count) as total_cs_ticket_count
     from user_daily
-    group by activity_date_jst
+    group by
+        game_id,
+        activity_date_jst
 )
 
 select
     metric_date_jst,
+    game_id,
     dau,
     paying_users,
     total_revenue_jpy,

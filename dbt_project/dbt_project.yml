@@ -15,6 +15,10 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+vars:
+  game_id: 'chrono_quest'
+  incremental_lookback_days: 3
+
 seeds:
   chrono_quest:
     +quote_columns: false
@@ -84,6 +88,7 @@ models:
       +schema: staging
       +materialized: view
     intermediate:
+      +schema: staging
       +materialized: ephemeral
     marts:
       +schema: analytics_marts

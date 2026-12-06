@@ -34,8 +34,12 @@ models:
           - not_null
 
   - name: stg_events
-    description: "Deduplicated gameplay telemetry events view with empty stage_id normalized to NULL and timestamps converted to JST."
+    description: "Unified, deduplicated gameplay telemetry events view with tenant game_id, JSON event_params, empty stage_id normalized to NULL, and timestamps converted to JST."
     columns:
+      - name: game_id
+        description: "Game tenant identifier injected via dbt var('game_id', 'chrono_quest')."
+        tests:
+          - not_null
       - name: event_id
         description: "Primary key identifying each deduplicated telemetry event."
         tests:
@@ -56,6 +60,14 @@ models:
         description: "Stage identifier for stage-related events; NULL for non-stage events such as login."
       - name: duration_sec
         description: "Duration of the event in seconds."
+        tests:
+          - not_null
+      - name: event_params
+        description: "BigQuery JSON payload storing extensible event parameters (stage_id and duration_sec)."
+        tests:
+          - not_null
+      - name: event_date_jst
+        description: "Event occurrence calendar date in Asia/Tokyo (JST DATE)."
         tests:
           - not_null
       - name: event_timestamp_jst
