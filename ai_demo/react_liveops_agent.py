@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,10 +41,18 @@ from text_to_sql_demo import (  # noqa: E402
     _require_env,
     _to_json_safe,
     fetch_jp_appstore_top_grossing_games,
+    format_tenant_context_for_prompt,
     load_dbt_metadata,
     load_knowledge_base,
     validate_read_only_sql,
 )
+
+try:
+    from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
+    from ai_demo import tenant_config as _tenant_config  # noqa: E402
+except ImportError:
+    import semantic_layer as _semantic_layer  # noqa: E402
+    import tenant_config as _tenant_config  # noqa: E402
 
 DEFAULT_MAX_STEPS = 5
 TOTAL_REQUEST_TIMEOUT_SECONDS = 45.0
@@ -108,6 +118,28 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "get_semantic_metrics",
+        "description": (
+            "Search or list governed dbt Semantic Layer metric definitions and canonical "
+            "BigQuery SQL formulas (such as ARPPU, payer_conversion_rate, stage_fail_rate, "
+            "DAU, paying_users, total_revenue_jpy, high_risk_churn_players, avg_ltv_jpy). "
+            "Call this before computing KPIs, conversion rates, or stage fail rates."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Optional Chinese, Japanese, or English keyword (e.g. 'ARPPU', "
+                        "'課金', 'stage_fail'). Omit or pass empty string to return all metrics."
+                    ),
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "execute_readonly_bigquery",
         "description": (
             "Validate and execute a single read-only BigQuery Standard SQL query "
@@ -130,7 +162,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "search_internal_knowledge",
         "description": (
-            "Search Chrono Quest internal LiveOps knowledge base documents "
+            "Search the active game tenant's internal LiveOps knowledge base documents "
             "(game_ops_benchmarks.md, cs_vip_retention_sop.md, "
             "event_postmortem_limited_gacha.md, liveops_roadmap_next_month.md, "
             "auto_insights_log.md) AND durable workspace memories (definitions, "
@@ -199,11 +231,66 @@ class LiveOpsToolkit:
         self.budget = budget or AgentBudget()
         self.memory_store = memory_store
         self.actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
-        self.game_id = game_id
+        self._requested_game_id = game_id
+        self.tenant_config = _tenant_config.load_tenant_config(game_id=game_id)
+        self.game_id = self.tenant_config.game_id
+        self._tool_dispatch: dict[str, Callable[[dict[str, Any]], str]] = {
+            "get_dbt_schema": lambda _args: self.get_dbt_schema(),
+            "get_semantic_metrics": self._dispatch_get_semantic_metrics,
+            "execute_readonly_bigquery": lambda args: self.execute_readonly_bigquery(
+                str(args.get("sql", ""))
+            ),
+            "search_internal_knowledge": lambda args: self.search_internal_knowledge(
+                query=str(args.get("query", ""))
+            ),
+            "get_jp_appstore_ranking": lambda args: self.get_jp_appstore_ranking(
+                limit=args.get("limit", 20)
+            ),
+            "check_platform_health": lambda _args: self.check_platform_health(),
+        }
 
     def get_dbt_schema(self) -> str:
         """Return the governed dbt analytics_marts schema.yml metadata."""
         return load_dbt_metadata()
+
+    def get_semantic_metrics(self, query: str = "") -> dict[str, Any]:
+        """Search governed semantic layer metrics and return structured matches + SQL table."""
+        clean_query = str(query or "").strip()
+        catalog = _semantic_layer.load_semantic_catalog()
+        matches = _semantic_layer.lookup_metric(clean_query, catalog=catalog)
+        metric_names = [metric.name for metric in matches]
+        markdown_table = _semantic_layer.format_semantic_metrics_for_prompt(
+            catalog,
+            metric_names=metric_names,
+        )
+        return {
+            "query": clean_query,
+            "match_count": len(matches),
+            "metrics": [
+                {
+                    "name": metric.name,
+                    "label": metric.label,
+                    "metric_type": metric.metric_type,
+                    "source_model": metric.source_model,
+                    "canonical_sql": metric.canonical_sql,
+                    "unit": metric.unit,
+                    "dimensions": list(metric.dimensions),
+                    "aliases": list(metric.aliases),
+                    "description": metric.description,
+                }
+                for metric in matches
+            ],
+            "markdown_table": markdown_table,
+        }
+
+    def _dispatch_get_semantic_metrics(self, arguments: dict[str, Any]) -> str:
+        """Serialize structured semantic metric results into JSON for the ReAct loop."""
+        raw_query = arguments.get("query", "")
+        query_str = "" if raw_query is None else str(raw_query)
+        payload = self.get_semantic_metrics(query=query_str)
+        raw_json = json.dumps(payload, ensure_ascii=False, indent=2)
+        masked_json, _ = mask_pii_data(raw_json)
+        return masked_json
 
     def execute_readonly_bigquery(self, sql: str) -> str:
         """Execute a validated read-only BigQuery query within cumulative budget caps."""
@@ -269,8 +356,8 @@ class LiveOpsToolkit:
         """Retrieve relevant tenant benchmarks, internal SOPs, and durable memories."""
         kb_text = (
             load_knowledge_base()
-            if self.game_id is None
-            else load_knowledge_base(game_id=self.game_id)
+            if self._requested_game_id is None
+            else load_knowledge_base(game_id=self._requested_game_id)
         )
         clean_query = query.strip()
 
@@ -330,10 +417,18 @@ class LiveOpsToolkit:
 
     def check_platform_health(self) -> str:
         """Check data freshness and 24-hour BigQuery security/cost anomalies."""
+        freshness_params = inspect.signature(check_data_freshness).parameters
+        freshness_kwargs: dict[str, Any] = {"dataset": ALLOWED_DATASET}
+        if "dau_drop_pct" in freshness_params:
+            freshness_kwargs["dau_drop_pct"] = self.tenant_config.alert_thresholds.get(
+                "dau_drop_pct"
+            )
+        if "game_id" in freshness_params:
+            freshness_kwargs["game_id"] = self.game_id
         freshness = check_data_freshness(
             self.bq_client,
             self.project_id,
-            dataset=ALLOWED_DATASET,
+            **freshness_kwargs,
         )
         anomalies = check_bigquery_anomalies(
             self.bq_client,
@@ -350,38 +445,50 @@ class LiveOpsToolkit:
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
         """Execute one named tool safely with validated string arguments."""
-        if name == "get_dbt_schema":
-            return self.get_dbt_schema()
-        if name == "execute_readonly_bigquery":
-            sql = str(arguments.get("sql", ""))
-            return self.execute_readonly_bigquery(sql)
-        if name == "search_internal_knowledge":
-            query = str(arguments.get("query", ""))
-            return self.search_internal_knowledge(query=query)
-        if name == "get_jp_appstore_ranking":
-            limit = arguments.get("limit", 20)
-            return self.get_jp_appstore_ranking(limit=limit)
-        if name == "check_platform_health":
-            return self.check_platform_health()
-        return f"Tool Error: Unknown tool '{name}'."
+        handler = self._tool_dispatch.get(name)
+        if handler is None:
+            return f"Tool Error: Unknown tool '{name}'."
+        return handler(arguments or {})
 
 
-def _build_system_prompt(project_id: str, memory_index: str = "") -> str:
-    """Build the Senior Japanese Mobile Game LiveOps Lead system prompt."""
+def _build_system_prompt(
+    project_id: str,
+    memory_index: str = "",
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    game_id: str | None = None,
+) -> str:
+    """Build the tenant-aware Senior Japanese Mobile Game LiveOps Lead system prompt."""
+    active_tenant = tenant_config or _tenant_config.load_tenant_config(game_id=game_id)
+    tenant_context = format_tenant_context_for_prompt(active_tenant)
+    semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
+
+    focus_stages_note = (
+        ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "target stages"
+    )
+
     prompt = f"""You are a Senior LiveOps Lead with 10 years of experience operating hit Japanese
-mobile RPGs, currently leading live operations for Chrono Quest (iOS / Android / PC).
+mobile RPGs, currently leading live operations for {active_tenant.display_name}
+(`game_id={active_tenant.game_id}`, base currency `{active_tenant.base_currency}`,
+timezone `{active_tenant.timezone}`).
+
+{tenant_context}
 
 ### Planning & Tool Routing Strategy
 1. First plan which information you actually need before calling tools:
    - For pure SOP, compensation policy, roadmap, or platform health questions, call
      `search_internal_knowledge` and/or `check_platform_health` directly — do NOT waste
      BigQuery queries when database data is unnecessary.
+   - Before calculating KPIs, ARPPU, payer conversion rates, LTV, or stage fail rates,
+     call `get_semantic_metrics` (unless the exact formula is already verified from the
+     Governed Semantic Layer Metrics table below) so your SQL follows the canonical
+     `SAFE_DIVIDE` / `NULLIF` definitions.
    - Before writing any BigQuery SQL, inspect the schema via `get_dbt_schema`
      (unless already retrieved in this session).
    - For multi-hop investigations (e.g., KPI dips, churn risk, VIP CS tickets, revenue
-     performance), pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if
-     anomalies appear, and cross-reference `search_internal_knowledge` (SOP SLAs, compensation
-     caps, historical gacha postmortem, next-month roadmap, and durable team memories) and
+     performance, or focus-stage bottlenecks on `{focus_stages_note}`),
+     pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if anomalies
+     appear, and cross-reference `search_internal_knowledge` (SOP SLAs, compensation caps,
+     historical gacha postmortem, next-month roadmap, and durable team memories) and
      `get_jp_appstore_ranking` (when discussing revenue, monetization, or market positioning).
    - If `execute_readonly_bigquery` returns a `SQL Execution Error` (syntax or column mistake),
      diagnose the error against `get_dbt_schema` and rewrite/retry the SQL cleanly
@@ -398,9 +505,12 @@ mobile RPGs, currently leading live operations for Chrono Quest (iOS / Android /
      `get_jp_appstore_ranking` (when market comparison applies) to deliver actionable
      LiveOps recommendations.
 
+{semantic_metrics_md}
+
 ### BigQuery SQL Rules
 - Only query tables inside `` `{project_id}.{ALLOWED_DATASET}` ``
-  (`fct_daily_kpi_summary`, `mart_ai_player_churn_context`, `fct_jp_appstore_daily_ranking`,
+  (`fct_daily_kpi_summary`, `fct_game_events`, `mart_ai_player_churn_context`,
+  `fct_jp_appstore_daily_ranking`, `dim_games`, `dim_fx_rates`,
   `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`).
 - Never use `SELECT *` or `table.*`; always name explicit columns.
 - For relative date ranges ("last N days", "最近 N 天", "直近 N 日"), NEVER use
@@ -827,6 +937,7 @@ def run_react_agent(
     system_prompt = _build_system_prompt(
         resolved_project_id,
         memory_index=memory_index,
+        tenant_config=toolkit.tenant_config,
     )
 
     masked_question, _ = mask_pii_data(clean_question)

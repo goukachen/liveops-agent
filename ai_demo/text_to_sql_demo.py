@@ -1,4 +1,4 @@
-"""Minimal, read-only, metadata-driven Text-to-SQL CLI demo for Chrono Quest."""
+"""Minimal, read-only, metadata-driven Text-to-SQL CLI demo for LiveOps."""
 
 from __future__ import annotations
 
@@ -25,8 +25,10 @@ if str(_MODULE_DIR) not in sys.path:
 from security_guardrails import mask_pii_data  # noqa: E402
 
 try:
+    from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
 except ImportError:
+    import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
 
 ALLOWED_DATASET = "analytics_marts"
@@ -387,15 +389,49 @@ def call_llm(
     ).text
 
 
-def generate_sql_with_meta(
+def format_tenant_context_for_prompt(tenant_cfg: _tenant_config.TenantConfig) -> str:
+    """Format non-sensitive active game tenant configuration for LLM prompts."""
+    focus_stages = ", ".join(tenant_cfg.focus_stages) if tenant_cfg.focus_stages else "None"
+    thresholds = (
+        json.dumps(tenant_cfg.alert_thresholds, ensure_ascii=False, sort_keys=True)
+        if tenant_cfg.alert_thresholds
+        else "{}"
+    )
+    keywords = (
+        ", ".join(tenant_cfg.appstore_watchlist_keywords)
+        if tenant_cfg.appstore_watchlist_keywords
+        else "None"
+    )
+    return "\n".join(
+        [
+            "### Active Game Tenant Context",
+            f"- **Game Title (`display_name`)**: "
+            f"{tenant_cfg.display_name} (`game_id={tenant_cfg.game_id}`)",
+            f"- **Base Currency (`base_currency`)**: {tenant_cfg.base_currency}",
+            f"- **Timezone (`timezone`)**: {tenant_cfg.timezone}",
+            f"- **Focus Stages (`focus_stages`)**: {focus_stages}",
+            f"- **Alert Thresholds (`alert_thresholds`)**: `{thresholds}`",
+            f"- **App Store Watchlist Keywords**: {keywords}",
+        ]
+    )
+
+
+def build_text_to_sql_prompt(
     project_id: str,
     schema_yml: str,
     question: str,
-    provider: str | None = None,
-) -> LLMResult:
-    """Translate a natural-language operations question into BigQuery SQL with metadata."""
-    prompt = f"""You are a senior BigQuery analytics engineer for the mobile game Chrono Quest.
+    game_id: str | None = None,
+) -> str:
+    """Build the Text-to-SQL prompt enriched with active tenant config and semantic metrics."""
+    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
+    tenant_context = format_tenant_context_for_prompt(tenant_cfg)
+    semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
+
+    return f"""You are a senior BigQuery analytics engineer for the mobile game
+{tenant_cfg.display_name}.
 Convert the user's operations question into a single read-only BigQuery Standard SQL query.
+
+{tenant_context}
 
 ### Strict Rules
 1. Output ONLY raw BigQuery Standard SQL. Do NOT include markdown fences (```), explanations,
@@ -403,18 +439,30 @@ Convert the user's operations question into a single read-only BigQuery Standard
 2. The query MUST start with `SELECT` or `WITH` and be strictly read-only.
 3. ONLY query tables inside `{project_id}.{ALLOWED_DATASET}` using fully-qualified backticked names:
    - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`
+   - `{project_id}.{ALLOWED_DATASET}.fct_game_events`
    - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`
    - `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`
+   - `{project_id}.{ALLOWED_DATASET}.dim_games`
+   - `{project_id}.{ALLOWED_DATASET}.dim_fx_rates`
+   - `{project_id}.{ALLOWED_DATASET}.mart_ml_player_churn_scores`
+   - `{project_id}.{ALLOWED_DATASET}.mart_ml_kpi_forecast`
 4. NEVER use `SELECT *` or `table.*`. Always list explicit column names (`COUNT(*)` is allowed).
-5. Respect the JST (`Asia/Tokyo`) date/timestamp semantics, currency conversion rules
-   (1 USD = 150 JPY), and business definitions in the schema metadata below.
-6. Never query or expose PII; only `user_id` is available and permitted.
-7. Add a sensible `LIMIT` (e.g., `LIMIT 50`) when returning row-level player or ticket records.
-8. For relative time ranges such as "last N days", "最近 N 天", or "直近 N 日", NEVER use
+5. Respect the tenant timezone (`{tenant_cfg.timezone}`), base currency
+   (`{tenant_cfg.base_currency}`, converted via `dim_fx_rates`), and business definitions in
+   the Semantic Layer and schema metadata.
+6. Strictly follow the Canonical BigQuery SQL formulas in the Governed Semantic Layer Metrics
+   section below (e.g., use `SAFE_DIVIDE` and `NULLIF` for `arppu_jpy`,
+   `payer_conversion_rate`, `stage_fail_rate`, and `avg_ltv_jpy` instead of averaging daily ratios).
+7. Never query or expose PII; only `user_id` is available and permitted.
+8. Add a sensible `LIMIT` (e.g., `LIMIT 50`) when returning row-level player, event,
+   or ticket records.
+9. For relative time ranges such as "last N days", "最近 N 天", or "直近 N 日", NEVER use
    `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`. Always anchor to the actual latest date present
    in the table (e.g., `ORDER BY metric_date_jst DESC LIMIT N` or filtering relative to
    `MAX(metric_date_jst)` via a subquery/CTE) so static demo datasets do not return 0 rows due
    to date drift.
+
+{semantic_metrics_md}
 
 ### Governed Marts Metadata (dbt schema.yml)
 ```yaml
@@ -424,6 +472,22 @@ Convert the user's operations question into a single read-only BigQuery Standard
 ### User Operations Question
 {question}
 """.strip()
+
+
+def generate_sql_with_meta(
+    project_id: str,
+    schema_yml: str,
+    question: str,
+    provider: str | None = None,
+    game_id: str | None = None,
+) -> LLMResult:
+    """Translate a natural-language operations question into BigQuery SQL with metadata."""
+    prompt = build_text_to_sql_prompt(
+        project_id=project_id,
+        schema_yml=schema_yml,
+        question=question,
+        game_id=game_id,
+    )
     return call_llm_with_meta(prompt, temperature=0.0, provider=provider)
 
 
@@ -432,6 +496,7 @@ def generate_sql(
     schema_yml: str,
     question: str,
     provider: str | None = None,
+    game_id: str | None = None,
 ) -> str:
     """Translate a natural-language operations question into BigQuery SQL."""
     return generate_sql_with_meta(
@@ -439,6 +504,7 @@ def generate_sql(
         schema_yml,
         question,
         provider=provider,
+        game_id=game_id,
     ).text
 
 
@@ -572,7 +638,7 @@ def fetch_jp_appstore_top_grossing_games(limit: int = 20) -> str:
     try:
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "ChronoQuestDataPlatform/1.0"},
+            headers={"User-Agent": "LiveOpsAgentPlatform/1.0"},
         )
         with urllib.request.urlopen(req, timeout=APPSTORE_RSS_TIMEOUT_SECONDS) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
@@ -612,14 +678,19 @@ def summarize_answer_with_meta(
     sql: str,
     rows: list[dict[str, Any]],
     provider: str | None = None,
+    game_id: str | None = None,
 ) -> LLMResult:
     """Summarize BigQuery results and provide operations recommendations with metadata."""
+    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
+    tenant_context = format_tenant_context_for_prompt(tenant_cfg)
     preview_rows = rows[:MAX_PREVIEW_ROWS]
     raw_rows_json = json.dumps(preview_rows, ensure_ascii=False, indent=2)
     rows_json, masked_count = mask_pii_data(raw_rows_json)
     if masked_count > 0:
         print(f"[Security] Masked {masked_count} PII items before sending to LLM.")
-    knowledge_base_md = load_knowledge_base()
+    knowledge_base_md = (
+        load_knowledge_base() if game_id is None else load_knowledge_base(game_id=game_id)
+    )
     appstore_ranking_md = fetch_jp_appstore_top_grossing_games()
 
     knowledge_section = (
@@ -628,7 +699,10 @@ def summarize_answer_with_meta(
         else ""
     )
 
-    prompt = f"""You are a senior LiveOps & Data Analyst for the cross-platform game Chrono Quest.
+    prompt = f"""You are a senior LiveOps & Data Analyst for the cross-platform game
+{tenant_cfg.display_name}.
+{tenant_context}
+
 Given the user's question, the executed BigQuery SQL, and the query results:
 1. Reply in the EXACT SAME LANGUAGE as the user's question (Chinese, Japanese, or English).
 2. Summarize the core data conclusions clearly and concisely based strictly on the returned
@@ -636,13 +710,10 @@ Given the user's question, the executed BigQuery SQL, and the query results:
 3. Provide concrete, actionable game operations (LiveOps / CS / product) recommendations
    grounded in the observed numbers AND proactively grounded in our internal knowledge base:
    - For high-churn-risk players, VIPs, or open CS tickets, apply the exact response SLAs,
-     compensation caps (300-1,000 Free Chrono Stones), and retention actions from
-     `cs_vip_retention_sop.md`.
+     compensation caps, and retention actions from `cs_vip_retention_sop.md`.
    - For revenue, DAU, or ARPPU trends, connect the analysis to historical lessons from
-     `event_postmortem_limited_gacha.md` (e.g., 48h revenue front-loading, Day-4 -18% DAU lull,
-     3,000 JPY SSR Lucky Bag) and upcoming milestones/KPI targets in
-     `liveops_roadmap_next_month.md` (e.g., maintaining ARPPU >= 5,000 JPY, next-week rerun,
-     mid-month Collab).
+     `event_postmortem_limited_gacha.md` and upcoming milestones/KPI targets in
+     `liveops_roadmap_next_month.md`.
    - Naturally cite the internal source title in your response (e.g.,
      "参考内部《VIP 流失挽留 SOP》(cs_vip_retention_sop.md)…",
      "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…", or
@@ -676,6 +747,7 @@ def summarize_answer(
     sql: str,
     rows: list[dict[str, Any]],
     provider: str | None = None,
+    game_id: str | None = None,
 ) -> str:
     """Summarize BigQuery results and provide operations recommendations."""
     return summarize_answer_with_meta(
@@ -683,6 +755,7 @@ def summarize_answer(
         sql,
         rows,
         provider=provider,
+        game_id=game_id,
     ).text
 
 
@@ -729,10 +802,14 @@ def main() -> None:
         print(f"Error loading marts metadata: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    tenant_cfg = _tenant_config.load_tenant_config()
     bq_client = bigquery.Client(project=project_id, location=bq_location)
 
     print("=" * 64)
-    print("Chrono Quest - Read-Only Text-to-SQL Operations Q&A Demo")
+    print(
+        f"{tenant_cfg.display_name} ({tenant_cfg.game_id}) - "
+        "Read-Only Text-to-SQL Operations Q&A Demo"
+    )
     print(f"Project: {project_id} | Dataset: {ALLOWED_DATASET} | Location: {bq_location}")
     print(f"Primary LLM (LLM_PROVIDER): {primary_display}")
     print(f"DeepSeek Fallback: {fallback_display}")

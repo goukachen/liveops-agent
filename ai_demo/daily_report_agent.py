@@ -1,8 +1,9 @@
-"""Autonomous daily LiveOps inspection and report generation agent for Chrono Quest."""
+"""Autonomous daily LiveOps inspection and report generation agent."""
 
 from __future__ import annotations
 
 import datetime
+import inspect
 import json
 import os
 import re
@@ -24,8 +25,10 @@ from security_guardrails import (  # noqa: E402
 )
 
 try:
+    from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
 except ImportError:
+    import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
@@ -40,6 +43,7 @@ from text_to_sql_demo import (  # noqa: E402
     call_llm,
     call_llm_with_meta,
     fetch_jp_appstore_top_grossing_games,
+    format_tenant_context_for_prompt,
     load_dbt_metadata,
     load_knowledge_base,
     run_safe_query,
@@ -326,15 +330,22 @@ def run_autonomous_drilldown(
     schema_yml: str,
     kpi_rows: list[dict[str, Any]],
     high_risk_rows: list[dict[str, Any]],
+    game_id: str | None = None,
 ) -> DrilldownResult:
     """Step B: Ask LLM whether an anomaly warrants drill-down, then safely execute it."""
+    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
+    tenant_context = format_tenant_context_for_prompt(tenant_cfg)
+    semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
     kpi_json = _mask_json_for_llm(kpi_rows)
     high_risk_json = _mask_json_for_llm(high_risk_rows)
 
-    triage_prompt = f"""You are an autonomous LiveOps Data Analyst Agent for Chrono Quest.
+    triage_prompt = f"""You are an autonomous LiveOps Data Analyst Agent for
+{tenant_cfg.display_name}.
 Inspect the baseline BigQuery metrics below and decide if a single follow-up BigQuery query
 is needed to uncover root causes (e.g., which platform/country/stage_id/ticket_category
-drives a DAU/revenue dip, stage fail spike, or High-risk VIP ticket backlog).
+drives a DAU/revenue dip, focus-stage fail spike, or High-risk VIP ticket backlog).
+
+{tenant_context}
 
 ### Rules
 1. Output ONLY a single raw JSON object with keys:
@@ -342,13 +353,17 @@ drives a DAU/revenue dip, stage fail spike, or High-risk VIP ticket backlog).
    "followup_sql": "BigQuery Standard SQL or empty string"}}
 2. If `needs_drilldown` is true, `followup_sql` MUST:
    - Start with `SELECT` or `WITH` and be strictly read-only.
-   - Query ONLY `` `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary` `` and/or
+   - Query ONLY `` `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary` ``,
+     `` `{project_id}.{ALLOWED_DATASET}.fct_game_events` ``,
+     `` `{project_id}.{ALLOWED_DATASET}.dim_fx_rates` ``, and/or
      `` `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context` ``.
    - NEVER use `SELECT *` or `table.*`.
    - NEVER use `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`.
    - NEVER select PII (`user_id` only) and include `LIMIT 50` for non-aggregated rows.
 3. If baseline data already explains everything cleanly, set `"needs_drilldown": false` and
    `"followup_sql": ""`.
+
+{semantic_metrics_md}
 
 ### Governed Marts Metadata (dbt schema.yml)
 ```yaml
@@ -435,6 +450,9 @@ def generate_daily_report(
     game_id: str | None = None,
 ) -> LLMResult:
     """Step C: Synthesize KPIs, drill-down, market ranking, ML predictions, and SOPs into report."""
+    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
+    tenant_context = format_tenant_context_for_prompt(tenant_cfg)
+    semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
     knowledge_base_md = (
         load_knowledge_base() if game_id is None else load_knowledge_base(game_id=game_id)
     )
@@ -523,31 +541,46 @@ def generate_daily_report(
             "in your executive summary."
         )
 
-    prompt = f"""You are the Senior LiveOps Lead for Chrono Quest (iOS / Android / PC).
+    focus_stages_note = (
+        ", ".join(tenant_cfg.focus_stages) if tenant_cfg.focus_stages else "target stages"
+    )
+    watchlist_note = (
+        ", ".join(tenant_cfg.appstore_watchlist_keywords)
+        if tenant_cfg.appstore_watchlist_keywords
+        else "genre peers"
+    )
+
+    prompt = f"""You are the Senior LiveOps Lead for {tenant_cfg.display_name}
+(`game_id={tenant_cfg.game_id}`).
 Write today's Daily LiveOps Inspection Report ({report_date_jst}, generated {generated_at_jst})
 in polished, natural Japanese (with concise Chinese/English technical terms where helpful,
 e.g., DAU, ARPPU, SLA, High-risk), ready for leadership and the CS/LiveOps team.
 
+{tenant_context}
+
 ### Required Report Structure
-1. **エグゼクティブサマリー / 核心結論**: Summarize DAU, paying users, total revenue (JPY),
-   ARPPU, stage fail ratio, and High-risk open ticket pressure based strictly on BigQuery data.
-2. **異常検知・深掘り分析 (Autonomous Drill-Down Findings)**: Explain key fluctuations and
-   incorporate Step B drill-down findings (if no drill-down was needed or it was skipped,
-   note that briefly).
+1. **エグゼクティブサマリー / 核心結論**: Summarize DAU, paying users, total revenue
+   ({tenant_cfg.base_currency}), ARPPU, stage fail ratio (especially focus stages:
+   {focus_stages_note}), and High-risk open ticket pressure based strictly on BigQuery data
+   and the governed semantic metric definitions below.
+2. **異常検知・深掘り分析 (Autonomous Drill-Down Findings)**: Explain key fluctuations against
+   tenant alert thresholds and incorporate Step B drill-down findings (if no drill-down was
+   needed or it was skipped, note that briefly).
 3. **VIP・高離脱リスクCS対応アクション (`cs_vip_retention_sop.md` 準拠)**: List concrete actions
    for High-risk open tickets (referencing `user_id` only, NEVER PII), explicitly citing
-   the internal `cs_vip_retention_sop.md` SLAs (e.g., VIP >= 10,000 JPY within 2 hours) and
-   compensation caps (300–1,000 Free Chrono Stones).
+   the internal `cs_vip_retention_sop.md` SLAs and compensation caps.
 4. **市場ベンチマーク・来月ロードマップ連携**: Compare performance against
    `game_ops_benchmarks.md`, the Japan App Store Top Grossing Games data below
-   (highlighting Top 10, new entries, and rank surges >= +3 ONLY when
-   `has_prev_day_baseline=true`; if cold-start or RSS fallback, explicitly state the Top 20
-   snapshot or fallback notice without inventing rank deltas), historical lessons from
-   `event_postmortem_limited_gacha.md`, and upcoming milestones/KPI targets in
-   `liveops_roadmap_next_month.md`.{ml_structure_section}
+   (paying special attention to watchlist keywords: {watchlist_note}, and highlighting
+   Top 10, new entries, and rank surges >= +3 ONLY when `has_prev_day_baseline=true`;
+   if cold-start or RSS fallback, explicitly state the Top 20 snapshot or fallback notice
+   without inventing rank deltas), historical lessons from `event_postmortem_limited_gacha.md`,
+   and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md`.{ml_structure_section}
 
 Do not invent numbers not present in the BigQuery results, ML predictions, internal documents,
 or App Store ranking.{freshness_note}
+
+{semantic_metrics_md}
 
 ### Step A: Recent Daily KPIs (fct_daily_kpi_summary)
 {kpi_json}
@@ -607,10 +640,17 @@ def build_critical_freshness_report(
     generated_at_jst: str,
     freshness: dict[str, Any],
     anomalies: dict[str, Any],
+    game_id: str | None = None,
+    display_name: str | None = None,
 ) -> str:
     """Build a deterministic outage alert report when data freshness gate returns CRITICAL."""
+    resolved_name = (
+        display_name.strip()
+        if isinstance(display_name, str) and display_name.strip()
+        else _tenant_config.load_tenant_config(game_id=game_id).display_name
+    )
     monitoring_section = format_platform_monitoring_section(freshness, anomalies)
-    return f"""# [CRITICAL ALERT] Chrono Quest データパイプライン異常検知日報 ({report_date_jst})
+    return f"""# [CRITICAL ALERT] {resolved_name} データパイプライン異常検知日報 ({report_date_jst})
 
 > **[CRITICAL] 前置データ鮮度ゲートで異常（`CRITICAL`）を検知したため、
 > ハルシネーション防止のため LLM による運営分析を自動スキップしました。**
@@ -677,14 +717,17 @@ def extract_kb_insight(
     daily_report: str,
     market_data: str = "",
     has_market_baseline: bool = False,
+    game_id: str | None = None,
 ) -> dict[str, Any]:
     """Ask LLM whether today's data reveals a verifiable, reusable LiveOps insight."""
+    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
     masked_kpi, _ = mask_pii_data(kpi_data)
     masked_drilldown, _ = mask_pii_data(drilldown_data)
     masked_market, _ = mask_pii_data(market_data)
     masked_report, _ = mask_pii_data(daily_report)
 
-    prompt = f"""You are a rigorous Knowledge Governance Analyst for Chrono Quest LiveOps.
+    prompt = f"""You are a rigorous Knowledge Governance Analyst for
+{tenant_cfg.display_name} ({tenant_cfg.game_id}) LiveOps.
 Review today's BigQuery KPI data, autonomous drill-down output, external JP App Store market
 ranking data, and generated daily report to determine if a genuinely new, reusable business
 pattern, anomaly postmortem, or market trend should be proposed for the internal knowledge base
@@ -908,7 +951,13 @@ def main() -> None:
     bq_client = bigquery.Client(project=project_id, location=bq_location)
 
     print("[Pre-Check] Checking data freshness gate and 24h BigQuery anomalies...")
-    freshness = check_data_freshness(bq_client, project_id, dataset=ALLOWED_DATASET)
+    freshness_params = inspect.signature(check_data_freshness).parameters
+    freshness_kwargs: dict[str, Any] = {"dataset": ALLOWED_DATASET}
+    if "dau_drop_pct" in freshness_params:
+        freshness_kwargs["dau_drop_pct"] = tenant_cfg.alert_thresholds.get("dau_drop_pct")
+    if "game_id" in freshness_params:
+        freshness_kwargs["game_id"] = tenant_cfg.game_id
+    freshness = check_data_freshness(bq_client, project_id, **freshness_kwargs)
     anomalies = check_bigquery_anomalies(bq_client, project_id, region=bq_location)
     print(f"[Pre-Check] Freshness: {freshness['status']} | {freshness['summary']}")
     print(f"[Pre-Check] Anomalies: {anomalies['status']} | {anomalies['summary']}")
@@ -919,6 +968,8 @@ def main() -> None:
             generated_at_jst=generated_at_jst,
             freshness=freshness,
             anomalies=anomalies,
+            game_id=tenant_cfg.game_id,
+            display_name=tenant_cfg.display_name,
         )
         gate_result = LLMResult(
             text=alert_markdown,

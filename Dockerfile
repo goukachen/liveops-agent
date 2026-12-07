@@ -14,7 +14,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 COPY games/ ./games/
 COPY ai_demo/ ./ai_demo/
-COPY dbt_project/models/marts/schema.yml ./dbt_project/models/marts/schema.yml
+COPY dbt_project/models/marts/*.yml ./dbt_project/models/marts/
 
 EXPOSE 8080
 

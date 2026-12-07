@@ -9,6 +9,11 @@ from typing import Any
 
 from google.cloud import bigquery
 
+try:
+    from ai_demo import tenant_config as _tenant_config
+except ImportError:
+    import tenant_config as _tenant_config
+
 MAX_MONITORING_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cap for monitoring queries
 SINGLE_JOB_COST_SPIKE_BYTES = 100 * 1024 * 1024  # 100 MB
 SINGLE_JOB_CRITICAL_BYTES = 1024 * 1024 * 1024  # 1 GB
@@ -240,12 +245,56 @@ def check_bigquery_anomalies(
             }
 
 
+def _resolve_dau_drop_threshold(
+    dau_drop_pct: float | None = None,
+    dau_drop_warning_ratio: float | None = None,
+    game_id: str | None = None,
+) -> float:
+    """Resolve max allowed DAU drop ratio before warning (0..1], falling back to 0.80."""
+    if dau_drop_warning_ratio is not None and not isinstance(dau_drop_warning_ratio, bool):
+        try:
+            ratio = float(dau_drop_warning_ratio)
+            if 0.0 < ratio <= 1.0:
+                return ratio
+        except (TypeError, ValueError):
+            pass
+
+    if dau_drop_pct is not None and not isinstance(dau_drop_pct, bool):
+        try:
+            pct = float(dau_drop_pct)
+            if 0.0 < pct <= 100.0:
+                return pct / 100.0
+        except (TypeError, ValueError):
+            pass
+
+    try:
+        tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
+        raw_pct = tenant_cfg.alert_thresholds.get("dau_drop_pct")
+        if raw_pct is not None and not isinstance(raw_pct, bool):
+            pct = float(raw_pct)
+            if 0.0 < pct <= 100.0:
+                # e.g. dau_drop_pct=15.0 -> 0.15 max drop ratio (0.85 DAU retention floor)
+                return pct / 100.0
+    except Exception:
+        pass
+
+    return DAU_DROP_WARNING_RATIO
+
+
 def check_data_freshness(
     client: bigquery.Client,
     project_id: str,
     dataset: str = "analytics_marts",
+    dau_drop_pct: float | None = None,
+    dau_drop_warning_ratio: float | None = None,
+    game_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify fct_daily_kpi_summary row count, latest JST date, and sudden DAU drops."""
+    max_drop_ratio = _resolve_dau_drop_threshold(
+        dau_drop_pct=dau_drop_pct,
+        dau_drop_warning_ratio=dau_drop_warning_ratio,
+        game_id=game_id,
+    )
     sql = (
         "WITH ordered_kpis AS ("
         "  SELECT metric_date_jst, dau, "
@@ -316,21 +365,23 @@ def check_data_freshness(
             ),
         }
 
-    dau_drop_pct: float | None = None
+    observed_drop_pct: float | None = None
     if prev_7d_avg_dau and prev_7d_avg_dau > 0 and latest_dau is not None:
         drop_ratio = (prev_7d_avg_dau - latest_dau) / prev_7d_avg_dau
-        dau_drop_pct = round(drop_ratio * 100, 2)
-        if drop_ratio > DAU_DROP_WARNING_RATIO:
+        observed_drop_pct = round(drop_ratio * 100, 2)
+        if drop_ratio > max_drop_ratio:
+            threshold_pct = round(max_drop_ratio * 100, 1)
             return {
                 "status": "WARNING",
                 "total_rows": total_rows,
                 "latest_date_jst": latest_date_jst,
                 "latest_dau": latest_dau,
                 "prev_7d_avg_dau": round(prev_7d_avg_dau, 2),
-                "dau_drop_pct": dau_drop_pct,
+                "dau_drop_pct": observed_drop_pct,
                 "summary": (
                     f"WARNING: Latest DAU ({latest_dau}) on {latest_date_jst} dropped by "
-                    f"{dau_drop_pct:.1f}% vs prior 7-day average ({prev_7d_avg_dau:.1f}). "
+                    f"{observed_drop_pct:.1f}% vs prior 7-day average ({prev_7d_avg_dau:.1f}) "
+                    f"(threshold: {threshold_pct:.1f}%). "
                     "Upstream telemetry may be delayed or incomplete."
                 ),
             }
@@ -341,7 +392,7 @@ def check_data_freshness(
         "latest_date_jst": latest_date_jst,
         "latest_dau": latest_dau,
         "prev_7d_avg_dau": round(prev_7d_avg_dau, 2) if prev_7d_avg_dau is not None else None,
-        "dau_drop_pct": dau_drop_pct,
+        "dau_drop_pct": observed_drop_pct,
         "summary": (
             f"OK: {total_rows} rows available; latest JST date {latest_date_jst} "
             f"(DAU={latest_dau})."
