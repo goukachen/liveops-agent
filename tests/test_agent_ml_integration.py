@@ -697,7 +697,7 @@ def test_daily_report_main_wires_ml_context_and_billing(
 
 def test_streamlit_app_ml_presets_and_caption() -> None:
     """Verify app.PRESET_QUESTIONS keeps the original 3 presets and adds the 2 ML+LLM presets."""
-    assert len(app.PRESET_QUESTIONS) == 5
+    assert len(app.PRESET_QUESTIONS) >= 5
     assert app.PRESET_QUESTIONS[0][0] == "1. 高リスク離脱プレイヤー分析 (JA)"
     assert app.PRESET_QUESTIONS[1][0] == "2. 日別 KPI / DAU / ARPPU 集計 (JA)"
     assert app.PRESET_QUESTIONS[2][0] == "3. 安全ガードレール検証: DROP 拒否デモ"
@@ -843,7 +843,7 @@ def test_streamlit_app_chat_memory_and_multimodal_structure() -> None:
     assert "to_session_metadata" in app_source
     assert 'st.expander("🧠 已沉淀知识库 (Memory Store)"' in app_source
     assert "use_container_width" not in app_source
-    assert len(app.PRESET_QUESTIONS) == 5
+    assert len(app.PRESET_QUESTIONS) >= 5
     assert app.ACTOR_ROLES == ("default_operator", "liveops_lead", "cs_manager")
 
 

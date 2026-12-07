@@ -48,6 +48,13 @@ from text_to_sql_demo import (  # noqa: E402
     validate_read_only_sql,
 )
 
+try:
+    from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
+    from ai_demo import tenant_config as _tenant_config  # noqa: E402
+except ImportError:
+    import semantic_layer as _semantic_layer  # noqa: E402
+    import tenant_config as _tenant_config  # noqa: E402
+
 MODE_REACT = "自律型 ReAct エージェント (多段階推論・自己修復)"
 MODE_FAST = "高速ワークフロー (単発 Text-to-SQL)"
 AGENT_MODES: tuple[str, ...] = (MODE_REACT, MODE_FAST)
@@ -70,8 +77,21 @@ ALLOWED_UPLOAD_TYPES: tuple[str, ...] = (
 )
 
 DEFAULT_ATTACHMENT_ONLY_PROMPT = (
-    "请用通俗易懂的语言分析我上传的附件内容，并结合 Chrono Quest 运营指标给出建议。"
+    "请用通俗易懂的语言分析我上传的附件内容，并结合当前游戏运营指标给出建议。"
 )
+
+
+def _build_attachment_only_prompt(
+    tenant_cfg: _tenant_config.TenantConfig | None = None,
+) -> str:
+    """Build a tenant-aware default prompt for attachment-only submissions."""
+    if tenant_cfg is None:
+        return DEFAULT_ATTACHMENT_ONLY_PROMPT
+    return (
+        f"请用通俗易懂的语言分析我上传的附件内容，并结合 {tenant_cfg.display_name} "
+        "运营指标给出建议。"
+    )
+
 
 MEMORY_CATEGORY_BADGE_COLORS: dict[str, str] = {
     "definitions": "blue",
@@ -101,6 +121,16 @@ PRESET_QUESTIONS: tuple[tuple[str, str], ...] = (
         "5. 高LTV離脱確率Top5 + 帰因 & SOP挽留策 (ML+LLM)",
         "ML離脱確率が高い上位5名の高LTVプレイヤーと主要離脱ドライバー、未解決CSチケット内容、およびVIP対応SOPに基づく挽留アクションを提案して",
     ),
+    (
+        "6. 重点关卡失败率 & 统一事件分布分析 (fct_game_events)",
+        "基于 fct_game_events 统计游戏事件类型分布，"
+        "并按 stage_fail_rate 标准口径分析重点关卡（focus_stages）的通关率与失败率排行",
+    ),
+    (
+        "7. 多币种汇率波动 & JPY 换算营收构成 (dim_fx_rates)",
+        "结合 dim_fx_rates 的日次汇率波动与 fct_daily_kpi_summary，"
+        "分析多币种换算为基准货币 JPY 的总营收趋势与 ARPPU 变化",
+    ),
 )
 
 
@@ -108,6 +138,12 @@ PRESET_QUESTIONS: tuple[tuple[str, str], ...] = (
 def get_dbt_metadata() -> str:
     """Load and cache the governed dbt marts schema.yml metadata."""
     return load_dbt_metadata()
+
+
+@st.cache_data(show_spinner=False)
+def get_semantic_catalog() -> _semantic_layer.SemanticCatalog:
+    """Load and cache the governed dbt Semantic Layer catalog."""
+    return _semantic_layer.load_semantic_catalog()
 
 
 @st.cache_resource(show_spinner=False)
@@ -286,6 +322,7 @@ def _read_uploaded_file_tuple(file_obj: Any) -> tuple[str, bytes, str]:
 
 def _extract_chat_input_payload(
     chat_submission: Any,
+    tenant_cfg: _tenant_config.TenantConfig | None = None,
 ) -> tuple[str, list[tuple[str, bytes, str]]]:
     """Extract normalized (question_text, files) from str or Streamlit ChatInputValue."""
     if chat_submission is None:
@@ -312,7 +349,7 @@ def _extract_chat_input_payload(
     extracted_files = [_read_uploaded_file_tuple(item) for item in raw_files]
     clean_text = raw_text.strip()
     if not clean_text and extracted_files:
-        clean_text = DEFAULT_ATTACHMENT_ONLY_PROMPT
+        clean_text = _build_attachment_only_prompt(tenant_cfg)
     return clean_text, extracted_files
 
 
@@ -436,10 +473,46 @@ def _render_chat_history(messages: list[dict[str, Any]]) -> None:
                     _render_assistant_details(meta)
 
 
-def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
-    """Render actor/storage controls, mode/provider, sessions, presets, and memory store."""
+def _build_tenant_preset_questions(
+    tenant_cfg: _tenant_config.TenantConfig,
+) -> list[tuple[str, str]]:
+    """Personalize preset questions with the active tenant's focus_stages and base_currency."""
+    focus_stages = ", ".join(tenant_cfg.focus_stages) if tenant_cfg.focus_stages else "focus_stages"
+    personalized: list[tuple[str, str]] = []
+    for label, prompt_text in PRESET_QUESTIONS:
+        updated_prompt = prompt_text
+        if "focus_stages" in updated_prompt and tenant_cfg.focus_stages:
+            updated_prompt = updated_prompt.replace(
+                "focus_stages",
+                f"focus_stages: {focus_stages}",
+            )
+        if "dim_fx_rates" in updated_prompt:
+            updated_prompt = updated_prompt.replace("JPY", tenant_cfg.base_currency)
+        personalized.append((label, updated_prompt))
+    return personalized
+
+
+def _render_sidebar(
+    store: WorkspaceStore,
+    tenant_cfg: _tenant_config.TenantConfig | None = None,
+) -> tuple[str, str, str]:
+    """Render tenant banner, controls, semantic metrics dictionary, presets, and memory store."""
+    active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
+    focus_stages_display = (
+        ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "-"
+    )
+
     with st.sidebar:
-        st.header("Configuration")
+        st.header(f"{active_tenant.display_name} LiveOps")
+        with st.container(border=True):
+            st.caption(
+                f"**Active Tenant:** `{active_tenant.game_id}` ({active_tenant.display_name})"
+            )
+            st.caption(
+                f"**Currency:** `{active_tenant.base_currency}` | "
+                f"**TZ:** `{active_tenant.timezone}`"
+            )
+            st.caption(f"**Focus Stages:** `{focus_stages_display}`")
 
         selected_actor = st.selectbox(
             "Operator Role (`actor_id`)",
@@ -502,7 +575,9 @@ def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
             st.rerun()
 
         export_markdown = store.export_session_markdown(current_session)
-        export_filename = f"{current_session.get('session_id') or 'chrono_quest_session'}.md"
+        export_filename = (
+            f"{current_session.get('session_id') or f'{active_tenant.game_id}_session'}.md"
+        )
         st.download_button(
             "导出 Markdown",
             data=export_markdown,
@@ -556,7 +631,7 @@ def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
 
         st.divider()
         st.subheader("Preset Questions (Demo)")
-        for idx, (label, preset_text) in enumerate(PRESET_QUESTIONS):
+        for idx, (label, preset_text) in enumerate(_build_tenant_preset_questions(active_tenant)):
             st.button(
                 label,
                 key=f"preset_btn_{idx}",
@@ -564,6 +639,26 @@ def _render_sidebar(store: WorkspaceStore) -> tuple[str, str, str]:
                 on_click=_set_preset_question,
                 args=(preset_text,),
             )
+
+        st.divider()
+        with st.expander(
+            "语义指标字典 (Semantic Metrics)",
+            expanded=False,
+            icon=":material/menu_book:",
+        ):
+            try:
+                catalog = get_semantic_catalog()
+                st.caption(f"已加载 {len(catalog.metrics)} 个受治理语义指标 (`analytics_marts`)")
+                for metric in catalog.metrics:
+                    with st.container(border=True):
+                        st.markdown(f"**`{metric.name}`** — {metric.label}")
+                        st.caption(
+                            f"适用表: `analytics_marts.{metric.source_model}` | "
+                            f"类型: `{metric.metric_type}` | 单位: `{metric.unit or '-'}`"
+                        )
+                        st.code(metric.canonical_sql, language="sql")
+            except Exception as exc:
+                st.warning(f"语义指标目录加载失败：{exc}")
 
         st.divider()
         memories = store.list_memories(selected_actor)
@@ -1029,9 +1124,10 @@ def _run_submitted_turn(
 
 
 def main() -> None:
-    """Render the Streamlit Chrono Quest AI Data Analytics Demo page."""
+    """Render the Streamlit multi-tenant LiveOps AI Data Analytics Demo page."""
+    tenant_cfg = _tenant_config.load_tenant_config()
     st.set_page_config(
-        page_title="Chrono Quest - AI Data Analytics Demo",
+        page_title=f"{tenant_cfg.display_name} - AI Data Analytics Demo",
         page_icon="🛡️",
         layout="wide",
         initial_sidebar_state="expanded",
@@ -1050,10 +1146,11 @@ def main() -> None:
         _create_empty_session(st.session_state["active_actor_id"]),
     )
 
-    selected_provider, selected_mode, actor_id = _render_sidebar(store)
+    selected_provider, selected_mode, actor_id = _render_sidebar(store, tenant_cfg=tenant_cfg)
 
-    st.title("Chrono Quest - AI Data Analytics Demo")
+    st.title(f"{tenant_cfg.display_name} - AI Data Analytics Demo")
     st.caption(
+        f"[{tenant_cfg.display_name} ({tenant_cfg.game_id})] "
         "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*) + "
         "Read-Only Guardrail & 100MB Cost Cap"
     )
@@ -1066,7 +1163,7 @@ def main() -> None:
     history_messages = list(current_session.get("messages") or [])
     if not history_messages:
         st.info(
-            "欢迎使用 Chrono Quest 多轮运营分析工作台！"
+            f"欢迎使用 {tenant_cfg.display_name} ({tenant_cfg.game_id}) 多轮运营分析工作台！"
             "可直接提问、点击左侧预设问题，或上传截图 / PDF / CSV / TXT 附件。"
         )
     else:
@@ -1082,7 +1179,10 @@ def main() -> None:
 
     if chat_submission is not None:
         try:
-            question_text, raw_files = _extract_chat_input_payload(chat_submission)
+            question_text, raw_files = _extract_chat_input_payload(
+                chat_submission,
+                tenant_cfg=tenant_cfg,
+            )
         except Exception as exc:
             st.error(f"附件读取失败：{exc}")
             question_text, raw_files = "", []
