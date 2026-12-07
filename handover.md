@@ -11,8 +11,8 @@
 
 ## 当前项目基线快照
 
-- **主干最新基线**：`main` @ `360756d`（已合入 P0、P1 PR-1A~1D、P2 PR-2A~2C）
-- **生产 GCP 项目**：`<CHRONO_QUEST_PROD_GCP_PROJECT_ID>`（`asia-northeast1`，运行时通过 `GCP_PROJECT_ID` / GitHub Environment Secret 注入；已全量物化 P1 基线 220/220 PASS 并刷新 `prod/manifest.json`）
+- **主干最新基线**：`main` @ `e8fe827`（已合入 P0、P1 PR-1A~1D、P2 PR-2A~2C 及多 Agent 工作流加固 PR #14）
+- **生产 GCP 项目**：`<CHRONO_QUEST_PROD_GCP_PROJECT_ID>`（`asia-northeast1`，运行时通过 `GCP_PROJECT_ID` / GitHub Environment Secret 注入；待 P2 PR-2D 合入后按 Next Step 刷新 `metricflow_time_spine` 与最新 `prod/manifest.json`）
 
 ## 阶段产物清单与验证状态
 
@@ -20,23 +20,30 @@
 - `[已验证]` **P2 PR-2A 语义指标层**：`dbt_project/models/marts/metricflow_time_spine.sql`、`semantic_models.yml`、`metrics.yml`、`ai_demo/semantic_layer.py`，已合入 `main`（PR #11）。
 - `[已验证]` **P2 PR-2B Agent/UI 语义与租户集成**：`ai_demo/react_liveops_agent.py`、`text_to_sql_demo.py`、`daily_report_agent.py`、`security_guardrails.py`、`app.py`、`Dockerfile`，已合入 `main`（PR #12）。
 - `[已验证]` **P2 PR-2C AI Eval 评测引擎**：`evals/datasets/liveops_eval_cases.yaml`（24 条用例）、`evals/run_eval.py`、`tests/test_ai_eval_suite.py`，已合入 `main`（PR #13）。
-- `[已验证]` **多 Agent 工作流加固（`chore/harden-agent-workflow`）**：`AGENTS.md`、`.agents/rules/auto-dev-workflow.md`、`.agents/agents/coder.md`、`.agents/agents/reviewer.md`、`scripts/pre_review_check.py`、`tests/test_pre_review_check.py`、`handover.md`（已通过 `uv run python scripts/pre_review_check.py` 与 `pre-commit run --all-files` 全部检查）。
-- `[草稿]` **P2 PR-2D CI Eval 门禁与文档收尾（`chore/ci-eval-gate-and-p2-docs`）**：待在 `chore/harden-agent-workflow` 合并后恢复业务开发推进。
+- `[已验证]` **多 Agent 工作流加固（PR #14 `chore/harden-agent-workflow`）**：`AGENTS.md`、`.agents/rules/auto-dev-workflow.md`、`.agents/agents/coder.md`、`.agents/agents/reviewer.md`、`scripts/pre_review_check.py`、`tests/test_pre_review_check.py`、`handover.md`，已合入 `main`。
+- `[已验证]` **P2 PR-2D CI Eval 门禁、手动在线评测与文档收尾（`chore/ci-eval-gate-and-p2-docs`）**：
+  - `.github/workflows/ci_lint_and_unit.yml`：接入 `Run Offline AI Eval Suite`（`evals/run_eval.py --mode offline --output-dir reports`）与 `Upload Offline AI Eval Report`（`actions/upload-artifact@v4`，`retention-days: 14`）。
+  - `.github/workflows/eval_live_manual.yml`：新增仅 `workflow_dispatch` 触发、最小权限 `contents: read` 的手动在线评测工作流（支持 `gemini`/`deepseek` 与 `min_pass_rate` 输入、上传 `reports/eval_report.*` 并写入 `$GITHUB_STEP_SUMMARY`）。
+  - `AGENTS.md`、`README.md`、`handover.md`、`tests/test_ci_eval_workflows.py`：同步 P2 语义指标层、Agent/UI 集成及 AI Eval 门禁说明，已通过 `uv run python scripts/pre_review_check.py`、`uv run ruff format --check .`、`uv run pre-commit run --all-files` 与 `uv run python evals/run_eval.py --mode offline --output-dir reports`。
 
 ---
 
 ## Next Step（下次开局直接执行）
 
-1. 合入当前分支 `chore/harden-agent-workflow` 至 `main`，同步本地主分支：
+1. 合入当前 P2 收官分支 `chore/ci-eval-gate-and-p2-docs` 至 `main`，同步本地主分支：
    ```powershell
    git checkout main
    git pull --ff-only origin main
    ```
-2. 启动 P2 收官 **PR-2D**（`chore/ci-eval-gate-and-p2-docs`）：
-   - 修改 `.github/workflows/ci_lint_and_unit.yml`：接入 `uv run --no-sync python evals/run_eval.py --mode offline --output-dir reports` 离线评测门禁并上传评测报告 Artifact。
-   - 新增 `.github/workflows/eval_live_manual.yml`：提供 `workflow_dispatch` 手动触发的在线 LLM 评测工作流。
-   - 更新 `AGENTS.md` 与 `README.md` 补齐语义层与 AI Eval 运行说明。
-3. 提交评审前必须执行前置门禁脚本并附带完整汇总输出：
+2. 刷新 `prod` 数仓以物化 `metricflow_time_spine` 并同步最新 `prod/manifest.json` 至 GCS `dbt_artifacts` 桶（需具备有效 GCP ADC 凭证及真实 `GCP_PROJECT_ID`）：
    ```powershell
-   uv run python scripts/pre_review_check.py
+   $env:GCP_PROJECT_ID = "<YOUR_GCP_PROJECT_ID>"
+   uv run dbt build --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod --exclude tag:raw_mock_seed
+   uv run dbt compile --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod
+   gcloud storage cp dbt_project/target/manifest.json "gs://$($env:GCP_PROJECT_ID)-chrono-quest-dbt-artifacts/prod/manifest.json"
+   ```
+   （可选）在 GitHub Actions 中手动触发 [`.github/workflows/eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)（`provider=gemini` 或 `deepseek`，`min_pass_rate=0.85`）验证在线 LLM 回归基线。
+3. 启动 **P3（MCP Server 分层与多游戏接入演练）**：基于最新 `main` 切出独立功能分支并遵循 `AGENTS.md` 与 `.agents/rules/auto-dev-workflow.md` 推进：
+   ```powershell
+   git checkout -b feat/mcp-server-and-multi-game-onboarding main
    ```

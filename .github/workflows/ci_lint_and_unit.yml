@@ -33,6 +33,22 @@ jobs:
       - name: Run offline pytest suite
         run: uv run pytest -v tests/
 
+      - name: Run Offline AI Eval Suite
+        env:
+          GCP_PROJECT_ID: ci-dummy-project
+        run: uv run --no-sync python evals/run_eval.py --mode offline --output-dir reports
+
+      - name: Upload Offline AI Eval Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-ai-eval-report-${{ github.run_id }}
+          path: |
+            reports/eval_report.json
+            reports/eval_report.md
+          if-no-files-found: warn
+          retention-days: 14
+
   terraform-static-check:
     name: Terraform Static & Security Check
     runs-on: ubuntu-latest

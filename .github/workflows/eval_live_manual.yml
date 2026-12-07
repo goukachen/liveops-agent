@@ -1,0 +1,71 @@
+name: Manual Live AI Eval Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "LLM provider for live evaluation"
+        required: true
+        default: "gemini"
+        type: choice
+        options:
+          - gemini
+          - deepseek
+      min_pass_rate:
+        description: "Minimum pass rate threshold (0.0 to 1.0)"
+        required: false
+        default: "0.85"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  live-ai-eval:
+    name: Live AI Evaluation (${{ inputs.provider }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install AI agent dependencies
+        run: uv sync --frozen --only-group agent --no-dev
+
+      - name: Run Live AI Eval Suite
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GCP_PROJECT_ID: ci-dummy-project
+          EVAL_PROVIDER: ${{ inputs.provider || 'gemini' }}
+          EVAL_MIN_PASS_RATE: ${{ inputs.min_pass_rate || '0.85' }}
+        run: |
+          uv run --no-sync python evals/run_eval.py \
+            --mode live \
+            --provider "$EVAL_PROVIDER" \
+            --min-pass-rate "$EVAL_MIN_PASS_RATE" \
+            --output-dir reports
+
+      - name: Upload Live AI Eval Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-ai-eval-report-${{ inputs.provider }}-${{ github.run_id }}
+          path: reports/eval_report.*
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Append Eval Report to GitHub Step Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "reports/eval_report.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "reports/eval_report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
