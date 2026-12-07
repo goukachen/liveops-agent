@@ -21,15 +21,16 @@
 - `dbt_project/seeds/`: 存放原始模拟数据（`raw_*.csv`，标记 `tag:raw_mock_seed`）与静态参考维表种子（`dim_games_seed.csv`、`dim_fx_rates_seed.csv`，标记 `tag:reference_seed`）。
 - `dbt_project/models/staging/`: 1:1 源表清洗层（前缀 `stg_`），仅做字段重命名、时区转换（统一转为 JST `Asia/Tokyo`）、测试账号过滤与基于 `dim_fx_rates` 的动态货币汇率换算。
 - `dbt_project/models/intermediate/`: 业务领域聚合层（前缀 `int_`），处理玩家日活、LTV 累计与多表粒度对齐。
-- `dbt_project/models/marts/`: 最终交付层（维表 `dim_games` / `dim_fx_rates`、统一增量事件表 `fct_game_events` 与 `fct_*` 面向 BI，`mart_ai_*` 面向生成式 AI / RAG，`mart_ml_*` 面向 BigQuery ML 预测输出；核心 Mart 启用 `contract: {enforced: true}`）。
+- `dbt_project/models/marts/`: 最终交付层（维表 `dim_games` / `dim_fx_rates`、统一增量事件表 `fct_game_events` 与 `fct_*` 面向 BI，`mart_ai_*` 面向生成式 AI / RAG，`mart_ml_*` 面向 BigQuery ML 预测输出；并包含 dbt 语义指标层 `metricflow_time_spine.sql`、`semantic_models.yml` 与 `metrics.yml`；核心 Mart 与时间维表启用 `contract: {enforced: true}`）。
 - `dbt_project/snapshots/`: SCD Type 2 历史慢变维快照层（`snap_users`、`snap_cs_tickets`，采用 `check` 策略追踪状态/属性变更）。
 - `dbt_project/tests/`: 自定义单测 SQL（如金额非负校验、汇率正值校验、排名与概率范围校验）。
-- `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、Streamlit UI、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
+- `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、轻量级语义指标目录加载器（`semantic_layer.py`）、Streamlit UI、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
+- `evals/`: AI 质量与安全红队评测套件（多语言黄金评测集 `evals/datasets/liveops_eval_cases.yaml` 与离线/在线双模评测引擎 `evals/run_eval.py`）。
 - `scripts/`: 外部市场幂等采集、BigQuery ML 训练打分、CI 临时数据集清理与本地审阅前置门禁脚本（`pre_review_check.py`）。
 - `handover.md`: 跨会话工程交接记录（显式标注产物验证状态与可执行 `Next Step`）。
 - `tests/`: 离线 `pytest` 单元测试套件。
 - `docker-compose.yml`: 本地容器化编排配置（`agent-ui` 与按需执行的 `--profile dbt` 服务）。
-- `.github/workflows/`: CI/CD 自动化工作流（静态检查与单测、dbt Slim CI + LLM SQL 治理审查、CI 临时数据集清理、日次自主巡检）。
+- `.github/workflows/`: CI/CD 自动化工作流（静态检查/单测/离线 AI Eval 门禁 `ci_lint_and_unit.yml`、手动触发在线 LLM 评测 `eval_live_manual.yml`、dbt Slim CI + LLM SQL 治理审查 `ci_dbt_slim.yml`、CI 临时数据集清理 `ci_dbt_cleanup.yml`、日次自主巡检 `daily_liveops_report.yml`）。
 
 ## 3. 环境隔离约定（dev / ci / prod）
 - **`dev`（本地开发）**: 游戏项目内隔离数据集为 `dev_<DBT_USER>_staging` / `dev_<DBT_USER>_analytics_marts`（由 `DBT_USER` 环境变量区分，默认 `local`），身份为开发者本地 ADC（Application Default Credentials），`maximum_bytes_billed` = `5 GB`（`5368709120` 字节）。
