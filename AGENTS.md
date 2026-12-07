@@ -1,5 +1,12 @@
 # AGENTS.md - LiveOps Agent 多游戏云原生 ELT 与 AI 数据治理平台
 
+## 0. L0 不可变红线（Highest Priority）
+以下规则具有最高优先级，在任何长对话、重构或紧急修复中均**不可绕过、不可降级**：
+1. **严禁直推主干**：严禁在 `main` 或 `master` 分支直接修改、提交或执行 `git push`；所有变更必须在独立语义化功能分支推进。
+2. **代码变更必经审阅**：凡涉及 `dbt_project/models/`、`dbt_project/snapshots/`、`dbt_project/tests/`、`infra/terraform/`、`ai_demo/`、`scripts/`、`evals/`、`src/` 等代码或配置逻辑变更，必须走独立分支与 `@reviewer` 独立审阅闭环。
+3. **2 轮 Review-Fix 熔断**：`@reviewer` 打回 → `@coder` 修复 → 复审循环**最多重试 2 轮**；超过 2 轮仍未通过必须立即停止，向用户汇报完整卡点与分支状态。
+4. **推送权限与前置门禁**：`@reviewer` 严禁执行 `git push`，仅负责审阅通过后的本地 Conventional Commits 提交；功能分支推送由主控在审阅通过且前置门禁脚本（`scripts/pre_review_check.py`）`exit_code == 0` 后执行（本仓库已授权主控在审阅通过后自动推送**功能分支**，但仍严禁直推 `main`/`master`）。
+
 ## 1. 项目背景与目标
 本项目（`liveops-agent`）为面向多游戏运营（LiveOps）的端到端云原生 ELT 与生成式 AI（受控 ReAct Agent / RAG / Text-to-SQL）数据治理平台，由 v1 单游戏版本 `chrono-quest-data-platform` 演进而来。架构面向日本区（`asia-northeast1`）采用「每游戏独立 GCP 项目」隔离模式，首款接入租户为跨平台手游《Chrono Quest》（`chrono_quest`）。
 - **核心技术栈**: Terraform (GCP), BigQuery, BigQuery ML, dbt-bigquery, uv (`pyproject.toml` + `uv.lock`), pre-commit (`ruff` / `sqlfluff` / `tflint` / `checkov` / `gitleaks`), Docker Compose, GitHub Actions
@@ -18,7 +25,8 @@
 - `dbt_project/snapshots/`: SCD Type 2 历史慢变维快照层（`snap_users`、`snap_cs_tickets`，采用 `check` 策略追踪状态/属性变更）。
 - `dbt_project/tests/`: 自定义单测 SQL（如金额非负校验、汇率正值校验、排名与概率范围校验）。
 - `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、Streamlit UI、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
-- `scripts/`: 外部市场幂等采集、BigQuery ML 训练打分与 CI 临时数据集清理脚本。
+- `scripts/`: 外部市场幂等采集、BigQuery ML 训练打分、CI 临时数据集清理与本地审阅前置门禁脚本（`pre_review_check.py`）。
+- `handover.md`: 跨会话工程交接记录（显式标注产物验证状态与可执行 `Next Step`）。
 - `tests/`: 离线 `pytest` 单元测试套件。
 - `docker-compose.yml`: 本地容器化编排配置（`agent-ui` 与按需执行的 `--profile dbt` 服务）。
 - `.github/workflows/`: CI/CD 自动化工作流（静态检查与单测、dbt Slim CI + LLM SQL 治理审查、CI 临时数据集清理、日次自主巡检）。
