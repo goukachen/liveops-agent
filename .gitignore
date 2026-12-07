@@ -40,3 +40,6 @@ tmp_synthetic_data/
 
 # Local AI workspace fallback (sessions and distilled memories)
 local_ai_workspace/
+
+# Local AI evaluation reports
+reports/
