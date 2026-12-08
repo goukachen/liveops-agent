@@ -13,11 +13,15 @@ agent = [
     "google-cloud-bigquery",
     "google-cloud-storage",
     "google-genai",
+    "mcp>=1.6.0,<2",
     "openai",
     "pandas",
     "pypdf",
     "pyyaml",
     "streamlit",
+]
+mcp = [
+    "mcp>=1.6.0,<2",
 ]
 pipeline = [
     "dbt-bigquery",

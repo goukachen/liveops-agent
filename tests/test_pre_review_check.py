@@ -113,8 +113,24 @@ def test_scan_skips_example_files_caches_and_safe_placeholders(tmp_path: Path) -
 
 def test_scan_passes_on_real_repository() -> None:
     """Real repository code directories must have zero hardcoded GCP Project ID findings."""
+    assert "mcp_server" in pre_review_check.DEFAULT_SCAN_DIRS
     findings = pre_review_check.scan_hardcoded_gcp_project_ids(project_root=PROJECT_ROOT)
     assert findings == [], f"Unexpected hardcoded GCP Project ID findings: {findings}"
+
+
+def test_scan_detects_hardcoded_gcp_project_id_in_mcp_server(tmp_path: Path) -> None:
+    """Scanner must catch hardcoded GCP Project IDs inside mcp_server/."""
+    mcp_dir = tmp_path / "mcp_server"
+    mcp_dir.mkdir()
+    (mcp_dir / "bad_server.py").write_text(
+        'DEFAULT_PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "prod-mcp-leak-99")\n',
+        encoding="utf-8",
+    )
+
+    findings = pre_review_check.scan_hardcoded_gcp_project_ids(project_root=tmp_path)
+    assert len(findings) == 1
+    assert findings[0].rel_path == "mcp_server/bad_server.py"
+    assert findings[0].matched_value == "prod-mcp-leak-99"
 
 
 def test_main_returns_zero_when_all_checks_pass(

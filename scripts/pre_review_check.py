@@ -25,6 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCAN_DIRS: tuple[str, ...] = (
     "src",
     "ai_demo",
+    "mcp_server",
     "dbt_project/models",
     "dbt_project/snapshots",
     "dbt_project/tests",
