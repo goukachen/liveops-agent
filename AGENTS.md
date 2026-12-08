@@ -3,7 +3,7 @@
 ## 0. L0 不可变红线（Highest Priority）
 以下规则具有最高优先级，在任何长对话、重构或紧急修复中均**不可绕过、不可降级**：
 1. **严禁直推主干**：严禁在 `main` 或 `master` 分支直接修改、提交或执行 `git push`；所有变更必须在独立语义化功能分支推进。
-2. **代码变更必经审阅**：凡涉及 `dbt_project/models/`、`dbt_project/snapshots/`、`dbt_project/tests/`、`infra/terraform/`、`ai_demo/`、`scripts/`、`evals/`、`src/` 等代码或配置逻辑变更，必须走独立分支与 `@reviewer` 独立审阅闭环。
+2. **代码变更必经审阅**：凡涉及 `dbt_project/models/`、`dbt_project/snapshots/`、`dbt_project/tests/`、`infra/terraform/`、`ai_demo/`、`mcp_server/`、`scripts/`、`evals/`、`src/` 等代码或配置逻辑变更，必须走独立分支与 `@reviewer` 独立审阅闭环。
 3. **2 轮 Review-Fix 熔断**：`@reviewer` 打回 → `@coder` 修复 → 复审循环**最多重试 2 轮**；超过 2 轮仍未通过必须立即停止，向用户汇报完整卡点与分支状态。
 4. **推送权限与前置门禁**：`@reviewer` 严禁执行 `git push`，仅负责审阅通过后的本地 Conventional Commits 提交；功能分支推送由主控在审阅通过且前置门禁脚本（`scripts/pre_review_check.py`）`exit_code == 0` 后执行（本仓库已授权主控在审阅通过后自动推送**功能分支**，但仍严禁直推 `main`/`master`）。
 
@@ -24,12 +24,14 @@
 - `dbt_project/models/marts/`: 最终交付层（维表 `dim_games` / `dim_fx_rates`、统一增量事件表 `fct_game_events` 与 `fct_*` 面向 BI，`mart_ai_*` 面向生成式 AI / RAG，`mart_ml_*` 面向 BigQuery ML 预测输出；并包含 dbt 语义指标层 `metricflow_time_spine.sql`、`semantic_models.yml` 与 `metrics.yml`；核心 Mart 与时间维表启用 `contract: {enforced: true}`）。
 - `dbt_project/snapshots/`: SCD Type 2 历史慢变维快照层（`snap_users`、`snap_cs_tickets`，采用 `check` 策略追踪状态/属性变更）。
 - `dbt_project/tests/`: 自定义单测 SQL（如金额非负校验、汇率正值校验、排名与概率范围校验）。
-- `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、轻量级语义指标目录加载器（`semantic_layer.py`）、Streamlit UI、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
+- `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、轻量级语义指标目录加载器（`semantic_layer.py`）、MCP 客户端适配器（`mcp_client.py`，支持 `TOOL_BACKEND=local|mcp`）、Streamlit UI、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
+- `mcp_server/`: 独立只读受控 MCP Server 层（`server.py`、`audit.py`、`__main__.py`），暴露 6 个只读工具与 3 个非敏感资源，支持 `stdio` / `streamable-http` 传输、每会话 100 MB 预算隔离、PII 脱敏与 `stderr` 结构化审计。
 - `evals/`: AI 质量与安全红队评测套件（多语言黄金评测集 `evals/datasets/liveops_eval_cases.yaml` 与离线/在线双模评测引擎 `evals/run_eval.py`）。
 - `scripts/`: 外部市场幂等采集、BigQuery ML 训练打分、CI 临时数据集清理与本地审阅前置门禁脚本（`pre_review_check.py`）。
+- `docs/`: 工程文档与运维 Runbook 目录（包含日本区新游戏零代码侵入接入 Runbook `docs/multi_game_onboarding.md` 与质量验证截图 `docs/images/`）。
 - `handover.md`: 跨会话工程交接记录（显式标注产物验证状态与可执行 `Next Step`）。
-- `tests/`: 离线 `pytest` 单元测试套件。
-- `docker-compose.yml`: 本地容器化编排配置（`agent-ui` 与按需执行的 `--profile dbt` 服务）。
+- `tests/`: 离线 `pytest` 单元测试与跨租户隔离验证套件。
+- `docker-compose.yml`: 本地容器化编排配置（`agent-ui`、按需执行的 `--profile mcp` 独立 MCP 服务与 `--profile dbt` 服务）。
 - `.github/workflows/`: CI/CD 自动化工作流（静态检查/单测/离线 AI Eval 门禁 `ci_lint_and_unit.yml`、手动触发在线 LLM 评测 `eval_live_manual.yml`、dbt Slim CI + LLM SQL 治理审查 `ci_dbt_slim.yml`、CI 临时数据集清理 `ci_dbt_cleanup.yml`、日次自主巡检 `daily_liveops_report.yml`）。
 
 ## 3. 环境隔离约定（dev / ci / prod）
