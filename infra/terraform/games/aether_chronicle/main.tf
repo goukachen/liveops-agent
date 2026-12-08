@@ -19,4 +19,8 @@ module "game_project" {
   gcs_force_destroy                       = var.gcs_force_destroy
   bq_delete_contents_on_destroy           = var.bq_delete_contents_on_destroy
   enable_apis                             = var.enable_apis
+  enable_cloud_run                        = var.enable_cloud_run
+  cloud_run_image                         = var.cloud_run_image
+  cloud_run_min_instances                 = var.cloud_run_min_instances
+  cloud_run_max_instances                 = var.cloud_run_max_instances
 }

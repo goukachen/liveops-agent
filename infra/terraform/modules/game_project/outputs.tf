@@ -59,3 +59,23 @@ output "wif_provider_name" {
   description = "Full resource name of the GitHub Actions OIDC Workload Identity Provider when enabled."
   value       = length(google_iam_workload_identity_pool_provider.github_oidc) > 0 ? google_iam_workload_identity_pool_provider.github_oidc[0].name : null
 }
+
+output "artifact_registry_url" {
+  description = "Docker repository URL in Artifact Registry for Cloud Run images when Cloud Run is enabled."
+  value       = length(google_artifact_registry_repository.liveops_images) > 0 ? "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.liveops_images[0].repository_id}" : null
+}
+
+output "mcp_server_url" {
+  description = "Service URI of the internal-only liveops-mcp-server Cloud Run v2 service when Cloud Run is enabled."
+  value       = length(google_cloud_run_v2_service.mcp_server) > 0 ? google_cloud_run_v2_service.mcp_server[0].uri : null
+}
+
+output "agent_ui_url" {
+  description = "Service URI of the IAM-authenticated liveops-agent-ui Cloud Run v2 service when Cloud Run is enabled."
+  value       = length(google_cloud_run_v2_service.agent_ui) > 0 ? google_cloud_run_v2_service.agent_ui[0].uri : null
+}
+
+output "cloud_run_deployer_service_account_email" {
+  description = "Email of the least-privilege cloud-run-deployer service account when Cloud Run is enabled."
+  value       = length(google_service_account.cloud_run_deployer) > 0 ? google_service_account.cloud_run_deployer[0].email : null
+}
