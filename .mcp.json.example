@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "liveops-agent": {
+      "command": "uv",
+      "args": [
+        "run",
+        "python",
+        "-m",
+        "mcp_server",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "GAME_ID": "chrono_quest",
+        "GCP_PROJECT_ID": "your-gcp-project-id",
+        "BQ_LOCATION": "asia-northeast1"
+      }
+    }
+  }
+}

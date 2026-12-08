@@ -10,10 +10,36 @@ services:
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
       AI_WORKSPACE_BUCKET: "${AI_WORKSPACE_BUCKET:-}"
+      TOOL_BACKEND: "${TOOL_BACKEND:-local}"
+      MCP_SERVER_URL: "${MCP_SERVER_URL:-}"
       GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
     volumes:
       - "${GCLOUD_ADC_DIR:-~/.config/gcloud}:/root/.config/gcloud:ro"
       - "./local_ai_workspace:/app/local_ai_workspace"
+
+  mcp-server:
+    build: .
+    profiles:
+      - mcp
+    command:
+      - python
+      - -m
+      - mcp_server
+      - --transport
+      - streamable-http
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8090"
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      GAME_ID: "${GAME_ID:-chrono_quest}"
+      GCP_PROJECT_ID: "${GCP_PROJECT_ID:-}"
+      BQ_LOCATION: "${BQ_LOCATION:-asia-northeast1}"
+      GOOGLE_APPLICATION_CREDENTIALS: "/root/.config/gcloud/application_default_credentials.json"
+    volumes:
+      - "${GCLOUD_ADC_DIR:-~/.config/gcloud}:/root/.config/gcloud:ro"
 
   dbt:
     image: python:3.11-slim

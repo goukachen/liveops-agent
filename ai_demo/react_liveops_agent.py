@@ -9,7 +9,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,40 +50,37 @@ from text_to_sql_demo import (  # noqa: E402
 try:
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
+    from ai_demo.mcp_client import (  # noqa: E402
+        DEFAULT_TOOL_BACKEND,
+        MAX_TOTAL_BYTES_BILLED,
+        SUPPORTED_TOOL_BACKENDS,
+        AgentBudget,
+        McpToolAdapter,
+        SecurityViolationError,
+        ToolExecutorProtocol,
+        resolve_tool_backend,
+    )
 except ImportError:
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
+    from mcp_client import (  # noqa: E402
+        DEFAULT_TOOL_BACKEND,
+        MAX_TOTAL_BYTES_BILLED,
+        SUPPORTED_TOOL_BACKENDS,
+        AgentBudget,
+        McpToolAdapter,
+        SecurityViolationError,
+        ToolExecutorProtocol,
+        resolve_tool_backend,
+    )
 
 DEFAULT_MAX_STEPS = 5
 TOTAL_REQUEST_TIMEOUT_SECONDS = 45.0
 TOOL_STOP_ELAPSED_SECONDS = 35.0
-MAX_TOTAL_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cumulative cap per request
 MIN_REMAINING_BYTES_BUDGET = 10 * 1024 * 1024  # 10 MB BigQuery minimum billing unit
 MAX_SQL_QUERIES_PER_REQUEST = 3
 MAX_SQL_ERROR_RETRIES = 2
 MAX_CHAT_HISTORY_MESSAGES = 12  # Last 6 conversation turns (user + assistant)
-
-
-class SecurityViolationError(Exception):
-    """Raised immediately when SQL violates read-only or dataset guardrails."""
-
-
-@dataclass
-class AgentBudget:
-    """Per-request cumulative time, query count, error retry, and billing tracker."""
-
-    started_at: float = field(default_factory=time.monotonic)
-    bytes_billed_used: int = 0
-    sql_queries_executed: int = 0
-    sql_error_count: int = 0
-
-    @property
-    def elapsed_seconds(self) -> float:
-        return time.monotonic() - self.started_at
-
-    @property
-    def remaining_bytes(self) -> int:
-        return max(0, MAX_TOTAL_BYTES_BILLED - self.bytes_billed_used)
 
 
 @dataclass
@@ -886,6 +883,10 @@ def run_react_agent(
     memory_store: Any | None = None,
     actor_id: str = DEFAULT_ACTOR_ID,
     game_id: str | None = None,
+    tool_backend: str | None = None,
+    mcp_server_url: str | None = None,
+    mcp_transport: str | None = None,
+    tool_executor: Any | None = None,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
     clean_question = question.strip()
@@ -902,6 +903,8 @@ def run_react_agent(
     else:
         active_provider = _get_llm_provider()
 
+    active_backend = resolve_tool_backend(tool_backend)
+
     resolved_project_id = (project_id or os.environ.get("GCP_PROJECT_ID", "")).strip()
     if not resolved_project_id:
         resolved_project_id = _require_env("GCP_PROJECT_ID")
@@ -914,30 +917,64 @@ def run_react_agent(
     resolved_location = (
         bq_location or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION)
     ).strip() or DEFAULT_BQ_LOCATION
-    client = bq_client or bigquery.Client(
-        project=resolved_project_id,
-        location=resolved_location,
-    )
 
     resolved_actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
     memory_index = ""
     if memory_store is not None:
         memory_index = (memory_store.build_memory_index(resolved_actor_id) or "").strip()
 
-    budget = AgentBudget()
-    toolkit = LiveOpsToolkit(
-        bq_client=client,
-        project_id=resolved_project_id,
-        bq_location=resolved_location,
-        budget=budget,
-        memory_store=memory_store,
-        actor_id=resolved_actor_id,
-        game_id=game_id,
+    budget = AgentBudget(started_at=time.monotonic())
+    active_executor: Any
+    owns_executor = False
+    if tool_executor is not None:
+        if not isinstance(tool_executor, ToolExecutorProtocol):
+            raise TypeError(
+                "tool_executor must implement "
+                "dispatch(name: str, arguments: dict[str, Any]) -> str."
+            )
+        active_executor = tool_executor
+        tenant_config = getattr(
+            tool_executor, "tenant_config", None
+        ) or _tenant_config.load_tenant_config(game_id=game_id)
+    elif active_backend == "mcp":
+        tenant_config = _tenant_config.load_tenant_config(game_id=game_id)
+        active_executor = McpToolAdapter(
+            server_url=mcp_server_url,
+            transport=mcp_transport,
+            game_id=tenant_config.game_id,
+            project_id=resolved_project_id,
+            bq_location=resolved_location,
+            budget=budget,
+        )
+        owns_executor = True
+    else:
+        client = bq_client or bigquery.Client(
+            project=resolved_project_id,
+            location=resolved_location,
+        )
+        toolkit = LiveOpsToolkit(
+            bq_client=client,
+            project_id=resolved_project_id,
+            bq_location=resolved_location,
+            budget=budget,
+            memory_store=memory_store,
+            actor_id=resolved_actor_id,
+            game_id=game_id,
+        )
+        active_executor = toolkit
+        tenant_config = toolkit.tenant_config
+
+    executor_budget = getattr(active_executor, "budget", None)
+    initial_executor_billed = (
+        int(getattr(executor_budget, "bytes_billed_used", 0) or 0)
+        if executor_budget is not None and executor_budget is not budget
+        else 0
     )
+
     system_prompt = _build_system_prompt(
         resolved_project_id,
         memory_index=memory_index,
-        tenant_config=toolkit.tenant_config,
+        tenant_config=tenant_config,
     )
 
     masked_question, _ = mask_pii_data(clean_question)
@@ -1039,68 +1076,77 @@ def run_react_agent(
     final_answer = ""
     used_synthesis_model = False
 
-    for step_idx in range(1, resolved_max_steps + 1):
-        if budget.elapsed_seconds >= TOOL_STOP_ELAPSED_SECONDS:
-            break
+    try:
+        for step_idx in range(1, resolved_max_steps + 1):
+            if budget.elapsed_seconds >= TOOL_STOP_ELAPSED_SECONDS:
+                break
 
-        turn_out = _call_model_step(allow_tools=True, step_idx=step_idx)
-        if not turn_out.tool_calls:
-            final_answer = turn_out.text
-            break
+            turn_out = _call_model_step(allow_tools=True, step_idx=step_idx)
+            if not turn_out.tool_calls:
+                final_answer = turn_out.text
+                break
 
-        if active_provider == "gemini" and turn_out.raw_gemini_content is not None:
-            gemini_contents.append(turn_out.raw_gemini_content)
+            if active_provider == "gemini" and turn_out.raw_gemini_content is not None:
+                gemini_contents.append(turn_out.raw_gemini_content)
 
-        turn_results: list[dict[str, Any]] = []
-        gemini_resp_parts: list[Any] = []
+            turn_results: list[dict[str, Any]] = []
+            gemini_resp_parts: list[Any] = []
 
-        for call in turn_out.tool_calls:
-            tool_name = call["name"]
-            tool_args = call["arguments"]
-            # SecurityViolationError intentionally propagates untouched to halt the loop.
-            result_str = toolkit.dispatch(tool_name, tool_args)
+            for call in turn_out.tool_calls:
+                tool_name = call["name"]
+                tool_args = call["arguments"]
+                # SecurityViolationError intentionally propagates untouched to halt the loop.
+                result_str = active_executor.dispatch(tool_name, tool_args)
 
-            status = _summarize_tool_status(result_str)
-            tool_trace.append(
-                {
-                    "step": step_idx,
-                    "tool": tool_name,
-                    "status": status,
-                    "provider": active_provider,
-                    "elapsed_s": round(budget.elapsed_seconds, 2),
-                }
-            )
-            turn_results.append(
-                {
-                    "call_id": call["call_id"],
-                    "name": tool_name,
-                    "result": result_str,
-                }
-            )
-            gemini_resp_parts.append(
-                genai.types.Part.from_function_response(
-                    name=tool_name,
-                    response={"result": result_str},
+                status = _summarize_tool_status(result_str)
+                tool_trace.append(
+                    {
+                        "step": step_idx,
+                        "tool": tool_name,
+                        "status": status,
+                        "provider": active_provider,
+                        "backend": active_backend,
+                        "elapsed_s": round(budget.elapsed_seconds, 2),
+                    }
                 )
+                turn_results.append(
+                    {
+                        "call_id": call["call_id"],
+                        "name": tool_name,
+                        "result": result_str,
+                    }
+                )
+                gemini_resp_parts.append(
+                    genai.types.Part.from_function_response(
+                        name=tool_name,
+                        response={"result": result_str},
+                    )
+                )
+
+            canonical_turns.append(
+                CanonicalToolTurn(calls=turn_out.tool_calls, results=turn_results)
             )
+            if active_provider == "gemini":
+                gemini_contents.append(genai.types.Content(role="user", parts=gemini_resp_parts))
 
-        canonical_turns.append(CanonicalToolTurn(calls=turn_out.tool_calls, results=turn_results))
-        if active_provider == "gemini":
-            gemini_contents.append(genai.types.Content(role="user", parts=gemini_resp_parts))
-
-    if not final_answer:
-        force_instruction = (
-            "Tool budget or time limit reached. Do NOT request any more tools. "
-            "Synthesize your final LiveOps answer now based strictly on the tool "
-            "results already gathered."
-        )
-        used_synthesis_model = True
-        final_turn = _call_model_step(
-            allow_tools=False,
-            step_idx=resolved_max_steps + 1,
-            force_final_instruction=force_instruction,
-        )
-        final_answer = final_turn.text
+        if not final_answer:
+            force_instruction = (
+                "Tool budget or time limit reached. Do NOT request any more tools. "
+                "Synthesize your final LiveOps answer now based strictly on the tool "
+                "results already gathered."
+            )
+            used_synthesis_model = True
+            final_turn = _call_model_step(
+                allow_tools=False,
+                step_idx=resolved_max_steps + 1,
+                force_final_instruction=force_instruction,
+            )
+            final_answer = final_turn.text
+    finally:
+        if owns_executor:
+            close_fn = getattr(active_executor, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     if not final_answer:
         raise RuntimeError("ReAct agent completed without generating a final answer.")
@@ -1117,29 +1163,47 @@ def run_react_agent(
             if active_provider == "gemini"
             else f"deepseek/{DEEPSEEK_MODEL}"
         )
+
+    if executor_budget is budget:
+        bytes_billed_total = budget.bytes_billed_used
+    elif executor_budget is not None:
+        final_executor_billed = int(getattr(executor_budget, "bytes_billed_used", 0) or 0)
+        bytes_billed_total = max(
+            budget.bytes_billed_used,
+            max(0, final_executor_billed - initial_executor_billed),
+        )
+    else:
+        bytes_billed_total = budget.bytes_billed_used
+
     return {
         "answer": final_answer,
         "model_used": model_label,
         "fallback_triggered": fallback_triggered,
         "tool_trace": tool_trace,
-        "bytes_billed_total": budget.bytes_billed_used,
+        "bytes_billed_total": bytes_billed_total,
         "elapsed_seconds": round(budget.elapsed_seconds, 2),
+        "tool_backend": active_backend,
     }
 
 
 __all__ = [
     "DEFAULT_MAX_STEPS",
+    "DEFAULT_TOOL_BACKEND",
     "MAX_SQL_ERROR_RETRIES",
     "MAX_SQL_QUERIES_PER_REQUEST",
     "MAX_TOTAL_BYTES_BILLED",
     "MIN_REMAINING_BYTES_BUDGET",
+    "SUPPORTED_TOOL_BACKENDS",
     "TOOL_STOP_ELAPSED_SECONDS",
     "TOTAL_REQUEST_TIMEOUT_SECONDS",
     "AgentBudget",
     "LiveOpsToolkit",
+    "McpToolAdapter",
     "SecurityViolationError",
+    "ToolExecutorProtocol",
     "_build_system_prompt",
     "_get_synthesis_deepseek_model",
     "_get_synthesis_gemini_model",
+    "resolve_tool_backend",
     "run_react_agent",
 ]
