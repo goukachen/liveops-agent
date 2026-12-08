@@ -25,6 +25,11 @@ from security_guardrails import (  # noqa: E402
 )
 
 try:
+    from ai_demo import notifier as _notifier  # noqa: E402
+except ImportError:
+    import notifier as _notifier  # noqa: E402
+
+try:
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
 except ImportError:
@@ -914,6 +919,175 @@ def propose_kb_update(
     return True
 
 
+def _build_github_run_url() -> str:
+    """Construct the GitHub Actions run URL from CI environment variables when available."""
+    server_url = os.environ.get("GITHUB_SERVER_URL", "").strip().rstrip("/")
+    repository = os.environ.get("GITHUB_REPOSITORY", "").strip().strip("/")
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if server_url and repository and run_id:
+        return f"{server_url}/{repository}/actions/runs/{run_id}"
+    return ""
+
+
+def _mask_and_truncate(text: str, max_len: int) -> str:
+    """Mask PII before truncating so boundary-crossing PII tokens cannot escape."""
+    cleaned = str(text or "").strip()
+    if not cleaned or max_len <= 0:
+        return ""
+    masked, _ = mask_pii_data(cleaned)
+    if len(masked) <= max_len:
+        return masked
+    if max_len <= 3:
+        return masked[:max_len]
+    return masked[: max_len - 3].rstrip() + "..."
+
+
+def build_daily_alert_summary(
+    game_id: str,
+    display_name: str,
+    report_date_jst: str,
+    freshness: dict[str, Any] | None,
+    anomalies: dict[str, Any] | None,
+    report_text: str,
+    kpi_rows: list[dict[str, Any]] | None = None,
+    high_risk_rows: list[dict[str, Any]] | None = None,
+    drilldown: DrilldownResult | None = None,
+    kb_proposed: bool | None = None,
+    report_url: str | None = None,
+) -> _notifier.AlertSummary:
+    """Build a normalized AlertSummary from daily inspection outputs and gate checks."""
+    severity = _notifier.derive_alert_severity(freshness, anomalies)
+    freshness_status = str((freshness or {}).get("status") or "UNKNOWN").strip().upper()
+    anomaly_status = str((anomalies or {}).get("status") or "UNKNOWN").strip().upper()
+
+    headline = _notifier.extract_report_headline(report_text)
+    if not headline:
+        fallback_summary = str(
+            (freshness or {}).get("summary") or (anomalies or {}).get("summary") or ""
+        )
+        headline = _notifier.extract_report_headline(fallback_summary)
+
+    highlights: list[str] = []
+    freshness_summary = str((freshness or {}).get("summary") or "").strip()
+    if freshness_summary and freshness_status != "OK":
+        highlights.append(
+            f"Freshness ({freshness_status}): {_mask_and_truncate(freshness_summary, 180)}"
+        )
+
+    for alert in ((anomalies or {}).get("alerts") or [])[:2]:
+        alert_str = str(alert).strip()
+        if alert_str:
+            highlights.append(f"BQ Anomaly: {_mask_and_truncate(alert_str, 180)}")
+
+    if kpi_rows:
+        latest = kpi_rows[0]
+        date_label = str(latest.get("metric_date_jst") or report_date_jst)
+        kpi_parts: list[str] = []
+        if latest.get("dau") is not None:
+            kpi_parts.append(f"DAU={latest['dau']}")
+        if latest.get("total_revenue_jpy") is not None:
+            kpi_parts.append(f"Revenue={latest['total_revenue_jpy']} JPY")
+        if latest.get("paying_users") is not None:
+            kpi_parts.append(f"PayingUsers={latest['paying_users']}")
+        if kpi_parts:
+            highlights.append(f"Latest KPI ({date_label}): {', '.join(kpi_parts)}")
+
+    if high_risk_rows:
+        highlights.append(f"High-risk open CS tickets: {len(high_risk_rows)}")
+
+    if drilldown is not None and drilldown.needs_drilldown:
+        highlights.append(
+            f"Drill-down (executed={drilldown.executed}): "
+            f"{_mask_and_truncate(drilldown.reason, 160)}"
+        )
+
+    if kb_proposed is True:
+        highlights.append("HITL KB update proposal staged for review.")
+
+    resolved_report_url = _build_github_run_url() if report_url is None else report_url.strip()
+    return _notifier.AlertSummary(
+        game_id=game_id,
+        display_name=display_name,
+        report_date_jst=report_date_jst,
+        severity=severity,
+        freshness_status=freshness_status,
+        anomaly_status=anomaly_status,
+        headline=headline,
+        highlights=tuple(highlights[:5]),
+        report_url=resolved_report_url,
+    )
+
+
+def notify_daily_report(
+    game_id: str,
+    display_name: str,
+    report_date_jst: str,
+    freshness: dict[str, Any] | None,
+    anomalies: dict[str, Any] | None,
+    report_text: str,
+    kpi_rows: list[dict[str, Any]] | None = None,
+    high_risk_rows: list[dict[str, Any]] | None = None,
+    drilldown: DrilldownResult | None = None,
+    kb_proposed: bool | None = None,
+    report_url: str | None = None,
+    webhook_url: str | None = None,
+    channel: str | None = None,
+    timeout_seconds: float = 10.0,
+) -> _notifier.NotificationResult:
+    """Step E: Summarize and dispatch a non-blocking LiveOps notification."""
+    raw_channel = channel if channel is not None else os.environ.get("ALERT_CHANNEL", "")
+    resolved_channel = raw_channel.strip().lower() or "slack"
+    raw_url = webhook_url if webhook_url is not None else os.environ.get("ALERT_WEBHOOK_URL", "")
+    try:
+        summary = build_daily_alert_summary(
+            game_id=game_id,
+            display_name=display_name,
+            report_date_jst=report_date_jst,
+            freshness=freshness,
+            anomalies=anomalies,
+            report_text=report_text,
+            kpi_rows=kpi_rows,
+            high_risk_rows=high_risk_rows,
+            drilldown=drilldown,
+            kb_proposed=kb_proposed,
+            report_url=report_url,
+        )
+        result = _notifier.send_liveops_alert(
+            summary,
+            webhook_url=webhook_url,
+            channel=channel,
+            timeout_seconds=timeout_seconds,
+        )
+    except Exception as exc:
+        safe_err = _notifier._redact_secret_url(str(exc), raw_url.strip())
+        print(
+            f"[Step E Warning] Notification dispatch raised unexpected error: {safe_err}",
+            file=sys.stderr,
+        )
+        return _notifier.NotificationResult(
+            sent=False,
+            skipped=False,
+            channel=resolved_channel,
+            reason="unexpected_notification_error",
+        )
+
+    if result.sent:
+        print(
+            f"[Step E] Sent LiveOps alert via {result.channel} "
+            f"(status={result.status_code}, severity={summary.severity}, "
+            f"masked_pii={result.masked_pii_count})."
+        )
+    elif result.skipped:
+        print(f"[Step E] Alert notification skipped ({result.reason}).")
+    else:
+        print(
+            f"[Step E Warning] Alert notification failed "
+            f"(channel={result.channel}, status={result.status_code}, reason={result.reason}).",
+            file=sys.stderr,
+        )
+    return result
+
+
 def main() -> None:
     """Run the guarded 3-step autonomous daily LiveOps inspection and save the report."""
     try:
@@ -987,6 +1161,15 @@ def main() -> None:
         print(
             f"\n[CRITICAL Gate] Skipped LLM analysis due to empty/unavailable data. "
             f"Saved alert report to {report_path}"
+        )
+        print("\n[Step E] Sending CRITICAL data freshness alert notification...")
+        notify_daily_report(
+            game_id=tenant_cfg.game_id,
+            display_name=tenant_cfg.display_name,
+            report_date_jst=report_date_jst,
+            freshness=freshness,
+            anomalies=anomalies,
+            report_text=alert_markdown,
         )
         return
 
@@ -1103,10 +1286,24 @@ def main() -> None:
         market_data=market_payload,
         has_market_baseline=has_market_baseline,
     )
-    propose_kb_update(
+    kb_proposed = propose_kb_update(
         insight=insight,
         report_date_jst=report_date_jst,
         has_market_baseline=has_market_baseline,
+    )
+
+    print("\n[Step E] Sending daily LiveOps alert notification...")
+    notify_daily_report(
+        game_id=tenant_cfg.game_id,
+        display_name=tenant_cfg.display_name,
+        report_date_jst=report_date_jst,
+        freshness=freshness,
+        anomalies=anomalies,
+        report_text=report_result.text,
+        kpi_rows=kpi_rows,
+        high_risk_rows=high_risk_rows,
+        drilldown=drilldown,
+        kb_proposed=kb_proposed,
     )
 
 
