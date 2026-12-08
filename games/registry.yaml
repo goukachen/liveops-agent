@@ -8,3 +8,8 @@ games:
     region: asia-northeast1
     enabled: true
     github_environment: chrono_quest
+  - game_id: aether_chronicle
+    display_name: "Aether Chronicle"
+    region: asia-northeast1
+    enabled: false
+    github_environment: aether_chronicle

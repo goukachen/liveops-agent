@@ -532,3 +532,109 @@ def test_no_hardcoded_legacy_kb_paths_and_container_wiring() -> None:
     assert (
         compose_data["services"]["agent-ui"]["environment"]["GAME_ID"] == "${GAME_ID:-chrono_quest}"
     )
+
+
+def test_aether_chronicle_real_tenant_onboarding_zero_code_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real aether_chronicle config and KB load cleanly via GAME_ID with zero chrono_quest leak."""
+    aether_dir = GAMES_DIR / "aether_chronicle"
+    aether_config_path = aether_dir / "config.yaml"
+    aether_kb_dir = aether_dir / "knowledge_base"
+
+    assert aether_config_path.is_file(), f"Missing tenant config: {aether_config_path}"
+    cfg_raw = _assert_yaml_non_sensitive(aether_config_path)
+
+    registry = tenant_config.load_registry(REGISTRY_PATH)
+    assert "aether_chronicle" in registry
+    reg_entry = registry["aether_chronicle"]
+    assert reg_entry["enabled"] is False
+    assert reg_entry["region"] == "asia-northeast1"
+
+    assert cfg_raw["game_id"] == "aether_chronicle"
+    assert cfg_raw["display_name"] == reg_entry["display_name"] == "Aether Chronicle"
+    assert cfg_raw["base_currency"] == "JPY"
+    assert cfg_raw["timezone"] == "Asia/Tokyo"
+    assert cfg_raw["focus_stages"] == ["RAID_03", "RAID_05", "ABYSS_07"]
+
+    expected_kb_docs = (
+        aether_kb_dir / "game_ops_benchmarks.md",
+        aether_kb_dir / "internal_docs" / "cs_vip_retention_sop.md",
+        aether_kb_dir / "internal_docs" / "auto_insights_log.md",
+    )
+    for doc_path in expected_kb_docs:
+        assert doc_path.is_file(), f"Missing aether_chronicle KB doc: {doc_path}"
+        assert doc_path.read_text(encoding="utf-8").strip() != ""
+
+    monkeypatch.setenv("GAME_ID", "aether_chronicle")
+    resolved_cfg = tenant_config.load_tenant_config()
+    assert resolved_cfg.game_id == "aether_chronicle"
+    assert resolved_cfg.display_name == "Aether Chronicle"
+    assert resolved_cfg.focus_stages == ("RAID_03", "RAID_05", "ABYSS_07")
+    assert resolved_cfg.alert_thresholds["dau_drop_pct"] == 12.0
+    assert resolved_cfg.alert_thresholds["revenue_drop_pct"] == 18.0
+    assert resolved_cfg.alert_thresholds["churn_critical_probability"] == 0.70
+    assert resolved_cfg.alert_thresholds["stage_fail_rate_warn"] == 0.45
+    assert resolved_cfg.auto_insights_log_relpath == (
+        "games/aether_chronicle/knowledge_base/internal_docs/auto_insights_log.md"
+    )
+
+    kb_text = text_to_sql_demo.load_knowledge_base()
+    for expected_marker in (
+        "Aether Chronicle",
+        "RAID_03",
+        "ABYSS_07",
+        "星晶石",
+        "AETHER_VIP_TIER_S",
+        "星晶石 5,000 上限",
+        "2 小时 SLA",
+    ):
+        assert expected_marker in kb_text
+    for forbidden_overlap in ("Chrono Quest", "chrono_quest", "STG_08", "STG_12", "クロノストーン"):
+        assert forbidden_overlap not in kb_text
+
+    toolkit = react_liveops_agent.LiveOpsToolkit(
+        bq_client=MagicMock(),
+        project_id="ci-dummy-project",
+    )
+    sop_hit = toolkit.search_internal_knowledge("AETHER_VIP_TIER_S")
+    assert "AETHER_VIP_TIER_S" in sop_hit
+    assert "星晶石 5,000 上限" in sop_hit
+    assert "Chrono Quest" not in sop_hit
+
+    captured_prompts: list[str] = []
+
+    def _fake_call_llm_with_meta(
+        prompt: str,
+        temperature: float = 0.0,
+    ) -> text_to_sql_demo.LLMResult:
+        del temperature
+        captured_prompts.append(prompt)
+        return text_to_sql_demo.LLMResult(
+            text="# Aether Chronicle Daily Report",
+            provider="gemini",
+            model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+            used_fallback=False,
+        )
+
+    monkeypatch.setattr(daily_report_agent, "call_llm_with_meta", _fake_call_llm_with_meta)
+    monkeypatch.setattr(
+        daily_report_agent,
+        "fetch_jp_appstore_top_grossing_games",
+        lambda limit=20: "1. **Aether Chronicle** — Studio",
+    )
+    daily_report_agent.generate_daily_report(
+        report_date_jst="2026-12-08",
+        generated_at_jst="2026-12-08 09:00 JST",
+        kpi_rows=[{"metric_date_jst": "2026-12-08", "dau": 8000}],
+        high_risk_rows=[],
+        drilldown=daily_report_agent.DrilldownResult(
+            needs_drilldown=False,
+            reason="Normal",
+            executed=False,
+        ),
+    )
+    assert len(captured_prompts) == 1
+    assert "Aether Chronicle" in captured_prompts[0]
+    assert "RAID_03" in captured_prompts[0]
+    assert "Chrono Quest" not in captured_prompts[0]

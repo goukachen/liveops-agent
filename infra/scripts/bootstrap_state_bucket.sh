@@ -4,12 +4,16 @@ set -euo pipefail
 # Idempotently provisions a GCS Terraform remote state bucket in asia-northeast1.
 # Usage:
 #   GCP_PROJECT_ID=<project-id> ./infra/scripts/bootstrap_state_bucket.sh
+#   GCP_PROJECT_ID=<project-id> GAME_ID=aether_chronicle ./infra/scripts/bootstrap_state_bucket.sh
 #   ./infra/scripts/bootstrap_state_bucket.sh <project-id> [bucket-name]
-#   ./infra/scripts/bootstrap_state_bucket.sh --project-id <project-id> [--bucket <bucket-name>]
+#   ./infra/scripts/bootstrap_state_bucket.sh --project-id <project-id> [--bucket <bucket-name>] [--game-id <game-id>]
+# Example:
+#   terraform -chdir=infra/terraform/games/chrono_quest init -backend-config="bucket=<project-id>-tfstate" -backend-config="prefix=terraform/state"
 
 REGION="asia-northeast1"
 PROJECT_ID="${GCP_PROJECT_ID:-}"
 BUCKET_NAME=""
+GAME_ID="${GAME_ID:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,8 +27,13 @@ while [[ $# -gt 0 ]]; do
       BUCKET_NAME="$2"
       shift 2
       ;;
+    --game-id)
+      [[ $# -ge 2 ]] || { echo "Error: --game-id requires a value." >&2; exit 1; }
+      GAME_ID="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 [--project-id <id>] [--bucket <name>] | [<project-id> [bucket-name]]"
+      echo "Usage: $0 [--project-id <id>] [--bucket <name>] [--game-id <id>] | [<project-id> [bucket-name]]"
       exit 0
       ;;
     -*)
@@ -57,6 +66,17 @@ else
   BUCKET_NAME="$(printf '%s' "$BUCKET_NAME" | xargs)"
 fi
 
+GAME_ID="${GAME_ID#"${GAME_ID%%[![:space:]]*}"}"
+GAME_ID="${GAME_ID%"${GAME_ID##*[![:space:]]}"}"
+if [[ -z "${GAME_ID}" ]]; then
+  GAME_ID="chrono_quest"
+fi
+
+if [[ "${GAME_ID}" == *$'\n'* ]] || ! (export LC_ALL=C; [[ "${GAME_ID}" =~ ^[a-z][a-z0-9]*(_[a-z0-9]+)*$ ]]); then
+  echo "Error: Invalid GAME_ID '${GAME_ID}'. Must be lowercase snake_case (e.g., chrono_quest, aether_chronicle)." >&2
+  exit 1
+fi
+
 if ! command -v gcloud >/dev/null 2>&1; then
   echo "Error: gcloud CLI is not installed or not found in PATH." >&2
   exit 1
@@ -81,6 +101,6 @@ fi
 
 echo ""
 echo "Next step - initialize Terraform backend:"
-echo "  terraform -chdir=infra/terraform/games/chrono_quest init \\"
+echo "  terraform -chdir=infra/terraform/games/${GAME_ID} init \\"
 echo "    -backend-config=\"bucket=${BUCKET_NAME}\" \\"
 echo "    -backend-config=\"prefix=terraform/state\""

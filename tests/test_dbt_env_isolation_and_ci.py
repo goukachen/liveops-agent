@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -453,6 +458,7 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
     assert "has_manifest == 'true'" in defer_step["if"]
     assert defer_step["env"]["GCP_PROJECT_ID"] == "${{ secrets.GCP_PROJECT_ID }}"
     assert "DBT_PR_NUMBER" in defer_step["env"]
+    assert defer_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
     for token in (
         "--profiles-dir dbt_project/profiles",
         "--project-dir dbt_project",
@@ -461,6 +467,7 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
         "--defer",
         '--state "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts"',
         "--exclude tag:raw_mock_seed",
+        '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"',
     ):
         assert token in defer_step["run"]
     assert "--state dbt_project/prod_artifacts" not in defer_step["run"]
@@ -468,10 +475,12 @@ def test_ci_dbt_slim_workflow_structure_and_slim_ci_logic() -> None:
 
     fallback_step = _step_by_name(slim_steps, "full build fallback")
     assert "has_manifest != 'true'" in fallback_step["if"]
+    assert fallback_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
     assert "--profiles-dir dbt_project/profiles" in fallback_step["run"]
     assert "--project-dir dbt_project" in fallback_step["run"]
     assert "--target ci" in fallback_step["run"]
     assert "--exclude tag:raw_mock_seed" in fallback_step["run"]
+    assert '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"' in fallback_step["run"]
     assert "--exclude resource_type:seed" not in fallback_step["run"]
     assert "--defer" not in fallback_step["run"]
 
@@ -554,25 +563,33 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert "::warning::" in freshness_step["run"]
 
     dbt_run_step = _step_by_name(ingest_steps, "Run dbt market models")
+    assert dbt_run_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
     assert "--profiles-dir dbt_project/profiles" in dbt_run_step["run"]
     assert "--project-dir dbt_project" in dbt_run_step["run"]
     assert "--target prod" in dbt_run_step["run"]
+    assert '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"' in dbt_run_step["run"]
 
     dbt_test_step = _step_by_name(ingest_steps, "Test dbt market models")
+    assert dbt_test_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
     assert "--profiles-dir dbt_project/profiles" in dbt_test_step["run"]
     assert "--project-dir dbt_project" in dbt_test_step["run"]
     assert "--target prod" in dbt_test_step["run"]
+    assert '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"' in dbt_test_step["run"]
 
     snapshot_step = _step_by_name(ingest_steps, "Run dbt snapshots")
     assert snapshot_step["env"]["GCP_PROJECT_ID"] == "${{ secrets.GCP_PROJECT_ID }}"
+    assert snapshot_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
     assert "dbt snapshot" in snapshot_step["run"]
     assert "--profiles-dir dbt_project/profiles" in snapshot_step["run"]
     assert "--project-dir dbt_project" in snapshot_step["run"]
     assert "--target prod" in snapshot_step["run"]
+    assert '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"' in snapshot_step["run"]
 
     upload_step = _step_by_name(ingest_steps, "upload prod manifest")
+    assert upload_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
     assert "dbt compile" in upload_step["run"]
     assert "--target prod" in upload_step["run"]
+    assert '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"' in upload_step["run"]
     assert "dbt_project/target/manifest.json" in upload_step["run"]
     assert (
         "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json" in upload_step["run"]
@@ -607,3 +624,49 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert "ai_demo/knowledge_base" not in (WORKFLOWS_DIR / "daily_liveops_report.yml").read_text(
         encoding="utf-8"
     )
+
+
+def test_dbt_parse_accepts_aether_chronicle_game_id_var(tmp_path: Path) -> None:
+    """Verify credential-free dbt parse succeeds when --vars overrides game_id."""
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    shutil.copy2(PROFILES_PATH, profiles_dir / "profiles.yml")
+    target_dir = tmp_path / "target"
+    logs_dir = tmp_path / "logs"
+
+    env = dict(os.environ)
+    env["GCP_PROJECT_ID"] = "ci-dummy-project"
+    env["DBT_PR_NUMBER"] = "101"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "dbt.cli.main",
+            "parse",
+            "--profiles-dir",
+            str(profiles_dir),
+            "--project-dir",
+            str(DBT_DIR),
+            "--target-path",
+            str(target_dir),
+            "--log-path",
+            str(logs_dir),
+            "--target",
+            "ci",
+            "--vars",
+            '{"game_id": "aether_chronicle"}',
+            "--no-partial-parse",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"dbt parse failed:\n{result.stdout}\n{result.stderr}"
+
+    manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
+    nodes = manifest["nodes"]
+    assert "seed.chrono_quest.dim_games_seed" in nodes
+    assert "model.chrono_quest.dim_games" in nodes
+    assert "model.chrono_quest.stg_events" in nodes

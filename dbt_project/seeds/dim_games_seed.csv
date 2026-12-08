@@ -1,2 +1,3 @@
 game_id,display_name,region,enabled,github_environment,base_currency,timezone
 chrono_quest,Chrono Quest,asia-northeast1,true,chrono_quest,JPY,Asia/Tokyo
+aether_chronicle,Aether Chronicle,asia-northeast1,false,aether_chronicle,JPY,Asia/Tokyo

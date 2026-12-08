@@ -158,6 +158,23 @@ def test_registry_contains_chrono_quest() -> None:
     assert entry["github_environment"] == "chrono_quest"
 
 
+def test_registry_contains_aether_chronicle() -> None:
+    """Verify the second onboarded tenant aether_chronicle has safe disabled defaults."""
+    parsed, _ = _load_registry()
+    games = parsed["games"]
+
+    aether_entries = [
+        g for g in games if isinstance(g, dict) and g.get("game_id") == "aether_chronicle"
+    ]
+    assert len(aether_entries) == 1
+
+    entry = aether_entries[0]
+    assert entry["display_name"] == "Aether Chronicle"
+    assert entry["region"] == "asia-northeast1"
+    assert entry["enabled"] is False
+    assert entry["github_environment"] == "aether_chronicle"
+
+
 def test_all_game_entries_have_valid_schema_and_unique_ids() -> None:
     """Validate snake_case game_id, non-empty strings, boolean enabled, and uniqueness."""
     parsed, _ = _load_registry()
