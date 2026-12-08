@@ -35,25 +35,50 @@ try:
 except ImportError:
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
-from text_to_sql_demo import (  # noqa: E402
-    ALLOWED_DATASET,
-    DEEPSEEK_MODEL,
-    DEFAULT_BQ_LOCATION,
-    JST,
-    MAX_BYTES_BILLED,
-    LLMResult,
-    _get_gemini_model,
-    _get_llm_provider,
-    _require_env,
-    call_llm,
-    call_llm_with_meta,
-    fetch_jp_appstore_top_grossing_games,
-    format_tenant_context_for_prompt,
-    load_dbt_metadata,
-    load_knowledge_base,
-    run_safe_query,
-    validate_read_only_sql,
-)
+try:
+    from ai_demo.text_to_sql_demo import (  # noqa: E402
+        ALLOWED_DATASET,
+        DEEPSEEK_MODEL,
+        DEFAULT_BQ_LOCATION,
+        JST,
+        MAX_BYTES_BILLED,
+        LLMResult,
+        _get_gemini_model,
+        _get_llm_provider,
+        _parse_positive_finite_float,
+        _require_env,
+        call_llm,
+        call_llm_with_meta,
+        call_with_optional_timeout,
+        fetch_jp_appstore_top_grossing_games,
+        format_tenant_context_for_prompt,
+        load_dbt_metadata,
+        load_knowledge_base,
+        run_safe_query,
+        validate_read_only_sql,
+    )
+except ImportError:
+    from text_to_sql_demo import (  # noqa: E402
+        ALLOWED_DATASET,
+        DEEPSEEK_MODEL,
+        DEFAULT_BQ_LOCATION,
+        JST,
+        MAX_BYTES_BILLED,
+        LLMResult,
+        _get_gemini_model,
+        _get_llm_provider,
+        _parse_positive_finite_float,
+        _require_env,
+        call_llm,
+        call_llm_with_meta,
+        call_with_optional_timeout,
+        fetch_jp_appstore_top_grossing_games,
+        format_tenant_context_for_prompt,
+        load_dbt_metadata,
+        load_knowledge_base,
+        run_safe_query,
+        validate_read_only_sql,
+    )
 
 REPORTS_DIR = _APP_DIR.parent / "reports"
 _DEFAULT_AUTO_INSIGHTS_LOG_PATH = _tenant_config.get_tenant_auto_insights_log_path(
@@ -62,12 +87,24 @@ _DEFAULT_AUTO_INSIGHTS_LOG_PATH = _tenant_config.get_tenant_auto_insights_log_pa
 AUTO_INSIGHTS_LOG_PATH = _DEFAULT_AUTO_INSIGHTS_LOG_PATH
 KB_PR_BODY_PATH = REPORTS_DIR / "kb_pr_body.md"
 KB_CONFIDENCE_THRESHOLD = 0.8
+REPORT_LLM_TIMEOUT_SECONDS = 90.0
+TRIAGE_LLM_TIMEOUT_SECONDS = 45.0
 VALID_KB_CATEGORIES = (
     "anomaly_postmortem",
     "kpi_pattern",
     "vip_risk",
     "market_trend",
 )
+
+
+def resolve_report_llm_timeout_seconds() -> float:
+    """Resolve daily report LLM timeout in seconds from env var or default 90s."""
+    raw_env = os.environ.get("DAILY_REPORT_LLM_TIMEOUT_SECONDS", "").strip()
+    if raw_env:
+        parsed = _parse_positive_finite_float(raw_env)
+        if parsed is not None:
+            return parsed
+    return REPORT_LLM_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -383,7 +420,12 @@ drives a DAU/revenue dip, focus-stage fail spike, or High-risk VIP ticket backlo
 """.strip()
 
     try:
-        raw_decision = call_llm(triage_prompt, temperature=0.0)
+        raw_decision = call_with_optional_timeout(
+            call_llm,
+            triage_prompt,
+            timeout_seconds=TRIAGE_LLM_TIMEOUT_SECONDS,
+            temperature=0.0,
+        )
         decision = parse_drilldown_decision(raw_decision)
     except Exception as exc:
         note = f"Drill-down triage skipped due to LLM/JSON error: {exc}"
@@ -602,7 +644,12 @@ or App Store ranking.{freshness_note}
 {market_section}{ml_section}
 """.strip()
 
-    return call_llm_with_meta(prompt, temperature=0.2)
+    return call_with_optional_timeout(
+        call_llm_with_meta,
+        prompt,
+        timeout_seconds=resolve_report_llm_timeout_seconds(),
+        temperature=0.2,
+    )
 
 
 def format_platform_monitoring_section(
@@ -778,7 +825,12 @@ pattern, anomaly postmortem, or market trend should be proposed for the internal
 """.strip()
 
     try:
-        raw_response = call_llm(prompt, temperature=0.1)
+        raw_response = call_with_optional_timeout(
+            call_llm,
+            prompt,
+            timeout_seconds=TRIAGE_LLM_TIMEOUT_SECONDS,
+            temperature=0.1,
+        )
         parsed = parse_drilldown_decision(raw_response)
         return parsed
     except Exception as exc:

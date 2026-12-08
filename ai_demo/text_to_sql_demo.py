@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -233,6 +235,69 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
     return cleaned
 
 
+def _parse_positive_finite_float(raw_value: Any) -> float | None:
+    """Parse a finite positive float, returning None for invalid or non-positive values."""
+    if isinstance(raw_value, bool):
+        return None
+    try:
+        parsed = float(raw_value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def resolve_llm_timeout_seconds(timeout_seconds: float | None = None) -> float:
+    """Resolve LLM request timeout in seconds from explicit arg, env var, or default."""
+    if timeout_seconds is not None:
+        parsed = _parse_positive_finite_float(timeout_seconds)
+        if parsed is None:
+            raise ValueError(
+                f"timeout_seconds must be a finite positive number, got {timeout_seconds!r}."
+            )
+        return parsed
+
+    raw_env = os.environ.get("LLM_TIMEOUT_SECONDS", "").strip()
+    if raw_env:
+        parsed_env = _parse_positive_finite_float(raw_env)
+        if parsed_env is not None:
+            return parsed_env
+    return LLM_TIMEOUT_SECONDS
+
+
+def _accepts_timeout_kwarg(func: Any) -> bool:
+    """Return True if func accepts a `timeout_seconds` keyword argument or **kwargs."""
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == "timeout_seconds"
+            and param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+        for param in params
+    )
+
+
+def call_with_optional_timeout(
+    func: Any,
+    *args: Any,
+    timeout_seconds: float | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Invoke func, passing timeout_seconds only when non-None and accepted by func."""
+    if timeout_seconds is not None and _accepts_timeout_kwarg(func):
+        kwargs["timeout_seconds"] = timeout_seconds
+    return func(*args, **kwargs)
+
+
 def _get_llm_provider() -> str:
     """Resolve and validate the configured primary LLM provider."""
     provider = (
@@ -244,15 +309,20 @@ def _get_llm_provider() -> str:
     return provider
 
 
-def _call_deepseek(prompt: str, temperature: float) -> str:
+def _call_deepseek(
+    prompt: str,
+    temperature: float,
+    timeout_seconds: float | None = None,
+) -> str:
     """Invoke DeepSeek chat completion API via the OpenAI-compatible SDK."""
+    resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("DEEPSEEK_API_KEY environment variable is not set.")
     client = OpenAI(
         base_url=DEEPSEEK_BASE_URL,
         api_key=api_key,
-        timeout=LLM_TIMEOUT_SECONDS,
+        timeout=resolved_timeout,
     )
     response = client.chat.completions.create(
         model=DEEPSEEK_MODEL,
@@ -272,10 +342,16 @@ def _get_gemini_model() -> str:
     return os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
 
-def _call_gemini(prompt: str, temperature: float) -> str:
+def _call_gemini(
+    prompt: str,
+    temperature: float,
+    timeout_seconds: float | None = None,
+) -> str:
     """Invoke Gemini generate_content API via google-genai."""
+    resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
+    timeout_ms = max(1, int(round(resolved_timeout * 1000)))
     client = genai.Client(
-        http_options=genai.types.HttpOptions(timeout=LLM_TIMEOUT_MS),
+        http_options=genai.types.HttpOptions(timeout=timeout_ms),
     )
     response = client.models.generate_content(
         model=_get_gemini_model(),
@@ -328,6 +404,7 @@ def call_llm_with_meta(
     prompt: str,
     temperature: float = 0.0,
     provider: str | None = None,
+    timeout_seconds: float | None = None,
 ) -> LLMResult:
     """Call the configured LLM provider with 503/429 fallback and return metadata."""
     if provider is not None:
@@ -340,9 +417,16 @@ def call_llm_with_meta(
     else:
         resolved_provider = _get_llm_provider()
 
+    resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
+
     if resolved_provider == "deepseek":
         return LLMResult(
-            text=_call_deepseek(prompt, temperature),
+            text=call_with_optional_timeout(
+                _call_deepseek,
+                prompt,
+                temperature,
+                timeout_seconds=resolved_timeout,
+            ),
             provider="deepseek",
             model=DEEPSEEK_MODEL,
             used_fallback=False,
@@ -350,7 +434,12 @@ def call_llm_with_meta(
 
     try:
         return LLMResult(
-            text=_call_gemini(prompt, temperature),
+            text=call_with_optional_timeout(
+                _call_gemini,
+                prompt,
+                temperature,
+                timeout_seconds=resolved_timeout,
+            ),
             provider="gemini",
             model=_get_gemini_model(),
             used_fallback=False,
@@ -359,11 +448,16 @@ def call_llm_with_meta(
         if _is_gemini_fallback_error(exc):
             if os.environ.get("DEEPSEEK_API_KEY", "").strip():
                 print(
-                    "[Fallback] Gemini API unavailable or timed out (20s). "
+                    f"[Fallback] Gemini API unavailable or timed out ({resolved_timeout:g}s). "
                     "Falling back to DeepSeek..."
                 )
                 return LLMResult(
-                    text=_call_deepseek(prompt, temperature),
+                    text=call_with_optional_timeout(
+                        _call_deepseek,
+                        prompt,
+                        temperature,
+                        timeout_seconds=resolved_timeout,
+                    ),
                     provider="deepseek",
                     model=DEEPSEEK_MODEL,
                     used_fallback=True,
@@ -380,10 +474,13 @@ def call_llm(
     prompt: str,
     temperature: float = 0.0,
     provider: str | None = None,
+    timeout_seconds: float | None = None,
 ) -> str:
     """Call the configured LLM provider with automatic 503/429 fallback to DeepSeek."""
-    return call_llm_with_meta(
+    return call_with_optional_timeout(
+        call_llm_with_meta,
         prompt,
+        timeout_seconds=timeout_seconds,
         temperature=temperature,
         provider=provider,
     ).text
