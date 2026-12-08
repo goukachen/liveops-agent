@@ -1,0 +1,551 @@
+"""Offline structural, security, and workflow validation tests for PR-4B Cloud Run IaC."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TERRAFORM_ROOT = PROJECT_ROOT / "infra" / "terraform"
+MODULE_DIR = TERRAFORM_ROOT / "modules" / "game_project"
+GAME_ROOTS: tuple[Path, ...] = (
+    TERRAFORM_ROOT / "games" / "chrono_quest",
+    TERRAFORM_ROOT / "games" / "aether_chronicle",
+)
+DEPLOY_WORKFLOW_PATH = PROJECT_ROOT / ".github" / "workflows" / "deploy_cloud_run.yml"
+
+CREDENTIAL_SIGNATURES: tuple[str, ...] = (
+    "AIza",
+    "sk-",
+    "-----BEGIN",
+    "ghp_",
+    "github_pat_",
+)
+
+CLOUD_RUN_VARIABLES: tuple[str, ...] = (
+    "enable_cloud_run",
+    "cloud_run_image",
+    "cloud_run_min_instances",
+    "cloud_run_max_instances",
+)
+
+CLOUD_RUN_OUTPUTS: tuple[str, ...] = (
+    "artifact_registry_url",
+    "mcp_server_url",
+    "agent_ui_url",
+    "cloud_run_deployer_service_account_email",
+)
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _extract_hcl_block(content: str, header_pattern: str) -> str:
+    """Extract a balanced brace-delimited HCL block starting at header_pattern."""
+    match = re.search(header_pattern, content, re.MULTILINE)
+    assert match is not None, f"HCL block not found for pattern: {header_pattern}"
+    start_idx = content.find("{", match.start())
+    assert start_idx != -1, f"Opening brace not found for pattern: {header_pattern}"
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for idx in range(start_idx, len(content)):
+        ch = content[idx]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_string:
+            escaped = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return content[match.start() : idx + 1]
+
+    raise AssertionError(f"Unbalanced braces for HCL block: {header_pattern}")
+
+
+def _extract_resolve_tenant_python(workflow: dict) -> str:
+    steps = workflow["jobs"]["resolve-tenant"]["steps"]
+    validate_step = next(s for s in steps if s.get("id") == "validate")
+    run_script = validate_step["run"]
+    match = re.search(r"<<\s*'EOF'\n(.*?)\n\s*EOF", run_script, re.DOTALL)
+    assert match is not None, "Expected inline Python EOF heredoc in resolve-tenant validate step"
+    return textwrap.dedent(match.group(1))
+
+
+# ---------------------------------------------------------------------------
+# 1. Variables & Root Pass-through Defaults (Zero-impact rollout)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tf_dir",
+    [MODULE_DIR, *GAME_ROOTS],
+    ids=["module_game_project", "root_chrono_quest", "root_aether_chronicle"],
+)
+def test_cloud_run_variables_defaults_validations_and_length(tf_dir: Path) -> None:
+    """Verify safe defaults (enable_cloud_run=false, min=0, max=2), validations, and lengths."""
+    vars_tf = _read(tf_dir / "variables.tf")
+
+    for var_name in CLOUD_RUN_VARIABLES:
+        assert len(var_name) <= 39, f"Variable name {var_name!r} exceeds 39-char alignment cap"
+        block = _extract_hcl_block(vars_tf, rf'variable\s+"{re.escape(var_name)}"\s*\{{')
+        assert "description" in block, f"{var_name} missing description in {tf_dir}"
+        assert "validation" in block, f"{var_name} missing validation block in {tf_dir}"
+
+    enable_block = _extract_hcl_block(vars_tf, r'variable\s+"enable_cloud_run"\s*\{')
+    assert re.search(r"type\s*=\s*bool\b", enable_block)
+    assert re.search(r"default\s*=\s*false\b", enable_block)
+
+    image_block = _extract_hcl_block(vars_tf, r'variable\s+"cloud_run_image"\s*\{')
+    assert re.search(r"type\s*=\s*string\b", image_block)
+    assert 'default     = "us-docker.pkg.dev/cloudrun/container/hello"' in image_block
+    assert "length(trimspace(var.cloud_run_image)) > 0" in image_block
+
+    min_block = _extract_hcl_block(vars_tf, r'variable\s+"cloud_run_min_instances"\s*\{')
+    assert re.search(r"type\s*=\s*number\b", min_block)
+    assert re.search(r"default\s*=\s*0\b", min_block)
+    assert "var.cloud_run_min_instances >= 0" in min_block
+
+    max_block = _extract_hcl_block(vars_tf, r'variable\s+"cloud_run_max_instances"\s*\{')
+    assert re.search(r"type\s*=\s*number\b", max_block)
+    assert re.search(r"default\s*=\s*2\b", max_block)
+    assert "var.cloud_run_max_instances >= 1 && var.cloud_run_max_instances <= 20" in max_block
+
+
+@pytest.mark.parametrize(
+    "root_dir",
+    GAME_ROOTS,
+    ids=["chrono_quest", "aether_chronicle"],
+)
+def test_game_roots_passthrough_cloud_run_variables_and_outputs(root_dir: Path) -> None:
+    """Verify both game roots pass all 4 Cloud Run variables and expose all 4 outputs."""
+    main_tf = _read(root_dir / "main.tf")
+    for var_name in CLOUD_RUN_VARIABLES:
+        assert re.search(
+            rf"^\s*{re.escape(var_name)}\s*=\s*var\.{re.escape(var_name)}\s*$",
+            main_tf,
+            re.MULTILINE,
+        ), f"{root_dir}/main.tf must pass {var_name} = var.{var_name}"
+
+    outputs_tf = _read(root_dir / "outputs.tf")
+    for out_name in CLOUD_RUN_OUTPUTS:
+        block = _extract_hcl_block(outputs_tf, rf'output\s+"{re.escape(out_name)}"\s*\{{')
+        assert "description" in block
+        assert f"value       = module.game_project.{out_name}" in block
+
+
+def test_module_outputs_conditional_on_cloud_run() -> None:
+    """Verify module outputs return null when Cloud Run is disabled."""
+    outputs_tf = _read(MODULE_DIR / "outputs.tf")
+    for out_name in CLOUD_RUN_OUTPUTS:
+        block = _extract_hcl_block(outputs_tf, rf'output\s+"{re.escape(out_name)}"\s*\{{')
+        assert "description" in block
+        assert ": null" in block, f"Output {out_name} must evaluate to null when disabled"
+
+    ar_block = _extract_hcl_block(outputs_tf, r'output\s+"artifact_registry_url"\s*\{')
+    assert (
+        '"${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.liveops_images[0].repository_id}"'
+        in ar_block
+    )
+
+    mcp_block = _extract_hcl_block(outputs_tf, r'output\s+"mcp_server_url"\s*\{')
+    assert "google_cloud_run_v2_service.mcp_server[0].uri" in mcp_block
+
+    ui_block = _extract_hcl_block(outputs_tf, r'output\s+"agent_ui_url"\s*\{')
+    assert "google_cloud_run_v2_service.agent_ui[0].uri" in ui_block
+
+    deployer_block = _extract_hcl_block(
+        outputs_tf, r'output\s+"cloud_run_deployer_service_account_email"\s*\{'
+    )
+    assert "google_service_account.cloud_run_deployer[0].email" in deployer_block
+
+
+# ---------------------------------------------------------------------------
+# 2. Module APIs, Artifact Registry, Secret Manager & Cloud Run v2 Services
+# ---------------------------------------------------------------------------
+
+
+def test_module_apis_isolated_and_existing_required_apis_untouched() -> None:
+    """Ensure local.required_apis is unchanged and Cloud Run APIs are strictly conditional."""
+    main_tf = _read(MODULE_DIR / "main.tf")
+
+    required_match = re.search(r"required_apis\s*=\s*toset\(\[(.*?)\]\)", main_tf, re.DOTALL)
+    assert required_match is not None
+    required_apis_block = required_match.group(1)
+    for api in (
+        "run.googleapis.com",
+        "artifactregistry.googleapis.com",
+        "secretmanager.googleapis.com",
+    ):
+        assert api not in required_apis_block, (
+            f"{api} must NOT be in local.required_apis (zero-impact on enable_cloud_run=false)"
+        )
+
+    cloud_run_match = re.search(r"cloud_run_apis\s*=\s*toset\(\[(.*?)\]\)", main_tf, re.DOTALL)
+    assert cloud_run_match is not None
+    cloud_run_apis_block = cloud_run_match.group(1)
+    for api in (
+        "run.googleapis.com",
+        "artifactregistry.googleapis.com",
+        "secretmanager.googleapis.com",
+    ):
+        assert f'"{api}"' in cloud_run_apis_block
+
+    apis_res = _extract_hcl_block(
+        main_tf, r'resource\s+"google_project_service"\s+"cloud_run_apis"\s*\{'
+    )
+    assert "var.enable_apis && var.enable_cloud_run ? local.cloud_run_apis : toset([])" in apis_res
+    assert "disable_on_destroy = false" in apis_res
+
+
+def test_artifact_registry_and_secret_manager_security_baselines() -> None:
+    """Verify Artifact Registry and Secret Manager enforce JP residency and zero secrets."""
+    main_tf = _read(MODULE_DIR / "main.tf")
+
+    ar_block = _extract_hcl_block(
+        main_tf, r'resource\s+"google_artifact_registry_repository"\s+"liveops_images"\s*\{'
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in ar_block
+    assert "location      = var.region" in ar_block
+    assert 'repository_id = "${local.game_slug}-liveops"' in ar_block
+    assert 'format        = "DOCKER"' in ar_block
+    assert "#checkov:skip=CKV_GCP_84:" in ar_block
+
+    for secret_res, secret_suffix in (
+        ("gemini_api_key", "gemini-api-key"),
+        ("deepseek_api_key", "deepseek-api-key"),
+    ):
+        sec_block = _extract_hcl_block(
+            main_tf, rf'resource\s+"google_secret_manager_secret"\s+"{secret_res}"\s*\{{'
+        )
+        assert "count = var.enable_cloud_run ? 1 : 0" in sec_block
+        assert f'secret_id = "${{local.game_slug}}-{secret_suffix}"' in sec_block
+        repl_block = _extract_hcl_block(sec_block, r"replication\s*\{")
+        assert "user_managed" in repl_block
+        assert "replicas" in repl_block
+        assert "location = var.region" in repl_block
+        assert not re.search(r"\bauto\s*\{", repl_block), (
+            "Secret replication must lock to var.region"
+        )
+
+    for iam_res, secret_res in (
+        ("ai_agent_gemini_secret_accessor", "gemini_api_key"),
+        ("ai_agent_deepseek_secret_accessor", "deepseek_api_key"),
+    ):
+        iam_block = _extract_hcl_block(
+            main_tf, rf'resource\s+"google_secret_manager_secret_iam_member"\s+"{iam_res}"\s*\{{'
+        )
+        assert "count = var.enable_cloud_run ? 1 : 0" in iam_block
+        assert f"google_secret_manager_secret.{secret_res}[0].secret_id" in iam_block
+        assert 'role      = "roles/secretmanager.secretAccessor"' in iam_block
+        assert (
+            'member    = "serviceAccount:${google_service_account.ai_agent_reader.email}"'
+            in iam_block
+        )
+
+    # Secret versions or literal secrets must NEVER appear in Terraform files
+    for tf_file in list(TERRAFORM_ROOT.rglob("*.tf")) + list(
+        TERRAFORM_ROOT.rglob("*.tfvars.example")
+    ):
+        content = _read(tf_file)
+        assert "google_secret_manager_secret_version" not in content, (
+            f"Secret Manager version resource is forbidden in IaC: {tf_file}"
+        )
+        assert "secret_data" not in content, f"Secret data literal forbidden in IaC: {tf_file}"
+        for sig in CREDENTIAL_SIGNATURES:
+            assert sig not in content, f"Forbidden credential signature {sig!r} in {tf_file}"
+
+
+def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
+    """Verify mcp_server internal-only ingress, agent_ui IAM auth, and zero public access."""
+    main_tf = _read(MODULE_DIR / "main.tf")
+
+    # Zero public access anywhere in infra/terraform
+    for tf_file in TERRAFORM_ROOT.rglob("*.tf"):
+        content = _read(tf_file)
+        assert "allUsers" not in content, f"Forbidden public member allUsers in {tf_file}"
+        assert "allAuthenticatedUsers" not in content, (
+            f"Forbidden public member allAuthenticatedUsers in {tf_file}"
+        )
+        assert not re.search(r"invoker_iam_disabled\s*=\s*true", content), (
+            f"invoker_iam_disabled = true is forbidden in {tf_file}"
+        )
+
+    mcp_block = _extract_hcl_block(
+        main_tf, r'resource\s+"google_cloud_run_v2_service"\s+"mcp_server"\s*\{'
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in mcp_block
+    assert 'name                = "liveops-mcp-server"' in mcp_block
+    assert "location            = var.region" in mcp_block
+    assert 'ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"' in mcp_block
+    assert "deletion_protection = false" in mcp_block
+    assert "service_account = google_service_account.ai_agent_reader.email" in mcp_block
+    assert "min_instance_count = var.cloud_run_min_instances" in mcp_block
+    assert "max_instance_count = var.cloud_run_max_instances" in mcp_block
+    assert 'command = ["python", "-m", "mcp_server"]' in mcp_block
+    assert (
+        'args    = ["--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8090"]'
+        in mcp_block
+    )
+    assert "container_port = 8090" in mcp_block
+    for env_name in ("GAME_ID", "GCP_PROJECT_ID", "BQ_LOCATION"):
+        assert f'name  = "{env_name}"' in mcp_block
+
+    invoker_block = _extract_hcl_block(
+        main_tf,
+        r'resource\s+"google_cloud_run_v2_service_iam_member"\s+"ai_agent_mcp_invoker"\s*\{',
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in invoker_block
+    assert "google_cloud_run_v2_service.mcp_server[0].name" in invoker_block
+    assert 'role     = "roles/run.invoker"' in invoker_block
+    assert (
+        'member   = "serviceAccount:${google_service_account.ai_agent_reader.email}"'
+        in invoker_block
+    )
+
+    ui_block = _extract_hcl_block(
+        main_tf, r'resource\s+"google_cloud_run_v2_service"\s+"agent_ui"\s*\{'
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in ui_block
+    assert 'name     = "liveops-agent-ui"' in ui_block
+    assert "location = var.region" in ui_block
+    assert 'ingress             = "INGRESS_TRAFFIC_ALL"' in ui_block
+    assert "deletion_protection = false" in ui_block
+    assert "service_account = google_service_account.ai_agent_reader.email" in ui_block
+    assert "min_instance_count = var.cloud_run_min_instances" in ui_block
+    assert "max_instance_count = var.cloud_run_max_instances" in ui_block
+    assert "container_port = 8080" in ui_block
+    assert 'name  = "TOOL_BACKEND"' in ui_block
+    assert 'value = "mcp"' in ui_block
+    assert 'name  = "MCP_SERVER_URL"' in ui_block
+    assert 'value = "${google_cloud_run_v2_service.mcp_server[0].uri}/mcp"' in ui_block
+    assert 'name  = "AI_WORKSPACE_BUCKET"' in ui_block
+    assert "value = google_storage_bucket.ai_workspace.name" in ui_block
+    assert "google_secret_manager_secret.gemini_api_key[0].secret_id" in ui_block
+    assert "google_secret_manager_secret.deepseek_api_key[0].secret_id" in ui_block
+    assert 'version = "latest"' in ui_block
+    assert "google_secret_manager_secret_iam_member.ai_agent_gemini_secret_accessor" in ui_block
+    assert "google_secret_manager_secret_iam_member.ai_agent_deepseek_secret_accessor" in ui_block
+
+
+def test_cloud_run_deployer_least_privilege_and_wif_binding() -> None:
+    """Verify cloud-run-deployer SA has strict least-privilege IAM and WIF repository scoping."""
+    main_tf = _read(MODULE_DIR / "main.tf")
+
+    sa_block = _extract_hcl_block(
+        main_tf, r'resource\s+"google_service_account"\s+"cloud_run_deployer"\s*\{'
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in sa_block
+    assert 'account_id   = "cloud-run-deployer"' in sa_block
+
+    ar_writer = _extract_hcl_block(
+        main_tf,
+        r'resource\s+"google_artifact_registry_repository_iam_member"\s+"cloud_run_deployer_ar_writer"\s*\{',
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in ar_writer
+    assert 'role       = "roles/artifactregistry.writer"' in ar_writer
+    assert (
+        'member     = "serviceAccount:${google_service_account.cloud_run_deployer[0].email}"'
+        in ar_writer
+    )
+
+    run_dev = _extract_hcl_block(
+        main_tf, r'resource\s+"google_project_iam_member"\s+"cloud_run_deployer_run_developer"\s*\{'
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in run_dev
+    assert 'role    = "roles/run.developer"' in run_dev
+    assert (
+        'member  = "serviceAccount:${google_service_account.cloud_run_deployer[0].email}"'
+        in run_dev
+    )
+
+    act_as = _extract_hcl_block(
+        main_tf,
+        r'resource\s+"google_service_account_iam_member"\s+"cloud_run_deployer_act_as_reader"\s*\{',
+    )
+    assert "count = var.enable_cloud_run ? 1 : 0" in act_as
+    assert "service_account_id = google_service_account.ai_agent_reader.name" in act_as
+    assert 'role               = "roles/iam.serviceAccountUser"' in act_as
+    assert (
+        'member             = "serviceAccount:'
+        '${google_service_account.cloud_run_deployer[0].email}"' in act_as
+    )
+
+    wif_block = _extract_hcl_block(
+        main_tf,
+        r'resource\s+"google_service_account_iam_member"\s+"cloud_run_deployer_wif_user"\s*\{',
+    )
+    assert "count = var.enable_cloud_run && local.enable_github_wif ? 1 : 0" in wif_block
+    assert "service_account_id = google_service_account.cloud_run_deployer[0].name" in wif_block
+    assert 'role               = "roles/iam.workloadIdentityUser"' in wif_block
+    assert "attribute.repository/${local.github_repository}" in wif_block
+
+    # Ensure cloud_run_deployer is never granted overbroad roles
+    deployer_section = main_tf.split(
+        'resource "google_service_account" "cloud_run_deployer"', maxsplit=1
+    )[1]
+    for forbidden_role in (
+        "roles/owner",
+        "roles/editor",
+        "roles/run.admin",
+        "roles/bigquery.",
+        "roles/storage.",
+        "roles/secretmanager.",
+    ):
+        assert forbidden_role not in deployer_section
+
+
+# ---------------------------------------------------------------------------
+# 3. GitHub Actions Cloud Run Deployment Workflow Validation
+# ---------------------------------------------------------------------------
+
+
+def test_deploy_cloud_run_workflow_structure_and_security() -> None:
+    """Verify deploy_cloud_run.yml uses manual trigger, minimal perms, OIDC WIF, and IAM auth."""
+    assert DEPLOY_WORKFLOW_PATH.is_file(), "Missing .github/workflows/deploy_cloud_run.yml"
+    raw_text = _read(DEPLOY_WORKFLOW_PATH)
+    workflow = yaml.safe_load(raw_text)
+
+    triggers = workflow.get("on") or workflow.get(True)
+    assert isinstance(triggers, dict)
+    assert set(triggers.keys()) == {"workflow_dispatch"}
+
+    inputs = triggers["workflow_dispatch"]["inputs"]
+    assert inputs["game_id"]["default"] == "chrono_quest"
+    assert inputs["image_tag"]["default"] == ""
+
+    assert workflow["permissions"] == {"contents": "read"}
+
+    resolve_job = workflow["jobs"]["resolve-tenant"]
+    assert resolve_job["permissions"] == {"contents": "read"}
+    for output_key in (
+        "game_id",
+        "display_name",
+        "region",
+        "github_environment",
+        "game_slug",
+        "resolved_tag",
+    ):
+        assert output_key in resolve_job["outputs"]
+
+    deploy_job = workflow["jobs"]["deploy-cloud-run"]
+    assert deploy_job["needs"] == "resolve-tenant"
+    assert deploy_job["environment"] == "${{ needs.resolve-tenant.outputs.github_environment }}"
+    assert deploy_job["permissions"] == {"contents": "read", "id-token": "write"}
+
+    steps = deploy_job["steps"]
+    auth_step = next(
+        s for s in steps if str(s.get("uses", "")).startswith("google-github-actions/auth@")
+    )
+    assert auth_step["uses"] == "google-github-actions/auth@v2"
+    assert auth_step["with"]["workload_identity_provider"] == "${{ secrets.GCP_WIF_PROVIDER }}"
+    assert auth_step["with"]["service_account"] == "${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}"
+
+    gcloud_step = next(
+        s for s in steps if str(s.get("uses", "")).startswith("google-github-actions/setup-gcloud@")
+    )
+    assert gcloud_step["uses"] == "google-github-actions/setup-gcloud@v2"
+
+    assert (
+        "asia-northeast1-docker.pkg.dev/${GCP_PROJECT_ID}/${GAME_SLUG}-liveops/liveops-agent:${IMAGE_TAG}"
+        in raw_text
+    )
+    assert "gcloud run services update liveops-mcp-server" in raw_text
+    assert "gcloud run services update liveops-agent-ui" in raw_text
+    assert "--region asia-northeast1" in raw_text
+
+    # Strict security prohibitions
+    assert "--allow-unauthenticated" not in raw_text
+    assert "allUsers" not in raw_text
+    assert "allAuthenticatedUsers" not in raw_text
+    assert "${{ inputs." not in resolve_job["steps"][-1]["run"], (
+        "Workflow inputs must be passed via env, never interpolated directly into shell run scripts"
+    )
+    for sig in CREDENTIAL_SIGNATURES:
+        assert sig not in raw_text
+
+
+def test_resolve_tenant_script_validates_registry_and_blocks_injection(tmp_path: Path) -> None:
+    """Execute the workflow's resolve-tenant Python validator offline across valid/invalid cases."""
+    workflow = yaml.safe_load(_read(DEPLOY_WORKFLOW_PATH))
+    script_src = _extract_resolve_tenant_python(workflow)
+
+    def _run_validator(
+        game_id: str, image_tag: str, sha: str = "abcdef1234567890"
+    ) -> tuple[int, dict[str, str], str]:
+        gh_out = tmp_path / "github_output.txt"
+        gh_out.write_text("", encoding="utf-8")
+        env = os.environ.copy()
+        env["INPUT_GAME_ID"] = game_id
+        env["INPUT_IMAGE_TAG"] = image_tag
+        env["GITHUB_SHA"] = sha
+        env["GITHUB_OUTPUT"] = str(gh_out)
+        proc = subprocess.run(
+            [sys.executable, "-c", script_src],
+            cwd=PROJECT_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        parsed_outputs: dict[str, str] = {}
+        for line in gh_out.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", maxsplit=1)
+                parsed_outputs[k] = v
+        return proc.returncode, parsed_outputs, proc.stderr
+
+    # 1. Valid enabled tenant with empty image_tag falls back to 7-char commit SHA
+    rc, outputs, stderr = _run_validator("chrono_quest", "", sha="1a2b3c4d5e6f7890")
+    assert rc == 0, stderr
+    assert outputs == {
+        "game_id": "chrono_quest",
+        "display_name": "Chrono Quest",
+        "region": "asia-northeast1",
+        "github_environment": "chrono_quest",
+        "game_slug": "chrono-quest",
+        "resolved_tag": "1a2b3c4",
+    }
+
+    # 2. Valid enabled tenant with explicit safe image_tag
+    rc, outputs, stderr = _run_validator("chrono_quest", "v1.4.0-rc_2")
+    assert rc == 0, stderr
+    assert outputs["resolved_tag"] == "v1.4.0-rc_2"
+
+    # 3. Disabled tenant in registry must be rejected
+    rc, _, stderr = _run_validator("aether_chronicle", "v1.0.0")
+    assert rc != 0
+    assert "disabled" in stderr.lower()
+
+    # 4. Unregistered tenant must be rejected
+    rc, _, stderr = _run_validator("unknown_game", "v1.0.0")
+    assert rc != 0
+    assert "not registered" in stderr.lower()
+
+    # 5. Shell injection or malformed game_id / image_tag must be rejected
+    for bad_game_id in ("chrono-quest", "../chrono_quest", "chrono_quest;id"):
+        rc, _, _ = _run_validator(bad_game_id, "v1.0.0")
+        assert rc != 0, f"Malformed game_id {bad_game_id!r} should fail validation"
+
+    for bad_tag in ("v1;whoami", "$(id)", "v1 && rm -rf /", "bad tag", ".leadingdot", "a/b"):
+        rc, _, _ = _run_validator("chrono_quest", bad_tag)
+        assert rc != 0, f"Unsafe image_tag {bad_tag!r} should fail validation"

@@ -135,3 +135,51 @@ variable "enable_apis" {
   default     = true
   description = "Whether Terraform should enable required GCP APIs."
 }
+
+variable "enable_cloud_run" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "Whether to provision Cloud Run v2 services, Artifact Registry repository, Secret Manager containers, and deployer IAM bindings."
+
+  validation {
+    condition     = contains([true, false], var.enable_cloud_run)
+    error_message = "enable_cloud_run must be a boolean value."
+  }
+}
+
+variable "cloud_run_image" {
+  type        = string
+  default     = "us-docker.pkg.dev/cloudrun/container/hello"
+  nullable    = false
+  description = "Initial container image URI used when provisioning Cloud Run v2 services (subsequent deployments update images via CI/CD)."
+
+  validation {
+    condition     = length(trimspace(var.cloud_run_image)) > 0
+    error_message = "cloud_run_image must be a non-empty container image URI."
+  }
+}
+
+variable "cloud_run_min_instances" {
+  type        = number
+  default     = 0
+  nullable    = false
+  description = "Minimum instance count for Cloud Run v2 services (defaults to 0 for scale-to-zero)."
+
+  validation {
+    condition     = var.cloud_run_min_instances >= 0
+    error_message = "cloud_run_min_instances must be at least 0."
+  }
+}
+
+variable "cloud_run_max_instances" {
+  type        = number
+  default     = 2
+  nullable    = false
+  description = "Maximum instance count for Cloud Run v2 services (1 to 20)."
+
+  validation {
+    condition     = var.cloud_run_max_instances >= 1 && var.cloud_run_max_instances <= 20
+    error_message = "cloud_run_max_instances must be between 1 and 20."
+  }
+}

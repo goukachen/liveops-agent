@@ -9,6 +9,12 @@ locals {
     "sts.googleapis.com",
   ])
 
+  cloud_run_apis = toset([
+    "run.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "secretmanager.googleapis.com",
+  ])
+
   gcs_bucket_name = (
     var.gcs_bucket_name != null && trimspace(var.gcs_bucket_name) != ""
     ? trimspace(var.gcs_bucket_name)
@@ -430,6 +436,301 @@ resource "google_service_account_iam_member" "dbt_ci_wif_user" {
   count = local.enable_github_wif ? 1 : 0
 
   service_account_id = google_service_account.dbt_ci.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.repository/${local.github_repository}"
+}
+
+# ------------------------------------------------------------------------------
+# Optional Cloud Run Hosting, Artifact Registry & Secret Manager (PR-4B)
+# ------------------------------------------------------------------------------
+resource "google_project_service" "cloud_run_apis" {
+  for_each = var.enable_apis && var.enable_cloud_run ? local.cloud_run_apis : toset([])
+
+  project            = var.project_id
+  service            = each.value
+  disable_on_destroy = false
+}
+
+resource "google_artifact_registry_repository" "liveops_images" {
+  #checkov:skip=CKV_GCP_84:Artifact Registry uses Google-managed encryption keys (matching the project-wide no-CMEK trade-off documented for CKV_GCP_81).
+  count = var.enable_cloud_run ? 1 : 0
+
+  project       = var.project_id
+  location      = var.region
+  repository_id = "${local.game_slug}-liveops"
+  format        = "DOCKER"
+  description   = "Docker container repository for ${var.game_display_name} LiveOps Agent UI and MCP Server."
+
+  labels = {
+    game_id     = var.game_id
+    layer       = "serving"
+    data_domain = "liveops_agent"
+  }
+
+  depends_on = [google_project_service.cloud_run_apis]
+}
+
+# Secret Manager containers only (never create secret_version or embed plaintext secrets in IaC)
+resource "google_secret_manager_secret" "gemini_api_key" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  project   = var.project_id
+  secret_id = "${local.game_slug}-gemini-api-key"
+
+  replication {
+    user_managed {
+      replicas {
+        location = var.region
+      }
+    }
+  }
+
+  labels = {
+    game_id     = var.game_id
+    layer       = "serving"
+    data_domain = "liveops_agent"
+  }
+
+  depends_on = [google_project_service.cloud_run_apis]
+}
+
+resource "google_secret_manager_secret" "deepseek_api_key" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  project   = var.project_id
+  secret_id = "${local.game_slug}-deepseek-api-key"
+
+  replication {
+    user_managed {
+      replicas {
+        location = var.region
+      }
+    }
+  }
+
+  labels = {
+    game_id     = var.game_id
+    layer       = "serving"
+    data_domain = "liveops_agent"
+  }
+
+  depends_on = [google_project_service.cloud_run_apis]
+}
+
+resource "google_secret_manager_secret_iam_member" "ai_agent_gemini_secret_accessor" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.gemini_api_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.ai_agent_reader.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "ai_agent_deepseek_secret_accessor" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.deepseek_api_key[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.ai_agent_reader.email}"
+}
+
+resource "google_cloud_run_v2_service" "mcp_server" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  name                = "liveops-mcp-server"
+  location            = var.region
+  project             = var.project_id
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  deletion_protection = false
+
+  template {
+    service_account = google_service_account.ai_agent_reader.email
+
+    scaling {
+      min_instance_count = var.cloud_run_min_instances
+      max_instance_count = var.cloud_run_max_instances
+    }
+
+    containers {
+      image   = var.cloud_run_image
+      command = ["python", "-m", "mcp_server"]
+      args    = ["--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8090"]
+
+      ports {
+        container_port = 8090
+      }
+
+      env {
+        name  = "GAME_ID"
+        value = var.game_id
+      }
+
+      env {
+        name  = "GCP_PROJECT_ID"
+        value = var.project_id
+      }
+
+      env {
+        name  = "BQ_LOCATION"
+        value = var.region
+      }
+    }
+  }
+
+  labels = {
+    game_id     = var.game_id
+    layer       = "serving"
+    data_domain = "liveops_agent"
+  }
+
+  depends_on = [google_project_service.cloud_run_apis]
+}
+
+resource "google_cloud_run_v2_service_iam_member" "ai_agent_mcp_invoker" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  project  = var.project_id
+  location = google_cloud_run_v2_service.mcp_server[0].location
+  name     = google_cloud_run_v2_service.mcp_server[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.ai_agent_reader.email}"
+}
+
+resource "google_cloud_run_v2_service" "agent_ui" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  name     = "liveops-agent-ui"
+  location = var.region
+  project  = var.project_id
+  # Accessed via IAM-authenticated `gcloud run services proxy` tunnel; invoker IAM remains strictly enforced (no public unauthenticated bindings).
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = false
+
+  template {
+    service_account = google_service_account.ai_agent_reader.email
+
+    scaling {
+      min_instance_count = var.cloud_run_min_instances
+      max_instance_count = var.cloud_run_max_instances
+    }
+
+    containers {
+      image = var.cloud_run_image
+
+      ports {
+        container_port = 8080
+      }
+
+      env {
+        name  = "GAME_ID"
+        value = var.game_id
+      }
+
+      env {
+        name  = "GCP_PROJECT_ID"
+        value = var.project_id
+      }
+
+      env {
+        name  = "BQ_LOCATION"
+        value = var.region
+      }
+
+      env {
+        name  = "TOOL_BACKEND"
+        value = "mcp"
+      }
+
+      env {
+        name  = "MCP_SERVER_URL"
+        value = "${google_cloud_run_v2_service.mcp_server[0].uri}/mcp"
+      }
+
+      env {
+        name  = "AI_WORKSPACE_BUCKET"
+        value = google_storage_bucket.ai_workspace.name
+      }
+
+      env {
+        name = "GEMINI_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.gemini_api_key[0].secret_id
+            version = "latest"
+          }
+        }
+      }
+
+      env {
+        name = "DEEPSEEK_API_KEY"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.deepseek_api_key[0].secret_id
+            version = "latest"
+          }
+        }
+      }
+    }
+  }
+
+  labels = {
+    game_id     = var.game_id
+    layer       = "serving"
+    data_domain = "liveops_agent"
+  }
+
+  depends_on = [
+    google_project_service.cloud_run_apis,
+    google_secret_manager_secret_iam_member.ai_agent_gemini_secret_accessor,
+    google_secret_manager_secret_iam_member.ai_agent_deepseek_secret_accessor,
+  ]
+}
+
+resource "google_service_account" "cloud_run_deployer" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  account_id   = "cloud-run-deployer"
+  project      = var.project_id
+  display_name = "${var.game_display_name} Cloud Run Deployer"
+  description  = "Least-privilege service account for CI/CD Docker pushes and Cloud Run service updates (${var.game_display_name})."
+
+  depends_on = [
+    google_project_service.required_apis,
+    google_project_service.cloud_run_apis,
+  ]
+}
+
+resource "google_artifact_registry_repository_iam_member" "cloud_run_deployer_ar_writer" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  project    = var.project_id
+  location   = google_artifact_registry_repository.liveops_images[0].location
+  repository = google_artifact_registry_repository.liveops_images[0].name
+  role       = "roles/artifactregistry.writer"
+  member     = "serviceAccount:${google_service_account.cloud_run_deployer[0].email}"
+}
+
+resource "google_project_iam_member" "cloud_run_deployer_run_developer" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  project = var.project_id
+  role    = "roles/run.developer"
+  member  = "serviceAccount:${google_service_account.cloud_run_deployer[0].email}"
+}
+
+resource "google_service_account_iam_member" "cloud_run_deployer_act_as_reader" {
+  count = var.enable_cloud_run ? 1 : 0
+
+  service_account_id = google_service_account.ai_agent_reader.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.cloud_run_deployer[0].email}"
+}
+
+resource "google_service_account_iam_member" "cloud_run_deployer_wif_user" {
+  count = var.enable_cloud_run && local.enable_github_wif ? 1 : 0
+
+  service_account_id = google_service_account.cloud_run_deployer[0].name
   role               = "roles/iam.workloadIdentityUser"
   member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.repository/${local.github_repository}"
 }

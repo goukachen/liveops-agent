@@ -1,0 +1,176 @@
+name: Deploy Cloud Run (Manual OIDC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_id:
+        description: "Target enabled game_id from games/registry.yaml (e.g., chrono_quest)"
+        required: true
+        default: "chrono_quest"
+        type: string
+      image_tag:
+        description: "Optional Docker image tag (defaults to short commit SHA when empty)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-tenant:
+    name: Resolve & Validate Tenant
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      game_id: ${{ steps.validate.outputs.game_id }}
+      display_name: ${{ steps.validate.outputs.display_name }}
+      region: ${{ steps.validate.outputs.region }}
+      github_environment: ${{ steps.validate.outputs.github_environment }}
+      game_slug: ${{ steps.validate.outputs.game_slug }}
+      resolved_tag: ${{ steps.validate.outputs.resolved_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install pipeline dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      - name: Validate game_id, registry entry, and image_tag
+        id: validate
+        env:
+          INPUT_GAME_ID: ${{ inputs.game_id }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          uv run --no-sync python - << 'EOF'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+          import yaml
+
+          game_id = os.environ.get("INPUT_GAME_ID", "").strip()
+          if not re.fullmatch(r"^[a-z][a-z0-9_]*$", game_id):
+              print(f"Error: Invalid game_id '{game_id}'. Must match ^[a-z][a-z0-9_]*$.", file=sys.stderr)
+              sys.exit(1)
+
+          registry = yaml.safe_load(Path("games/registry.yaml").read_text(encoding="utf-8")) or {}
+          games = registry.get("games", [])
+          matched = next((entry for entry in games if entry.get("game_id") == game_id), None)
+          if matched is None:
+              print(f"Error: game_id '{game_id}' is not registered in games/registry.yaml.", file=sys.stderr)
+              sys.exit(1)
+          if matched.get("enabled") is not True:
+              print(f"Error: game_id '{game_id}' is disabled in games/registry.yaml (enabled != true).", file=sys.stderr)
+              sys.exit(1)
+
+          region = str(matched.get("region") or "").strip()
+          if region != "asia-northeast1":
+              print(f"Error: Unsupported region '{region}' for '{game_id}'. Expected asia-northeast1.", file=sys.stderr)
+              sys.exit(1)
+
+          display_name = str(matched.get("display_name") or game_id).strip()
+          if any(ch in display_name for ch in ("\r", "\n")):
+              print("Error: display_name contains invalid newline characters.", file=sys.stderr)
+              sys.exit(1)
+
+          github_environment = str(matched.get("github_environment") or game_id).strip()
+          if not re.fullmatch(r"^[a-z][a-z0-9_-]*$", github_environment):
+              print(f"Error: Invalid github_environment '{github_environment}'.", file=sys.stderr)
+              sys.exit(1)
+
+          raw_tag = os.environ.get("INPUT_IMAGE_TAG", "").strip()
+          if raw_tag:
+              if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", raw_tag):
+                  print(f"Error: Invalid image_tag '{raw_tag}'. Must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$.", file=sys.stderr)
+                  sys.exit(1)
+              resolved_tag = raw_tag
+          else:
+              github_sha = os.environ.get("GITHUB_SHA", "").strip()
+              if not re.fullmatch(r"^[0-9a-fA-F]{7,40}$", github_sha):
+                  print(f"Error: Invalid GITHUB_SHA '{github_sha}' for fallback image tag.", file=sys.stderr)
+                  sys.exit(1)
+              resolved_tag = github_sha[:7]
+
+          game_slug = game_id.replace("_", "-")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"game_id={game_id}\n")
+              fh.write(f"display_name={display_name}\n")
+              fh.write(f"region={region}\n")
+              fh.write(f"github_environment={github_environment}\n")
+              fh.write(f"game_slug={game_slug}\n")
+              fh.write(f"resolved_tag={resolved_tag}\n")
+          EOF
+
+  deploy-cloud-run:
+    name: Build & Deploy Cloud Run (${{ needs.resolve-tenant.outputs.display_name }})
+    needs: resolve-tenant
+    runs-on: ubuntu-latest
+    environment: ${{ needs.resolve-tenant.outputs.github_environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Cloud Run Deployer SA)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push container image to Artifact Registry
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_SLUG: ${{ needs.resolve-tenant.outputs.game_slug }}
+          REGION: ${{ needs.resolve-tenant.outputs.region }}
+          IMAGE_TAG: ${{ needs.resolve-tenant.outputs.resolved_tag }}
+        run: |
+          if [ -z "${GCP_PROJECT_ID:-}" ]; then
+            echo "Error: GCP_PROJECT_ID secret is not set." >&2
+            exit 1
+          fi
+          if [ "${REGION:-}" != "asia-northeast1" ]; then
+            echo "Error: Deployment region must be asia-northeast1, got '${REGION:-}'." >&2
+            exit 1
+          fi
+          IMAGE_URI="asia-northeast1-docker.pkg.dev/${GCP_PROJECT_ID}/${GAME_SLUG}-liveops/liveops-agent:${IMAGE_TAG}"
+          gcloud auth configure-docker asia-northeast1-docker.pkg.dev --quiet
+          docker build -t "${IMAGE_URI}" .
+          docker push "${IMAGE_URI}"
+
+      - name: Update Cloud Run services (IAM-authenticated)
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_SLUG: ${{ needs.resolve-tenant.outputs.game_slug }}
+          IMAGE_TAG: ${{ needs.resolve-tenant.outputs.resolved_tag }}
+        run: |
+          if [ -z "${GCP_PROJECT_ID:-}" ]; then
+            echo "Error: GCP_PROJECT_ID secret is not set." >&2
+            exit 1
+          fi
+          IMAGE_URI="asia-northeast1-docker.pkg.dev/${GCP_PROJECT_ID}/${GAME_SLUG}-liveops/liveops-agent:${IMAGE_TAG}"
+
+          gcloud run services update liveops-mcp-server \
+            --project "${GCP_PROJECT_ID}" \
+            --region asia-northeast1 \
+            --image "${IMAGE_URI}" \
+            --quiet
+
+          gcloud run services update liveops-agent-ui \
+            --project "${GCP_PROJECT_ID}" \
+            --region asia-northeast1 \
+            --image "${IMAGE_URI}" \
+            --quiet

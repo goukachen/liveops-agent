@@ -57,3 +57,23 @@ output "wif_provider_name" {
   description = "Full resource name of the GitHub Actions OIDC Workload Identity Provider when enabled."
   value       = module.game_project.wif_provider_name
 }
+
+output "artifact_registry_url" {
+  description = "Docker repository URL in Artifact Registry for Cloud Run images when Cloud Run is enabled."
+  value       = module.game_project.artifact_registry_url
+}
+
+output "mcp_server_url" {
+  description = "Service URI of the internal-only liveops-mcp-server Cloud Run v2 service when Cloud Run is enabled."
+  value       = module.game_project.mcp_server_url
+}
+
+output "agent_ui_url" {
+  description = "Service URI of the IAM-authenticated liveops-agent-ui Cloud Run v2 service when Cloud Run is enabled."
+  value       = module.game_project.agent_ui_url
+}
+
+output "cloud_run_deployer_service_account_email" {
+  description = "Email of the least-privilege cloud-run-deployer service account when Cloud Run is enabled."
+  value       = module.game_project.cloud_run_deployer_service_account_email
+}
