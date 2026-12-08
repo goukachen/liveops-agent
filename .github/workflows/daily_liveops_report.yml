@@ -107,41 +107,49 @@ jobs:
       - name: Run dbt market models
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ matrix.game_id }}
         run: |
           uv run --no-sync dbt run \
             --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
             --target prod \
-            --select +fct_jp_appstore_daily_ranking
+            --select +fct_jp_appstore_daily_ranking \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
 
       - name: Test dbt market models
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ matrix.game_id }}
         run: |
           uv run --no-sync dbt test \
             --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
             --target prod \
-            --select fct_jp_appstore_daily_ranking
+            --select fct_jp_appstore_daily_ranking \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
 
       - name: Run dbt snapshots
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ matrix.game_id }}
         run: |
           uv run --no-sync dbt snapshot \
             --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
-            --target prod
+            --target prod \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
 
       - name: Compile dbt project and upload prod manifest
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ matrix.game_id }}
           GAME_SLUG: ${{ matrix.game_slug }}
         run: |
           uv run --no-sync dbt compile \
             --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
-            --target prod
+            --target prod \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
           gcloud storage cp \
             dbt_project/target/manifest.json \
             "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"

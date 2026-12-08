@@ -119,6 +119,7 @@ jobs:
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           DBT_PR_NUMBER: ${{ github.event.pull_request.number || github.run_number }}
+          GAME_ID: ${{ matrix.game_id }}
         run: |
           uv run --no-sync dbt build \
             --profiles-dir dbt_project/profiles \
@@ -127,19 +128,22 @@ jobs:
             --select state:modified+ \
             --defer \
             --state "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts" \
-            --exclude tag:raw_mock_seed
+            --exclude tag:raw_mock_seed \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
 
       - name: Run dbt CI full build fallback (no prod manifest)
         if: steps.fetch_manifest.outputs.has_manifest != 'true'
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           DBT_PR_NUMBER: ${{ github.event.pull_request.number || github.run_number }}
+          GAME_ID: ${{ matrix.game_id }}
         run: |
           uv run --no-sync dbt build \
             --profiles-dir dbt_project/profiles \
             --project-dir dbt_project \
             --target ci \
-            --exclude tag:raw_mock_seed
+            --exclude tag:raw_mock_seed \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
 
   llm-sql-review:
     name: LLM SQL Governance Review

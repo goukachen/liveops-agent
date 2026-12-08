@@ -1,0 +1,28 @@
+# Non-sensitive business configuration for Aether Chronicle (aether_chronicle).
+# Strictly exclude cloud platform identifiers, tokens, or player PII.
+
+game_id: aether_chronicle
+display_name: "Aether Chronicle"
+base_currency: JPY
+timezone: Asia/Tokyo
+
+focus_stages:
+  - RAID_03
+  - RAID_05
+  - ABYSS_07
+
+alert_thresholds:
+  dau_drop_pct: 12.0
+  revenue_drop_pct: 18.0
+  churn_critical_probability: 0.70
+  stage_fail_rate_warn: 0.45
+
+appstore_watchlist_keywords:
+  - "Aether Chronicle"
+  - "アクションRPG"
+  - "原神"
+  - "鳴潮"
+  - "崩壊：スターレイル"
+  - "ゼンレスゾーンゼロ"
+
+knowledge_base_dir: knowledge_base

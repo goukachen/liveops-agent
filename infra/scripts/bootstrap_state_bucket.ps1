@@ -6,10 +6,16 @@
     Creates <project_id>-tfstate (or a custom bucket name) with Uniform Bucket-Level Access,
     Public Access Prevention (enforced), 7-day soft delete, and object versioning enabled.
     Reads GCP_PROJECT_ID from -ProjectId parameter or $env:GCP_PROJECT_ID (never hardcoded).
+    Reads GAME_ID from -GameId parameter or $env:GAME_ID (defaults to "chrono_quest").
 
 .EXAMPLE
     $env:GCP_PROJECT_ID = "my-game-gcp-project"
     .\infra\scripts\bootstrap_state_bucket.ps1
+    # Example:
+    #   terraform -chdir=infra/terraform/games/chrono_quest init -backend-config="bucket=my-game-gcp-project-tfstate" -backend-config="prefix=terraform/state"
+
+.EXAMPLE
+    .\infra\scripts\bootstrap_state_bucket.ps1 -ProjectId "my-game-gcp-project" -GameId "aether_chronicle"
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +23,10 @@ param(
     [string]$ProjectId = $env:GCP_PROJECT_ID,
 
     [Parameter(Mandatory = $false)]
-    [string]$BucketName = ""
+    [string]$BucketName = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$GameId = $env:GAME_ID
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,6 +42,17 @@ if ([string]::IsNullOrWhiteSpace($BucketName)) {
     $BucketName = "$ProjectId-tfstate"
 } else {
     $BucketName = $BucketName.Trim()
+}
+
+if ([string]::IsNullOrWhiteSpace($GameId)) {
+    $GameId = "chrono_quest"
+} else {
+    $GameId = $GameId.Trim()
+}
+
+if ($GameId -cnotmatch '^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$') {
+    Write-Error "Invalid GameId '$GameId'. Must be lowercase snake_case (e.g., chrono_quest, aether_chronicle)."
+    exit 1
 }
 
 if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
@@ -73,6 +93,6 @@ if ($bucketExists) {
 
 Write-Host ""
 Write-Host "Next step - initialize Terraform backend:"
-Write-Host "  terraform -chdir=infra/terraform/games/chrono_quest init ``"
+Write-Host "  terraform -chdir=infra/terraform/games/$GameId init ``"
 Write-Host "    -backend-config=`"bucket=$BucketName`" ``"
 Write-Host "    -backend-config=`"prefix=terraform/state`""

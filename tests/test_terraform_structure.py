@@ -11,6 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TERRAFORM_ROOT = PROJECT_ROOT / "infra" / "terraform"
 GAME_PROJECT_MODULE_DIR = TERRAFORM_ROOT / "modules" / "game_project"
 CHRONO_QUEST_ROOT_DIR = TERRAFORM_ROOT / "games" / "chrono_quest"
+AETHER_CHRONO_ROOT_DIR = TERRAFORM_ROOT / "games" / "aether_chronicle"
 INFRA_SCRIPTS_DIR = PROJECT_ROOT / "infra" / "scripts"
 
 CREDENTIAL_SIGNATURES = (
@@ -187,3 +188,67 @@ def test_ci_workflow_tflint_uses_cache_and_github_token() -> None:
     init_steps = [s for s in steps if s.get("name") == "Initialize TFLint plugins"]
     assert len(init_steps) == 1
     assert init_steps[0]["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+
+
+def test_aether_chronicle_root_files_exist_and_reuse_module() -> None:
+    """Ensure aether_chronicle root directory reuses game_project module cleanly."""
+    required = (
+        "backend.tf",
+        "versions.tf",
+        "variables.tf",
+        "main.tf",
+        "outputs.tf",
+        "terraform.tfvars.example",
+    )
+    for filename in required:
+        assert (AETHER_CHRONO_ROOT_DIR / filename).is_file(), (
+            f"Missing root file: infra/terraform/games/aether_chronicle/{filename}"
+        )
+
+    backend_tf = _read(AETHER_CHRONO_ROOT_DIR / "backend.tf")
+    assert re.search(r'backend\s+"gcs"\s*\{\s*\}', backend_tf)
+    assert "terraform -chdir=infra/terraform/games/aether_chronicle init" in backend_tf
+
+    versions_tf = _read(AETHER_CHRONO_ROOT_DIR / "versions.tf")
+    assert 'game_id    = "aether_chronicle"' in versions_tf
+    assert "chrono_quest" not in versions_tf
+
+    main_tf = _read(AETHER_CHRONO_ROOT_DIR / "main.tf")
+    assert 'source = "../../modules/game_project"' in main_tf
+    assert 'game_id                                 = "aether_chronicle"' in main_tf
+    assert 'game_display_name                       = "Aether Chronicle"' in main_tf
+    assert 'region                                  = "asia-northeast1"' in main_tf
+
+    tfvars_example = _read(AETHER_CHRONO_ROOT_DIR / "terraform.tfvars.example")
+    assert "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>" in tfvars_example
+
+
+def test_bootstrap_state_bucket_scripts_support_game_id() -> None:
+    """Verify both bootstrap scripts accept GameId/GAME_ID with snake_case validation."""
+    ps1_content = _read(INFRA_SCRIPTS_DIR / "bootstrap_state_bucket.ps1")
+    assert "[string]$GameId = $env:GAME_ID" in ps1_content
+    assert "chrono_quest" in ps1_content
+    assert "-cnotmatch '^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$'" in ps1_content
+    assert "terraform -chdir=infra/terraform/games/$GameId init" in ps1_content
+
+    sh_content = _read(INFRA_SCRIPTS_DIR / "bootstrap_state_bucket.sh")
+    assert "--game-id)" in sh_content
+    assert 'GAME_ID="${GAME_ID:-}"' in sh_content
+    assert 'GAME_ID="chrono_quest"' in sh_content
+    assert "^[a-z][a-z0-9]*(_[a-z0-9]+)*$" in sh_content
+    assert "terraform -chdir=infra/terraform/games/${GAME_ID} init" in sh_content
+
+
+def test_ci_workflow_validates_all_game_terraform_roots() -> None:
+    """Verify ci_lint_and_unit.yml loops over all infra/terraform/games/*/ roots."""
+    workflow_path = PROJECT_ROOT / ".github" / "workflows" / "ci_lint_and_unit.yml"
+    workflow = yaml.safe_load(_read(workflow_path))
+    steps = workflow["jobs"]["terraform-static-check"]["steps"]
+
+    validate_steps = [
+        s for s in steps if "terraform init & validate" in str(s.get("name", "")).lower()
+    ]
+    tflint_steps = [s for s in steps if "run tflint" in str(s.get("name", "")).lower()]
+
+    assert any("infra/terraform/games/*/" in str(s.get("run", "")) for s in validate_steps)
+    assert any("infra/terraform/games/*/" in str(s.get("run", "")) for s in tflint_steps)

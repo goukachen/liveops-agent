@@ -116,6 +116,14 @@ def test_dim_games_seed_matches_registry_and_has_no_sensitive_data() -> None:
     assert chrono["base_currency"] == "JPY"
     assert chrono["timezone"] == "Asia/Tokyo"
 
+    aether = rows_by_id["aether_chronicle"]
+    assert aether["display_name"] == "Aether Chronicle"
+    assert aether["region"] == "asia-northeast1"
+    assert aether["enabled"] == "false"
+    assert aether["github_environment"] == "aether_chronicle"
+    assert aether["base_currency"] == "JPY"
+    assert aether["timezone"] == "Asia/Tokyo"
+
 
 def test_dim_fx_rates_seed_coverage_positivity_and_uniqueness() -> None:
     """dim_fx_rates_seed.csv must cover JPY/USD/KRW/TWD, positive rates, JPY=1, unique keys."""
