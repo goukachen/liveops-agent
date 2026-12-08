@@ -197,6 +197,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LLM_PROVIDER: ${{ secrets.LLM_PROVIDER || 'gemini' }}
           MARKET_INGEST_STATUS: ${{ needs.ingest-and-transform-market.result }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          ALERT_CHANNEL: ${{ vars.ALERT_CHANNEL || 'slack' }}
         run: uv run --no-sync python ai_demo/daily_report_agent.py
 
       - name: Upload Daily Report Artifact
