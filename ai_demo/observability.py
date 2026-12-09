@@ -1,0 +1,461 @@
+"""Structured per-tenant telemetry storage and FinOps observability helpers."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import math
+import re
+import sys
+import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+if __package__:
+    from .memory_store import WorkspaceStore
+    from .security_guardrails import mask_pii_data
+else:
+    _MODULE_DIR = Path(__file__).resolve().parent
+    if str(_MODULE_DIR) not in sys.path:
+        sys.path.insert(0, str(_MODULE_DIR))
+    from memory_store import WorkspaceStore
+    from security_guardrails import mask_pii_data
+
+DEFAULT_MAX_TELEMETRY_ENTRIES = 500
+_BYTES_PER_MB = 1024 * 1024
+_SAFE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def _validate_game_id(game_id: str) -> str:
+    """Validate tenant game_id strictly to prevent path traversal or unsafe object keys."""
+    if not isinstance(game_id, str):
+        raise ValueError(f"Invalid game_id: expected str, got {type(game_id).__name__}.")
+    if not _SAFE_GAME_ID_RE.fullmatch(game_id):
+        raise ValueError(f"Invalid game_id {game_id!r}: must match ^[a-z][a-z0-9_]*$.")
+    return game_id
+
+
+def _mask_text(value: Any) -> str:
+    """Convert any value to stripped text and apply mask_pii_data()."""
+    raw = "" if value is None else str(value).strip()
+    masked, _ = mask_pii_data(raw)
+    return masked
+
+
+def _coerce_non_negative_int(value: Any, *, field_name: str, strict: bool = False) -> int:
+    """Normalize an integer value to >= 0, rejecting invalid types when strict=True."""
+    if isinstance(value, bool):
+        if strict:
+            raise ValueError(f"Invalid integer for {field_name}: bool is not allowed.")
+        return 0
+    if value is None:
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Invalid integer for {field_name}: {value!r}.") from exc
+        return 0
+    return max(0, parsed)
+
+
+def _coerce_non_negative_float(value: Any, *, field_name: str, strict: bool = False) -> float:
+    """Normalize a finite float value to >= 0.0, rejecting invalid values when strict=True."""
+    if isinstance(value, bool):
+        if strict:
+            raise ValueError(f"Invalid float for {field_name}: bool is not allowed.")
+        return 0.0
+    if value is None:
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Invalid float for {field_name}: {value!r}.") from exc
+        return 0.0
+    if not math.isfinite(parsed):
+        if strict:
+            raise ValueError(f"Non-finite float for {field_name}: {value!r}.")
+        return 0.0
+    return max(0.0, parsed)
+
+
+def _parse_bool(value: Any) -> bool:
+    """Parse boolean telemetry flags safely."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes"}:
+            return True
+        if lowered in {"false", "0", "no", ""}:
+            return False
+    raise ValueError(f"Invalid boolean telemetry value: {value!r}.")
+
+
+def _parse_utc_timestamp(timestamp_utc: str) -> datetime.datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, or None if invalid."""
+    raw = str(timestamp_utc or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=datetime.UTC)
+    return parsed.astimezone(datetime.UTC)
+
+
+@dataclass(frozen=True)
+class AgentRunTelemetry:
+    """Immutable per-run telemetry payload for ReAct and Fast Mode agent executions."""
+
+    timestamp_utc: str
+    game_id: str
+    tool_backend: str
+    model_used: str
+    fallback_triggered: bool
+    tool_calls_count: int
+    bytes_billed_total: int
+    elapsed_seconds: float
+    security_violations: int = 0
+    masked_pii_count: int = 0
+
+    def to_sanitized_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary with all string fields PII-masked and numeric >= 0."""
+        return {
+            "timestamp_utc": _mask_text(self.timestamp_utc),
+            "game_id": _mask_text(self.game_id),
+            "tool_backend": _mask_text(self.tool_backend),
+            "model_used": _mask_text(self.model_used),
+            "fallback_triggered": bool(self.fallback_triggered),
+            "tool_calls_count": _coerce_non_negative_int(
+                self.tool_calls_count,
+                field_name="tool_calls_count",
+            ),
+            "bytes_billed_total": _coerce_non_negative_int(
+                self.bytes_billed_total,
+                field_name="bytes_billed_total",
+            ),
+            "elapsed_seconds": _coerce_non_negative_float(
+                self.elapsed_seconds,
+                field_name="elapsed_seconds",
+            ),
+            "security_violations": _coerce_non_negative_int(
+                self.security_violations,
+                field_name="security_violations",
+            ),
+            "masked_pii_count": _coerce_non_negative_int(
+                self.masked_pii_count,
+                field_name="masked_pii_count",
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AgentRunTelemetry:
+        """Construct a sanitized AgentRunTelemetry instance from a mapping."""
+        if not isinstance(data, Mapping):
+            raise ValueError(f"Telemetry record must be a mapping, got {type(data).__name__}.")
+
+        raw_ts = data.get("timestamp_utc")
+        raw_game_id = data.get("game_id")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            raise ValueError("Telemetry record is missing a valid non-empty 'timestamp_utc'.")
+        if not isinstance(raw_game_id, str) or not raw_game_id.strip():
+            raise ValueError("Telemetry record is missing a valid non-empty 'game_id'.")
+
+        return cls(
+            timestamp_utc=_mask_text(raw_ts),
+            game_id=_mask_text(raw_game_id),
+            tool_backend=_mask_text(data.get("tool_backend") or "local"),
+            model_used=_mask_text(data.get("model_used") or "unknown"),
+            fallback_triggered=_parse_bool(data.get("fallback_triggered", False)),
+            tool_calls_count=_coerce_non_negative_int(
+                data.get("tool_calls_count", 0),
+                field_name="tool_calls_count",
+                strict=True,
+            ),
+            bytes_billed_total=_coerce_non_negative_int(
+                data.get("bytes_billed_total", 0),
+                field_name="bytes_billed_total",
+                strict=True,
+            ),
+            elapsed_seconds=_coerce_non_negative_float(
+                data.get("elapsed_seconds", 0.0),
+                field_name="elapsed_seconds",
+                strict=True,
+            ),
+            security_violations=_coerce_non_negative_int(
+                data.get("security_violations", 0),
+                field_name="security_violations",
+                strict=True,
+            ),
+            masked_pii_count=_coerce_non_negative_int(
+                data.get("masked_pii_count", 0),
+                field_name="masked_pii_count",
+                strict=True,
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class ObservabilitySummary:
+    """Aggregated FinOps and operational health metrics across telemetry runs."""
+
+    total_runs: int
+    avg_elapsed_seconds: float
+    total_bytes_billed: int
+    total_bytes_billed_mb: float
+    fallback_count: int
+    fallback_rate: float
+    total_tool_calls: int
+    total_security_violations: int
+    total_masked_pii_count: int
+
+
+class TelemetryStore:
+    """Thread-safe, tenant-isolated JSONL telemetry store backed by WorkspaceStore."""
+
+    def __init__(
+        self,
+        workspace_store: WorkspaceStore | None = None,
+        local_dir: Path | None = None,
+        max_entries: int = DEFAULT_MAX_TELEMETRY_ENTRIES,
+    ) -> None:
+        if workspace_store is not None and local_dir is not None:
+            raise ValueError("Specify either workspace_store or local_dir, not both.")
+        if isinstance(max_entries, bool) or int(max_entries) < 1:
+            raise ValueError(f"max_entries must be a positive integer, got {max_entries!r}.")
+
+        if workspace_store is not None:
+            self._workspace_store = workspace_store
+        elif local_dir is not None:
+            self._workspace_store = WorkspaceStore(bucket_name="", local_dir=Path(local_dir))
+        else:
+            self._workspace_store = WorkspaceStore()
+
+        self._max_entries = int(max_entries)
+        self._lock = threading.Lock()
+
+    @property
+    def backend_name(self) -> str:
+        """Return underlying storage backend name ('gcs' or 'local')."""
+        return str(self._workspace_store.backend_name)
+
+    @staticmethod
+    def telemetry_relpath(game_id: str) -> str:
+        """Return validated per-tenant relative JSONL path under observability/."""
+        safe_game_id = _validate_game_id(game_id)
+        return f"observability/{safe_game_id}/agent_runs.jsonl"
+
+    def record(self, entry: AgentRunTelemetry) -> dict[str, Any]:
+        """Mask PII, validate tenant path, append JSONL line, and retain at most max_entries."""
+        if not isinstance(entry, AgentRunTelemetry):
+            raise TypeError(
+                f"entry must be an AgentRunTelemetry instance, got {type(entry).__name__}."
+            )
+
+        safe_game_id = _validate_game_id(entry.game_id)
+        rel_path = f"observability/{safe_game_id}/agent_runs.jsonl"
+
+        sanitized = entry.to_sanitized_dict()
+        sanitized["game_id"] = safe_game_id
+
+        raw_line = json.dumps(sanitized, ensure_ascii=False)
+        safe_line, _ = mask_pii_data(raw_line)
+        persisted_dict = json.loads(safe_line)
+
+        with self._lock:
+            existing_text = self._workspace_store._read_text(rel_path)
+            lines = [line for line in (existing_text or "").splitlines() if line.strip()]
+            lines.append(safe_line)
+            if len(lines) > self._max_entries:
+                lines = lines[-self._max_entries :]
+            self._workspace_store._write_text(rel_path, "\n".join(lines) + "\n")
+
+        return persisted_dict
+
+    def load_recent(
+        self,
+        game_id: str,
+        limit: int = 50,
+        since_hours: float | None = None,
+    ) -> list[AgentRunTelemetry]:
+        """Load up to `limit` valid telemetry entries ordered newest-first.
+
+        Ordering convention: reverse chronological by `timestamp_utc` (newest entry at index 0),
+        breaking timestamp ties by reverse JSONL file order. Corrupted or non-conforming lines
+        are skipped silently. When `since_hours` is provided, only entries with parseable UTC
+        timestamps at or after `now - timedelta(hours=since_hours)` are returned.
+        """
+        rel_path = self.telemetry_relpath(game_id)
+        resolved_limit = max(0, int(limit))
+        if resolved_limit == 0:
+            return []
+
+        cutoff_utc: datetime.datetime | None = None
+        if since_hours is not None:
+            if isinstance(since_hours, bool):
+                raise ValueError("since_hours must be a finite non-negative number.")
+            hours_val = float(since_hours)
+            if not math.isfinite(hours_val) or hours_val < 0.0:
+                raise ValueError(f"since_hours must be finite and >= 0, got {since_hours!r}.")
+            cutoff_utc = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=hours_val)
+
+        with self._lock:
+            raw_text = self._workspace_store._read_text(rel_path)
+
+        if not raw_text:
+            return []
+
+        min_utc = datetime.datetime.min.replace(tzinfo=datetime.UTC)
+        parsed_entries: list[tuple[datetime.datetime, int, AgentRunTelemetry]] = []
+
+        for line_idx, raw_line in enumerate(raw_text.splitlines()):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                decoded = json.loads(stripped)
+                entry = AgentRunTelemetry.from_dict(decoded)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
+
+            ts_utc = _parse_utc_timestamp(entry.timestamp_utc)
+            if cutoff_utc is not None:
+                if ts_utc is None or ts_utc < cutoff_utc:
+                    continue
+
+            sort_ts = ts_utc if ts_utc is not None else min_utc
+            parsed_entries.append((sort_ts, line_idx, entry))
+
+        parsed_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in parsed_entries[:resolved_limit]]
+
+
+def summarize_telemetry(entries: Sequence[AgentRunTelemetry]) -> ObservabilitySummary:
+    """Aggregate run count, latency, billing MB, fallback rate, and security counts."""
+    if not entries:
+        return ObservabilitySummary(
+            total_runs=0,
+            avg_elapsed_seconds=0.0,
+            total_bytes_billed=0,
+            total_bytes_billed_mb=0.0,
+            fallback_count=0,
+            fallback_rate=0.0,
+            total_tool_calls=0,
+            total_security_violations=0,
+            total_masked_pii_count=0,
+        )
+
+    total_runs = len(entries)
+    total_elapsed = 0.0
+    total_bytes_billed = 0
+    fallback_count = 0
+    total_tool_calls = 0
+    total_security_violations = 0
+    total_masked_pii_count = 0
+
+    for entry in entries:
+        total_elapsed += _coerce_non_negative_float(
+            entry.elapsed_seconds,
+            field_name="elapsed_seconds",
+        )
+        total_bytes_billed += _coerce_non_negative_int(
+            entry.bytes_billed_total,
+            field_name="bytes_billed_total",
+        )
+        if entry.fallback_triggered:
+            fallback_count += 1
+        total_tool_calls += _coerce_non_negative_int(
+            entry.tool_calls_count,
+            field_name="tool_calls_count",
+        )
+        total_security_violations += _coerce_non_negative_int(
+            entry.security_violations,
+            field_name="security_violations",
+        )
+        total_masked_pii_count += _coerce_non_negative_int(
+            entry.masked_pii_count,
+            field_name="masked_pii_count",
+        )
+
+    return ObservabilitySummary(
+        total_runs=total_runs,
+        avg_elapsed_seconds=total_elapsed / total_runs,
+        total_bytes_billed=total_bytes_billed,
+        total_bytes_billed_mb=total_bytes_billed / _BYTES_PER_MB,
+        fallback_count=fallback_count,
+        fallback_rate=fallback_count / total_runs,
+        total_tool_calls=total_tool_calls,
+        total_security_violations=total_security_violations,
+        total_masked_pii_count=total_masked_pii_count,
+    )
+
+
+def build_telemetry_from_react_result(
+    result: Mapping[str, Any],
+    *,
+    game_id: str,
+    security_violations: int = 0,
+    masked_pii_count: int = 0,
+) -> AgentRunTelemetry:
+    """Build a sanitized AgentRunTelemetry from a run_react_agent() result mapping."""
+    if not isinstance(result, Mapping):
+        raise ValueError(f"result must be a mapping, got {type(result).__name__}.")
+
+    raw_ts = str(result.get("timestamp_utc") or "").strip()
+    timestamp_utc = (
+        _mask_text(raw_ts) if raw_ts else datetime.datetime.now(datetime.UTC).isoformat()
+    )
+
+    raw_trace = result.get("tool_trace")
+    if "tool_calls_count" in result and result.get("tool_calls_count") is not None:
+        tool_calls_count = _coerce_non_negative_int(
+            result.get("tool_calls_count"),
+            field_name="tool_calls_count",
+        )
+    elif isinstance(raw_trace, Sequence) and not isinstance(raw_trace, (str, bytes, bytearray)):
+        tool_calls_count = len(raw_trace)
+    else:
+        tool_calls_count = 0
+
+    return AgentRunTelemetry(
+        timestamp_utc=timestamp_utc,
+        game_id=_mask_text(game_id),
+        tool_backend=_mask_text(result.get("tool_backend") or "local"),
+        model_used=_mask_text(result.get("model_used") or "unknown"),
+        fallback_triggered=bool(result.get("fallback_triggered", False)),
+        tool_calls_count=tool_calls_count,
+        bytes_billed_total=_coerce_non_negative_int(
+            result.get("bytes_billed_total", 0),
+            field_name="bytes_billed_total",
+        ),
+        elapsed_seconds=_coerce_non_negative_float(
+            result.get("elapsed_seconds", 0.0),
+            field_name="elapsed_seconds",
+        ),
+        security_violations=_coerce_non_negative_int(
+            security_violations,
+            field_name="security_violations",
+        ),
+        masked_pii_count=_coerce_non_negative_int(
+            masked_pii_count,
+            field_name="masked_pii_count",
+        ),
+    )
+
+
+__all__ = [
+    "DEFAULT_MAX_TELEMETRY_ENTRIES",
+    "AgentRunTelemetry",
+    "ObservabilitySummary",
+    "TelemetryStore",
+    "build_telemetry_from_react_result",
+    "summarize_telemetry",
+]

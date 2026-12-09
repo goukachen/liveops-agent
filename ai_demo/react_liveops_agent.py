@@ -48,6 +48,7 @@ from text_to_sql_demo import (  # noqa: E402
 )
 
 try:
+    from ai_demo import observability as _observability  # noqa: E402
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
     from ai_demo.mcp_client import (  # noqa: E402
@@ -61,6 +62,7 @@ try:
         resolve_tool_backend,
     )
 except ImportError:
+    import observability as _observability  # noqa: E402
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
     from mcp_client import (  # noqa: E402
@@ -231,6 +233,7 @@ class LiveOpsToolkit:
         self._requested_game_id = game_id
         self.tenant_config = _tenant_config.load_tenant_config(game_id=game_id)
         self.game_id = self.tenant_config.game_id
+        self.masked_pii_count = 0
         self._tool_dispatch: dict[str, Callable[[dict[str, Any]], str]] = {
             "get_dbt_schema": lambda _args: self.get_dbt_schema(),
             "get_semantic_metrics": self._dispatch_get_semantic_metrics,
@@ -286,7 +289,8 @@ class LiveOpsToolkit:
         query_str = "" if raw_query is None else str(raw_query)
         payload = self.get_semantic_metrics(query=query_str)
         raw_json = json.dumps(payload, ensure_ascii=False, indent=2)
-        masked_json, _ = mask_pii_data(raw_json)
+        masked_json, masked_count = mask_pii_data(raw_json)
+        self.masked_pii_count += masked_count
         return masked_json
 
     def execute_readonly_bigquery(self, sql: str) -> str:
@@ -345,6 +349,7 @@ class LiveOpsToolkit:
         }
         raw_json = json.dumps(payload, ensure_ascii=False, indent=2)
         masked_json, masked_count = mask_pii_data(raw_json)
+        self.masked_pii_count += masked_count
         if masked_count > 0:
             print(f"[Security] Masked {masked_count} PII items before sending to LLM.")
         return masked_json
@@ -401,7 +406,8 @@ class LiveOpsToolkit:
         else:
             return "Internal knowledge base is empty."
 
-        masked_selected, _ = mask_pii_data(combined)
+        masked_selected, masked_count = mask_pii_data(combined)
+        self.masked_pii_count += masked_count
         return masked_selected
 
     def get_jp_appstore_ranking(self, limit: int = 20) -> str:
@@ -437,7 +443,8 @@ class LiveOpsToolkit:
             ensure_ascii=False,
             indent=2,
         )
-        masked_json, _ = mask_pii_data(raw_json)
+        masked_json, masked_count = mask_pii_data(raw_json)
+        self.masked_pii_count += masked_count
         return masked_json
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
@@ -795,12 +802,15 @@ def _summarize_tool_status(result_text: str) -> str:
     return "ok"
 
 
-def _format_chat_history_block(chat_history: list[dict[str, Any]] | None) -> str:
-    """Format up to the last 6 conversation turns (12 messages) with PII masking."""
+def _format_chat_history_block_with_count(
+    chat_history: list[dict[str, Any]] | None,
+) -> tuple[str, int]:
+    """Format up to the last 6 conversation turns (12 messages) and return masked PII count."""
     if not chat_history:
-        return ""
+        return "", 0
     recent = list(chat_history)[-MAX_CHAT_HISTORY_MESSAGES:]
     lines: list[str] = []
+    total_masked = 0
     for msg in recent:
         if not isinstance(msg, dict):
             continue
@@ -808,23 +818,31 @@ def _format_chat_history_block(chat_history: list[dict[str, Any]] | None) -> str
         raw_content = str(msg.get("content") or "").strip()
         if not raw_content:
             continue
-        masked_content, _ = mask_pii_data(raw_content)
+        masked_content, masked_count = mask_pii_data(raw_content)
+        total_masked += masked_count
         lines.append(f"- [{role}]: {masked_content}")
     if not lines:
-        return ""
-    return "### Recent Conversation History\n" + "\n".join(lines)
+        return "", total_masked
+    return "### Recent Conversation History\n" + "\n".join(lines), total_masked
 
 
-def _prepare_attachment_context(
+def _format_chat_history_block(chat_history: list[dict[str, Any]] | None) -> str:
+    """Format up to the last 6 conversation turns (12 messages) with PII masking."""
+    block, _ = _format_chat_history_block_with_count(chat_history)
+    return block
+
+
+def _prepare_attachment_context_with_count(
     attachments: list[Any] | None,
-) -> tuple[str, list[Any], list[str]]:
-    """Build masked text context and Gemini binary Part list from ParsedAttachment items."""
+) -> tuple[str, list[Any], list[str], int]:
+    """Build masked text context, Gemini binary Parts, and masked PII count."""
     if not attachments:
-        return "", [], []
+        return "", [], [], 0
 
     text_blocks: list[str] = []
     gemini_binary_parts: list[Any] = []
     skipped_binary_names: list[str] = []
+    total_masked = 0
 
     for att in attachments:
         if isinstance(att, dict):
@@ -834,6 +852,7 @@ def _prepare_attachment_context(
             raw_text = str(att.get("text_context") or att.get("summary") or "")
             binary_bytes = att.get("binary_bytes")
             warnings = list(att.get("warnings") or [])
+            pre_masked = int(att.get("pii_masked_count") or 0)
         else:
             raw_name = str(getattr(att, "filename", "attachment"))
             kind = str(getattr(att, "kind", "text"))
@@ -841,15 +860,23 @@ def _prepare_attachment_context(
             raw_text = str(getattr(att, "text_context", "") or getattr(att, "summary", ""))
             binary_bytes = getattr(att, "binary_bytes", None)
             warnings = list(getattr(att, "warnings", ()) or ())
+            pre_masked = int(getattr(att, "pii_masked_count", 0) or 0)
 
-        masked_name, _ = mask_pii_data(raw_name)
-        masked_text, _ = mask_pii_data(raw_text.strip())
+        masked_name, name_masked = mask_pii_data(raw_name)
+        masked_text, text_masked = mask_pii_data(raw_text.strip())
+        total_masked += max(0, pre_masked) + name_masked + text_masked
+
         header = f"#### Attachment: {masked_name} (`{kind}`, `{mime_type}`)"
         block_lines = [header]
         if masked_text:
             block_lines.append(masked_text)
         if warnings:
-            masked_warnings = "; ".join(mask_pii_data(str(w))[0] for w in warnings)
+            masked_warning_items: list[str] = []
+            for warning in warnings:
+                masked_w, w_masked = mask_pii_data(str(warning))
+                total_masked += w_masked
+                masked_warning_items.append(masked_w)
+            masked_warnings = "; ".join(masked_warning_items)
             block_lines.append(f"Warnings: {masked_warnings}")
         text_blocks.append("\n".join(block_lines))
 
@@ -868,7 +895,49 @@ def _prepare_attachment_context(
         if text_blocks
         else ""
     )
+    return combined_text, gemini_binary_parts, skipped_binary_names, total_masked
+
+
+def _prepare_attachment_context(
+    attachments: list[Any] | None,
+) -> tuple[str, list[Any], list[str]]:
+    """Build masked text context and Gemini binary Part list from ParsedAttachment items."""
+    combined_text, gemini_binary_parts, skipped_binary_names, _ = (
+        _prepare_attachment_context_with_count(attachments)
+    )
     return combined_text, gemini_binary_parts, skipped_binary_names
+
+
+def _resolve_model_label(active_provider: str, *, used_synthesis_model: bool) -> str:
+    """Resolve provider/model label for telemetry and response metadata."""
+    if used_synthesis_model:
+        return (
+            f"gemini/{_get_synthesis_gemini_model()}"
+            if active_provider == "gemini"
+            else f"deepseek/{_get_synthesis_deepseek_model()}"
+        )
+    return (
+        f"gemini/{_get_gemini_model()}"
+        if active_provider == "gemini"
+        else f"deepseek/{DEEPSEEK_MODEL}"
+    )
+
+
+def _compute_bytes_billed_total(
+    budget: AgentBudget,
+    executor_budget: Any,
+    initial_executor_billed: int,
+) -> int:
+    """Resolve cumulative BigQuery bytes billed across local or external executor budgets."""
+    if executor_budget is budget:
+        return budget.bytes_billed_used
+    if executor_budget is not None:
+        final_executor_billed = int(getattr(executor_budget, "bytes_billed_used", 0) or 0)
+        return max(
+            budget.bytes_billed_used,
+            max(0, final_executor_billed - initial_executor_billed),
+        )
+    return budget.bytes_billed_used
 
 
 def run_react_agent(
@@ -887,6 +956,7 @@ def run_react_agent(
     mcp_server_url: str | None = None,
     mcp_transport: str | None = None,
     tool_executor: Any | None = None,
+    telemetry_store: Any | None = None,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
     clean_question = question.strip()
@@ -970,6 +1040,7 @@ def run_react_agent(
         if executor_budget is not None and executor_budget is not budget
         else 0
     )
+    initial_executor_masked = int(getattr(active_executor, "masked_pii_count", 0) or 0)
 
     system_prompt = _build_system_prompt(
         resolved_project_id,
@@ -977,11 +1048,12 @@ def run_react_agent(
         tenant_config=tenant_config,
     )
 
-    masked_question, _ = mask_pii_data(clean_question)
-    history_block = _format_chat_history_block(chat_history)
-    attachment_text_block, binary_parts, skipped_binary_names = _prepare_attachment_context(
-        attachments
+    masked_question, question_masked_count = mask_pii_data(clean_question)
+    history_block, history_masked_count = _format_chat_history_block_with_count(chat_history)
+    attachment_text_block, binary_parts, skipped_binary_names, attachment_masked_count = (
+        _prepare_attachment_context_with_count(attachments)
     )
+    prompt_masked_count = question_masked_count + history_masked_count + attachment_masked_count
 
     context_sections = [s for s in (history_block, attachment_text_block) if s]
     if context_sections:
@@ -1142,6 +1214,42 @@ def run_react_agent(
                 force_final_instruction=force_instruction,
             )
             final_answer = final_turn.text
+    except SecurityViolationError:
+        if telemetry_store is not None:
+            executor_masked_delta = max(
+                0,
+                int(getattr(active_executor, "masked_pii_count", 0) or 0) - initial_executor_masked,
+            )
+            violation_payload = {
+                "model_used": _resolve_model_label(
+                    active_provider,
+                    used_synthesis_model=used_synthesis_model,
+                ),
+                "fallback_triggered": fallback_triggered,
+                "tool_trace": tool_trace,
+                "bytes_billed_total": _compute_bytes_billed_total(
+                    budget,
+                    executor_budget,
+                    initial_executor_billed,
+                ),
+                "elapsed_seconds": round(budget.elapsed_seconds, 2),
+                "tool_backend": active_backend,
+            }
+            violation_entry = _observability.build_telemetry_from_react_result(
+                violation_payload,
+                game_id=tenant_config.game_id,
+                security_violations=1,
+                masked_pii_count=prompt_masked_count + executor_masked_delta,
+            )
+            try:
+                telemetry_store.record(violation_entry)
+            except Exception as telemetry_exc:
+                print(
+                    "[Observability Warning] Failed to record security violation telemetry: "
+                    f"{telemetry_exc}",
+                    file=sys.stderr,
+                )
+        raise
     finally:
         if owns_executor:
             close_fn = getattr(active_executor, "close", None)
@@ -1151,31 +1259,22 @@ def run_react_agent(
     if not final_answer:
         raise RuntimeError("ReAct agent completed without generating a final answer.")
 
-    if used_synthesis_model:
-        model_label = (
-            f"gemini/{_get_synthesis_gemini_model()}"
-            if active_provider == "gemini"
-            else f"deepseek/{_get_synthesis_deepseek_model()}"
-        )
-    else:
-        model_label = (
-            f"gemini/{_get_gemini_model()}"
-            if active_provider == "gemini"
-            else f"deepseek/{DEEPSEEK_MODEL}"
-        )
+    model_label = _resolve_model_label(
+        active_provider,
+        used_synthesis_model=used_synthesis_model,
+    )
+    bytes_billed_total = _compute_bytes_billed_total(
+        budget,
+        executor_budget,
+        initial_executor_billed,
+    )
+    executor_masked_delta = max(
+        0,
+        int(getattr(active_executor, "masked_pii_count", 0) or 0) - initial_executor_masked,
+    )
+    total_masked_pii = prompt_masked_count + executor_masked_delta
 
-    if executor_budget is budget:
-        bytes_billed_total = budget.bytes_billed_used
-    elif executor_budget is not None:
-        final_executor_billed = int(getattr(executor_budget, "bytes_billed_used", 0) or 0)
-        bytes_billed_total = max(
-            budget.bytes_billed_used,
-            max(0, final_executor_billed - initial_executor_billed),
-        )
-    else:
-        bytes_billed_total = budget.bytes_billed_used
-
-    return {
+    result_payload: dict[str, Any] = {
         "answer": final_answer,
         "model_used": model_label,
         "fallback_triggered": fallback_triggered,
@@ -1184,6 +1283,26 @@ def run_react_agent(
         "elapsed_seconds": round(budget.elapsed_seconds, 2),
         "tool_backend": active_backend,
     }
+    telemetry_entry = _observability.build_telemetry_from_react_result(
+        result_payload,
+        game_id=tenant_config.game_id,
+        security_violations=0,
+        masked_pii_count=total_masked_pii,
+    )
+    if telemetry_store is not None:
+        try:
+            telemetry_payload = telemetry_store.record(telemetry_entry)
+        except Exception as telemetry_exc:
+            print(
+                f"[Observability Warning] Failed to record run telemetry: {telemetry_exc}",
+                file=sys.stderr,
+            )
+            telemetry_payload = telemetry_entry.to_sanitized_dict()
+    else:
+        telemetry_payload = telemetry_entry.to_sanitized_dict()
+
+    result_payload["telemetry"] = telemetry_payload
+    return result_payload
 
 
 __all__ = [
