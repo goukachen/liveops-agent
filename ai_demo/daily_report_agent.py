@@ -600,13 +600,14 @@ def generate_daily_report(
     prompt = f"""You are the Senior LiveOps Lead for {tenant_cfg.display_name}
 (`game_id={tenant_cfg.game_id}`).
 Write today's Daily LiveOps Inspection Report ({report_date_jst}, generated {generated_at_jst})
-in polished, natural Japanese (with concise Chinese/English technical terms where helpful,
-e.g., DAU, ARPPU, SLA, High-risk), ready for leadership and the CS/LiveOps team.
+in polished, natural Japanese ONLY (with standard English technical/KPI terms where helpful,
+e.g., DAU, ARPPU, SLA, High-risk; NEVER include Chinese headings or phrases), ready for
+leadership and the CS/LiveOps team.
 
 {tenant_context}
 
 ### Required Report Structure
-1. **エグゼクティブサマリー / 核心結論**: Summarize DAU, paying users, total revenue
+1. **エグゼクティブサマリー**: Summarize DAU, paying users, total revenue
    ({tenant_cfg.base_currency}), ARPPU, stage fail ratio (especially focus stages:
    {focus_stages_note}), and High-risk open ticket pressure based strictly on BigQuery data
    and the governed semantic metric definitions below.
