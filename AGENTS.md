@@ -14,7 +14,7 @@
 
 ## 2. 目录结构规范
 - `games/`: 多租户游戏注册与隔离配置目录，包含非敏感游戏注册表 `games/registry.yaml` 与各游戏租户专属目录 `games/<game_id>/`（存放非敏感业务配置 `games/<game_id>/config.yaml` 与租户隔离知识库 `games/<game_id>/knowledge_base/`，如 `games/chrono_quest/`）。
-- `infra/terraform/modules/game_project/`: 可复用的单游戏 GCP 基础设施 Terraform 模块（3 个 GCS Bucket、BigQuery 4 层数据集、最小权限 SA 与 GitHub OIDC WIF）。
+- `infra/terraform/modules/game_project/`: 可复用的单游戏 GCP 基础设施 Terraform 模块（3 个 GCS Bucket、BigQuery 4 层数据集、最小权限 SA 与 GitHub OIDC WIF，以及默认关闭 `enable_cloud_run = false` 的可选 Cloud Run v2 双服务、Artifact Registry、日本区 Secret Manager 密钥槽位与最小权限 `cloud-run-deployer` SA）。
 - `infra/terraform/games/<game_id>/`: 各游戏租户独立的 Terraform 根配置目录（如 `infra/terraform/games/chrono_quest/`，使用远端 GCS state backend）。
 - `infra/scripts/`: 基础设施冷启动与运维辅助脚本（如 `bootstrap_state_bucket.sh` / `.ps1`）。
 - `dbt_project/profiles/profiles.yml`: dbt BigQuery 环境隔离配置文件（通过 ADC / OIDC 环境变量驱动 `dev` / `ci` / `prod`）。
@@ -24,15 +24,15 @@
 - `dbt_project/models/marts/`: 最终交付层（维表 `dim_games` / `dim_fx_rates`、统一增量事件表 `fct_game_events` 与 `fct_*` 面向 BI，`mart_ai_*` 面向生成式 AI / RAG，`mart_ml_*` 面向 BigQuery ML 预测输出；并包含 dbt 语义指标层 `metricflow_time_spine.sql`、`semantic_models.yml` 与 `metrics.yml`；核心 Mart 与时间维表启用 `contract: {enforced: true}`）。
 - `dbt_project/snapshots/`: SCD Type 2 历史慢变维快照层（`snap_users`、`snap_cs_tickets`，采用 `check` 策略追踪状态/属性变更）。
 - `dbt_project/tests/`: 自定义单测 SQL（如金额非负校验、汇率正值校验、排名与概率范围校验）。
-- `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、轻量级语义指标目录加载器（`semantic_layer.py`）、MCP 客户端适配器（`mcp_client.py`，支持 `TOOL_BACKEND=local|mcp`）、Streamlit UI、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
+- `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、轻量级语义指标目录加载器（`semantic_layer.py`）、MCP 客户端适配器（`mcp_client.py`，支持 `TOOL_BACKEND=local|mcp`）、多渠道脱敏告警通知引擎（`notifier.py`，支持 Slack/Discord/Teams/Generic）、线程安全可观测性遥测存储（`observability.py`，兼容本地与 GCS `ai_workspace`）、Streamlit UI（含租户/后端状态与 FinOps 监控面板）、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
 - `mcp_server/`: 独立只读受控 MCP Server 层（`server.py`、`audit.py`、`__main__.py`），暴露 6 个只读工具与 3 个非敏感资源，支持 `stdio` / `streamable-http` 传输、每会话 100 MB 预算隔离、PII 脱敏与 `stderr` 结构化审计。
 - `evals/`: AI 质量与安全红队评测套件（多语言黄金评测集 `evals/datasets/liveops_eval_cases.yaml` 与离线/在线双模评测引擎 `evals/run_eval.py`）。
 - `scripts/`: 外部市场幂等采集、BigQuery ML 训练打分、CI 临时数据集清理与本地审阅前置门禁脚本（`pre_review_check.py`）。
-- `docs/`: 工程文档与运维 Runbook 目录（包含日本区新游戏零代码侵入接入 Runbook `docs/multi_game_onboarding.md` 与质量验证截图 `docs/images/`）。
+- `docs/`: 工程文档与运维 Runbook 目录（包含日本区新游戏零代码侵入接入 Runbook `docs/multi_game_onboarding.md`、Cloud Run 生产托管与告警接入 Runbook `docs/cloud_run_deployment.md` 与质量验证截图 `docs/images/`）。
 - `handover.md`: 跨会话工程交接记录（显式标注产物验证状态与可执行 `Next Step`）。
 - `tests/`: 离线 `pytest` 单元测试与跨租户隔离验证套件。
 - `docker-compose.yml`: 本地容器化编排配置（`agent-ui`、按需执行的 `--profile mcp` 独立 MCP 服务与 `--profile dbt` 服务）。
-- `.github/workflows/`: CI/CD 自动化工作流（静态检查/单测/离线 AI Eval 门禁 `ci_lint_and_unit.yml`、手动触发在线 LLM 评测 `eval_live_manual.yml`、dbt Slim CI + LLM SQL 治理审查 `ci_dbt_slim.yml`、CI 临时数据集清理 `ci_dbt_cleanup.yml`、日次自主巡检 `daily_liveops_report.yml`）。
+- `.github/workflows/`: CI/CD 自动化工作流（静态检查/单测/离线 AI Eval 门禁 `ci_lint_and_unit.yml`、手动触发在线 LLM 评测 `eval_live_manual.yml`、dbt Slim CI + LLM SQL 治理审查 `ci_dbt_slim.yml`、CI 临时数据集清理 `ci_dbt_cleanup.yml`、日次自主巡检与主动告警推送 `daily_liveops_report.yml`、手动无密钥 OIDC Cloud Run 部署 `deploy_cloud_run.yml`）。
 
 ## 3. 环境隔离约定（dev / ci / prod）
 - **`dev`（本地开发）**: 游戏项目内隔离数据集为 `dev_<DBT_USER>_staging` / `dev_<DBT_USER>_analytics_marts`（由 `DBT_USER` 环境变量区分，默认 `local`），身份为开发者本地 ADC（Application Default Credentials），`maximum_bytes_billed` = `5 GB`（`5368709120` 字节）。
