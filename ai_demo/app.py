@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import sys
 import time
@@ -49,11 +50,21 @@ from text_to_sql_demo import (  # noqa: E402
 )
 
 try:
+    from ai_demo import observability as _observability  # noqa: E402
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
+    from ai_demo.mcp_client import (  # noqa: E402
+        MAX_TOTAL_BYTES_BILLED,
+        resolve_tool_backend,
+    )
 except ImportError:
+    import observability as _observability  # noqa: E402
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
+    from mcp_client import (  # noqa: E402
+        MAX_TOTAL_BYTES_BILLED,
+        resolve_tool_backend,
+    )
 
 MODE_REACT = "自律型 ReAct エージェント (多段階推論・自己修復)"
 MODE_FAST = "高速ワークフロー (単発 Text-to-SQL)"
@@ -169,6 +180,190 @@ def _resolve_default_provider() -> str:
         return _get_llm_provider()
     except ValueError:
         return "gemini"
+
+
+def _resolve_active_tool_backend() -> str:
+    """Resolve active tool backend ('local' or 'mcp') safely for UI display."""
+    try:
+        return resolve_tool_backend()
+    except ValueError:
+        return "local"
+
+
+def _resolve_active_game_id(game_id: str | None = None) -> str:
+    """Resolve active tenant game_id safely without crashing UI or telemetry."""
+    try:
+        return _tenant_config.resolve_game_id(game_id)
+    except ValueError:
+        return _tenant_config.DEFAULT_GAME_ID
+
+
+def _compute_budget_usage(
+    bytes_billed: int,
+    max_bytes: int = MAX_TOTAL_BYTES_BILLED,
+) -> tuple[float, float, float]:
+    """Return (used_mb, cap_mb, ratio) with ratio clamped to [0.0, 1.0]."""
+    safe_billed = 0 if isinstance(bytes_billed, bool) else max(0, int(bytes_billed or 0))
+    safe_max = 0 if isinstance(max_bytes, bool) else max(0, int(max_bytes or 0))
+    bytes_per_mb = 1024 * 1024
+    used_mb = safe_billed / bytes_per_mb
+    cap_mb = safe_max / bytes_per_mb
+    ratio = min(1.0, max(0.0, safe_billed / safe_max)) if safe_max > 0 else 0.0
+    return used_mb, cap_mb, ratio
+
+
+def _create_telemetry_store(
+    store: WorkspaceStore | None,
+) -> _observability.TelemetryStore | None:
+    """Create a TelemetryStore backed by WorkspaceStore, failing open on errors."""
+    if store is None:
+        return None
+    try:
+        return _observability.TelemetryStore(workspace_store=store)
+    except Exception as exc:
+        print(
+            f"[Observability Warning] Failed to initialize TelemetryStore: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _record_telemetry_safely(
+    telemetry_store: Any,
+    entry: _observability.AgentRunTelemetry,
+) -> dict[str, Any]:
+    """Persist telemetry safely without interrupting user-facing chat execution."""
+    if telemetry_store is None:
+        return entry.to_sanitized_dict()
+    try:
+        recorded = telemetry_store.record(entry)
+        return recorded if isinstance(recorded, dict) else entry.to_sanitized_dict()
+    except Exception as exc:
+        print(
+            f"[Observability Warning] Failed to record telemetry: {exc}",
+            file=sys.stderr,
+        )
+        return entry.to_sanitized_dict()
+
+
+def _get_latest_assistant_meta(current_session: Any) -> dict[str, Any] | None:
+    """Extract metadata dict from the latest assistant message in current_session."""
+    if not isinstance(current_session, Mapping):
+        return None
+    messages = current_session.get("messages") or []
+    if not isinstance(messages, list):
+        return None
+    for msg in reversed(messages):
+        if not isinstance(msg, Mapping):
+            continue
+        if str(msg.get("role") or "").strip().lower() == "assistant":
+            meta = msg.get("meta")
+            return dict(meta) if isinstance(meta, Mapping) else {}
+    return None
+
+
+def _render_finops_observability_panel(
+    telemetry_store: Any,
+    tenant_cfg: _tenant_config.TenantConfig | None,
+    current_session: dict[str, Any] | None,
+) -> None:
+    """Render collapsed FinOps budget progress, 24h health metrics, and latest tool trace."""
+    active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
+    recent_entries: list[_observability.AgentRunTelemetry] = []
+    load_error: str | None = None
+    if telemetry_store is not None:
+        try:
+            recent_entries = telemetry_store.load_recent(
+                active_tenant.game_id,
+                limit=50,
+                since_hours=24.0,
+            )
+        except Exception as exc:
+            load_error = str(exc)
+            print(
+                f"[Observability Warning] Failed to load 24h telemetry: {exc}",
+                file=sys.stderr,
+            )
+
+    latest_meta = _get_latest_assistant_meta(current_session)
+    if latest_meta is not None and "bytes_billed_total" in latest_meta:
+        latest_bytes_billed = int(latest_meta.get("bytes_billed_total") or 0)
+    elif recent_entries:
+        latest_bytes_billed = int(recent_entries[0].bytes_billed_total)
+    else:
+        latest_bytes_billed = 0
+
+    used_mb, cap_mb, ratio = _compute_budget_usage(latest_bytes_billed, MAX_TOTAL_BYTES_BILLED)
+    summary = _observability.summarize_telemetry(recent_entries)
+
+    with st.expander(
+        "FinOps 与可观测性 (24h Health & Session Budget)",
+        expanded=False,
+        icon=":material/monitoring:",
+    ):
+        st.caption(f"最近一次/当前会话查询预算消耗：已用 {used_mb:.2f} MB / {cap_mb:.2f} MB")
+        st.progress(ratio, text=f"已用 {used_mb:.2f} MB / {cap_mb:.2f} MB")
+
+        col_runs, col_elapsed, col_billed, col_fallback, col_sec = st.columns(5)
+        col_runs.metric("24h 运行数", f"{summary.total_runs}", border=True, height="stretch")
+        col_elapsed.metric(
+            "平均耗时",
+            f"{summary.avg_elapsed_seconds:.2f} s",
+            border=True,
+            height="stretch",
+        )
+        col_billed.metric(
+            "24h 累计计费 MB",
+            f"{summary.total_bytes_billed_mb:.2f} MB",
+            border=True,
+            height="stretch",
+        )
+        col_fallback.metric(
+            "降级率 %",
+            f"{summary.fallback_rate * 100:.1f}%",
+            border=True,
+            height="stretch",
+        )
+        col_sec.metric(
+            "安全拦截次数",
+            f"{summary.total_security_violations}",
+            border=True,
+            height="stretch",
+        )
+
+        if load_error:
+            st.caption(f"遥测加载已安全降级：{load_error}")
+
+        raw_trace = latest_meta.get("tool_trace") if isinstance(latest_meta, dict) else None
+        if isinstance(raw_trace, list) and raw_trace:
+            sanitized_trace = _sanitize_meta_value(raw_trace)
+            trace_rows = [
+                {
+                    "step": item.get("step", "-"),
+                    "tool": str(item.get("tool") or ""),
+                    "status": str(item.get("status") or ""),
+                    "provider": str(item.get("provider") or ""),
+                    "backend": str(item.get("backend") or ""),
+                    "elapsed_s": item.get("elapsed_s", "-"),
+                }
+                for item in sanitized_trace
+                if isinstance(item, dict)
+            ]
+            if trace_rows:
+                summary_steps = " -> ".join(f"{row['tool']}({row['status']})" for row in trace_rows)
+                st.markdown("**最近一次工具 Trace 摘要**")
+                st.caption(f"共 {len(trace_rows)} 次调用：{summary_steps}")
+                st.dataframe(
+                    pd.DataFrame(trace_rows),
+                    hide_index=True,
+                    width="stretch",
+                    alt="Latest assistant turn tool execution trace summary",
+                )
+        elif latest_meta is not None:
+            mode_label = str(latest_meta.get("mode") or "-")
+            st.caption(f"最近一次回答模式：`{mode_label}`（本次未触发 ReAct 工具 Trace）。")
+        else:
+            st.caption("当前会话暂无工具 Trace，发送问题后将在此展示。")
 
 
 def _create_empty_session(actor_id: str = DEFAULT_ACTOR_ID) -> dict[str, Any]:
@@ -498,6 +693,7 @@ def _render_sidebar(
 ) -> tuple[str, str, str]:
     """Render tenant banner, controls, semantic metrics dictionary, presets, and memory store."""
     active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
+    tool_backend = _resolve_active_tool_backend()
     focus_stages_display = (
         ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "-"
     )
@@ -508,6 +704,7 @@ def _render_sidebar(
             st.caption(
                 f"**Active Tenant:** `{active_tenant.game_id}` ({active_tenant.display_name})"
             )
+            st.caption(f"**Tool Backend:** `{tool_backend}`")
             st.caption(
                 f"**Currency:** `{active_tenant.base_currency}` | "
                 f"**TZ:** `{active_tenant.timezone}`"
@@ -759,19 +956,34 @@ def _validate_distill_provider_env(selected_provider: str) -> bool:
     return True
 
 
+def _format_fast_mode_question_with_count(
+    question: str,
+    attachments: list[ParsedAttachment],
+) -> tuple[str, int]:
+    """Mask PII in question/attachments and return (prompt_text, masked_pii_count)."""
+    masked_question, q_masked = mask_pii_data(str(question or "").strip())
+    att_pre_masked = sum(
+        max(0, int(getattr(att, "pii_masked_count", 0) or 0)) for att in attachments
+    )
+    if not attachments:
+        return masked_question, q_masked
+    blocks = [
+        f"[Attachment: {att.filename} ({att.kind})]\n{att.text_context}" for att in attachments
+    ]
+    masked_block, block_masked = mask_pii_data("\n\n".join(blocks))
+    return (
+        f"{masked_question}\n\n### Attachment Context\n{masked_block}",
+        q_masked + att_pre_masked + block_masked,
+    )
+
+
 def _format_fast_mode_question(
     question: str,
     attachments: list[ParsedAttachment],
 ) -> str:
     """Mask PII in question and append PII-masked attachment context for Fast Mode."""
-    masked_question, _ = mask_pii_data(str(question or "").strip())
-    if not attachments:
-        return masked_question
-    blocks = [
-        f"[Attachment: {att.filename} ({att.kind})]\n{att.text_context}" for att in attachments
-    ]
-    masked_block, _ = mask_pii_data("\n\n".join(blocks))
-    return f"{masked_question}\n\n### Attachment Context\n{masked_block}"
+    formatted, _ = _format_fast_mode_question_with_count(question, attachments)
+    return formatted
 
 
 def _execute_fast_turn(
@@ -780,10 +992,15 @@ def _execute_fast_turn(
     project_id: str,
     bq_location: str,
     attachments: list[ParsedAttachment],
+    telemetry_store: Any | None = None,
+    game_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Execute single-step Text-to-SQL turn and return an assistant message dict."""
     started_at = time.monotonic()
-    effective_question = _format_fast_mode_question(question, attachments)
+    active_game_id = _resolve_active_game_id(game_id)
+    effective_question, total_masked_pii = _format_fast_mode_question_with_count(
+        question, attachments
+    )
 
     try:
         schema_yml = get_dbt_metadata()
@@ -806,6 +1023,22 @@ def _execute_fast_turn(
         try:
             safe_sql = validate_read_only_sql(sql_result.text, project_id)
         except ValueError as exc:
+            elapsed_on_block = round(time.monotonic() - started_at, 2)
+            _record_telemetry_safely(
+                telemetry_store,
+                _observability.AgentRunTelemetry(
+                    timestamp_utc=datetime.datetime.now(datetime.UTC).isoformat(),
+                    game_id=active_game_id,
+                    tool_backend="fast_mode",
+                    model_used=f"{sql_result.provider}/{sql_result.model}",
+                    fallback_triggered=bool(sql_result.used_fallback),
+                    tool_calls_count=0,
+                    bytes_billed_total=0,
+                    elapsed_seconds=elapsed_on_block,
+                    security_violations=1,
+                    masked_pii_count=total_masked_pii,
+                ),
+            )
             st.error(f"Blocked by Read-Only Guardrail: {exc}")
             raw_preview = extract_sql(sql_result.text)
             if raw_preview:
@@ -836,7 +1069,25 @@ def _execute_fast_turn(
             st.error(f"Summarization Error: {exc}")
             return None
 
+    _, answer_masked = mask_pii_data(str(summary_result.text or "").strip())
+    total_masked_pii += answer_masked
     elapsed = round(time.monotonic() - started_at, 2)
+    telemetry_payload = _record_telemetry_safely(
+        telemetry_store,
+        _observability.AgentRunTelemetry(
+            timestamp_utc=datetime.datetime.now(datetime.UTC).isoformat(),
+            game_id=active_game_id,
+            tool_backend="fast_mode",
+            model_used=f"{summary_result.provider}/{summary_result.model}",
+            fallback_triggered=bool(sql_result.used_fallback or summary_result.used_fallback),
+            tool_calls_count=1,
+            bytes_billed_total=int(bytes_billed or 0),
+            elapsed_seconds=elapsed,
+            security_violations=0,
+            masked_pii_count=total_masked_pii,
+        ),
+    )
+
     return _build_assistant_message(
         summary_result.text,
         meta={
@@ -849,6 +1100,7 @@ def _execute_fast_turn(
             "bytes_processed": bytes_processed,
             "bytes_billed_total": bytes_billed,
             "elapsed_seconds": elapsed,
+            "telemetry": telemetry_payload,
         },
     )
 
@@ -862,6 +1114,8 @@ def _execute_react_turn(
     attachments: list[ParsedAttachment],
     store: WorkspaceStore,
     actor_id: str,
+    telemetry_store: Any | None = None,
+    game_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Execute bounded ReAct turn with history, attachments, and durable memory."""
     with st.spinner("自律型 ReAct エージェントが推論・データ検証を実行中..."):
@@ -877,6 +1131,8 @@ def _execute_react_turn(
                 attachments=attachments or None,
                 memory_store=store,
                 actor_id=actor_id,
+                game_id=game_id,
+                telemetry_store=telemetry_store,
             )
         except SecurityViolationError as exc:
             st.error(f"Blocked by Read-Only Guardrail (Hard Halt): {exc}")
@@ -885,16 +1141,20 @@ def _execute_react_turn(
             st.error(f"ReAct Agent Error: {exc}")
             return None
 
+    meta_payload: dict[str, Any] = {
+        "mode": MODE_REACT,
+        "model_used": str(result.get("model_used") or "unknown"),
+        "fallback_triggered": bool(result.get("fallback_triggered")),
+        "tool_trace": result.get("tool_trace") or [],
+        "bytes_billed_total": int(result.get("bytes_billed_total") or 0),
+        "elapsed_seconds": result.get("elapsed_seconds", 0),
+    }
+    if isinstance(result.get("telemetry"), dict):
+        meta_payload["telemetry"] = result["telemetry"]
+
     return _build_assistant_message(
         str(result.get("answer") or ""),
-        meta={
-            "mode": MODE_REACT,
-            "model_used": str(result.get("model_used") or "unknown"),
-            "fallback_triggered": bool(result.get("fallback_triggered")),
-            "tool_trace": result.get("tool_trace") or [],
-            "bytes_billed_total": int(result.get("bytes_billed_total") or 0),
-            "elapsed_seconds": result.get("elapsed_seconds", 0),
-        },
+        meta=meta_payload,
     )
 
 
@@ -1059,6 +1319,8 @@ def _run_submitted_turn(
     actor_id: str,
     current_session: dict[str, Any],
     history_messages: list[dict[str, Any]],
+    telemetry_store: Any | None = None,
+    game_id: str | None = None,
 ) -> bool:
     """Validate attachments/env, execute one chat turn, and persist if successful."""
     parsed_attachments: list[ParsedAttachment] = []
@@ -1084,6 +1346,11 @@ def _run_submitted_turn(
         return False
     project_id, bq_location = env_config
 
+    active_telemetry_store = (
+        telemetry_store if telemetry_store is not None else _create_telemetry_store(store)
+    )
+    active_game_id = _resolve_active_game_id(game_id)
+
     with st.chat_message("assistant"):
         if selected_mode == MODE_REACT:
             assistant_msg = _execute_react_turn(
@@ -1095,6 +1362,8 @@ def _run_submitted_turn(
                 attachments=parsed_attachments,
                 store=store,
                 actor_id=actor_id,
+                telemetry_store=active_telemetry_store,
+                game_id=active_game_id,
             )
         else:
             assistant_msg = _execute_fast_turn(
@@ -1103,6 +1372,8 @@ def _run_submitted_turn(
                 project_id=project_id,
                 bq_location=bq_location,
                 attachments=parsed_attachments,
+                telemetry_store=active_telemetry_store,
+                game_id=active_game_id,
             )
 
         if assistant_msg is None:
@@ -1155,11 +1426,14 @@ def main() -> None:
         "Read-Only Guardrail & 100MB Cost Cap"
     )
 
+    telemetry_store = _create_telemetry_store(store)
+    current_session = st.session_state.get("current_session") or _create_empty_session(actor_id)
+    _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
+
     flash_success = st.session_state.pop("distill_flash_success", None)
     if flash_success:
         st.success(str(flash_success))
 
-    current_session = st.session_state.get("current_session") or _create_empty_session(actor_id)
     history_messages = list(current_session.get("messages") or [])
     if not history_messages:
         st.info(
@@ -1202,6 +1476,8 @@ def main() -> None:
             actor_id=actor_id,
             current_session=current_session,
             history_messages=history_messages,
+            telemetry_store=telemetry_store,
+            game_id=tenant_cfg.game_id,
         )
         if turn_saved:
             st.rerun()
