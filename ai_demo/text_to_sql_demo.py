@@ -801,7 +801,11 @@ def summarize_answer_with_meta(
 {tenant_context}
 
 Given the user's question, the executed BigQuery SQL, and the query results:
-1. Reply in the EXACT SAME LANGUAGE as the user's question (Chinese, Japanese, or English).
+1. Reply strictly in natural, polished business Japanese ONLY, regardless of the language of
+   the user's question (Japanese, Chinese, or English). You may keep standard English metric
+   abbreviations, column names, status labels, or internal document filenames (e.g., DAU,
+   ARPPU, LTV, SLA, KPI, user_id, High, cs_vip_retention_sop.md), but NEVER output Chinese
+   headings, Chinese summary prefixes, or Chinese phrases.
 2. Summarize the core data conclusions clearly and concisely based strictly on the returned
    rows (if 0 rows were returned, state that clearly and explain possible reasons).
 3. Provide concrete, actionable game operations (LiveOps / CS / product) recommendations
@@ -811,11 +815,9 @@ Given the user's question, the executed BigQuery SQL, and the query results:
    - For revenue, DAU, or ARPPU trends, connect the analysis to historical lessons from
      `event_postmortem_limited_gacha.md` and upcoming milestones/KPI targets in
      `liveops_roadmap_next_month.md`.
-   - Naturally cite the internal source title in your response (e.g.,
-     "参考内部《VIP 流失挽留 SOP》(cs_vip_retention_sop.md)…",
-     "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…", or
-     "Per our internal VIP Retention SOP (cs_vip_retention_sop.md)…") so the briefing
-     reads like an experienced internal LiveOps lead.
+   - Naturally cite the internal source title in Japanese in your response (e.g.,
+     "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…") so the briefing reads
+     like an experienced internal LiveOps lead.
 4. When the question involves revenue, monetization, ARPPU, LiveOps event performance, or market
    positioning, naturally compare against today's real-time Japan App Store Top Grossing Games
    ranking. If the user only asks about micro-level details such as an individual player's CS

@@ -14,6 +14,7 @@ import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+import ai_demo.daily_report_agent as daily_report_agent
 import ai_demo.react_liveops_agent as react_liveops_agent
 import ai_demo.text_to_sql_demo as text_to_sql_demo
 from ai_demo.attachment_parser import (
@@ -631,9 +632,17 @@ def test_distill_session_memories_masks_conversation_and_calls_llm(
 
 def test_react_system_prompt_plain_language_and_memory_index() -> None:
     prompt_no_mem = _build_system_prompt(DUMMY_PROJECT_ID)
-    assert "一句话大白话结论" in prompt_no_mem
-    assert "最主要的劝退原因" in prompt_no_mem
-    assert "正常波动底线" in prompt_no_mem
+    assert "一句话大白话结论" not in prompt_no_mem
+    assert "最主要的劝退原因" not in prompt_no_mem
+    assert "正常波动底线" not in prompt_no_mem
+    assert "先做什么、再做什么" not in prompt_no_mem
+    assert "EXACT SAME LANGUAGE" not in prompt_no_mem
+    assert "Japanese ONLY" in prompt_no_mem
+    assert "business Japanese" in prompt_no_mem
+    assert "主な離脱要因" in prompt_no_mem
+    assert "通常変動の下限" in prompt_no_mem
+    assert "優先対応アクション" in prompt_no_mem
+    assert "NEVER output Chinese" in prompt_no_mem
     assert "Durable User & Team Memory Index" not in prompt_no_mem
 
     prompt_with_mem = _build_system_prompt(
@@ -644,6 +653,95 @@ def test_react_system_prompt_plain_language_and_memory_index() -> None:
     assert "(mem_1)" in prompt_with_mem
     assert "[MASKED_EMAIL]" in prompt_with_mem
     assert "alice@example.com" not in prompt_with_mem
+
+
+def test_text_to_sql_and_daily_report_prompts_enforce_japanese_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_sql_prompts: list[str] = []
+
+    def _fake_sql_call_llm_with_meta(
+        prompt: str,
+        temperature: float = 0.0,
+        provider: str | None = None,
+    ) -> text_to_sql_demo.LLMResult:
+        del temperature, provider
+        captured_sql_prompts.append(prompt)
+        return text_to_sql_demo.LLMResult(
+            text="直近7日間のARPPUは3,200円で推移しています。",
+            provider="gemini",
+            model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+            used_fallback=False,
+        )
+
+    monkeypatch.setattr(text_to_sql_demo, "call_llm_with_meta", _fake_sql_call_llm_with_meta)
+    monkeypatch.setattr(
+        text_to_sql_demo,
+        "fetch_jp_appstore_top_grossing_games",
+        lambda limit=20: "1. **Chrono Quest** — Studio (`Games`)",
+    )
+
+    sql_res = text_to_sql_demo.summarize_answer_with_meta(
+        question="请用中文总结最近7天的ARPPU趋势，并给出运营建议。",
+        sql="SELECT metric_date_jst, arppu_jpy FROM analytics_marts.fct_daily_kpi_summary",
+        rows=[{"metric_date_jst": "2026-12-08", "arppu_jpy": 3200}],
+    )
+    assert sql_res.text == "直近7日間のARPPUは3,200円で推移しています。"
+    assert len(captured_sql_prompts) == 1
+    sql_prompt = captured_sql_prompts[0]
+    assert "Japanese ONLY" in sql_prompt
+    assert "business Japanese" in sql_prompt
+    assert "NEVER output Chinese" in sql_prompt
+    assert "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき" in sql_prompt
+    assert "EXACT SAME LANGUAGE" not in sql_prompt
+    assert "参考内部《VIP 流失挽留 SOP》" not in sql_prompt
+    assert "一句话大白话结论" not in sql_prompt
+
+    captured_report_prompts: list[str] = []
+
+    def _fake_report_call_llm_with_meta(
+        prompt: str,
+        temperature: float = 0.0,
+        provider: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> text_to_sql_demo.LLMResult:
+        del temperature, provider, timeout_seconds
+        captured_report_prompts.append(prompt)
+        return text_to_sql_demo.LLMResult(
+            text="# Daily LiveOps Report",
+            provider="gemini",
+            model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+            used_fallback=False,
+        )
+
+    monkeypatch.setattr(daily_report_agent, "call_llm_with_meta", _fake_report_call_llm_with_meta)
+    monkeypatch.setattr(
+        daily_report_agent,
+        "fetch_jp_appstore_top_grossing_games",
+        lambda limit=20: "1. **Chrono Quest** — Studio (`Games`)",
+    )
+
+    report_res = daily_report_agent.generate_daily_report(
+        report_date_jst="2026-12-08",
+        generated_at_jst="2026-12-08 09:00 JST",
+        kpi_rows=[{"metric_date_jst": "2026-12-08", "dau": 12000, "arppu_jpy": 3200}],
+        high_risk_rows=[],
+        drilldown=daily_report_agent.DrilldownResult(
+            needs_drilldown=False,
+            reason="KPIs stable",
+            executed=False,
+        ),
+    )
+    assert report_res.text == "# Daily LiveOps Report"
+    assert len(captured_report_prompts) == 1
+    report_prompt = captured_report_prompts[0]
+    assert "Japanese ONLY" in report_prompt
+    assert "standard English technical/KPI terms where helpful" in report_prompt
+    assert "NEVER include Chinese headings or phrases" in report_prompt
+    assert "エグゼクティブサマリー" in report_prompt
+    assert "Chinese/English" not in report_prompt
+    assert "核心結論" not in report_prompt
+    assert "一句话大白话结论" not in report_prompt
 
 
 def test_toolkit_search_internal_knowledge_merges_repo_and_workspace_memories(
