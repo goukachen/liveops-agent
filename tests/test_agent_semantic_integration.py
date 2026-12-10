@@ -566,7 +566,7 @@ def test_streamlit_app_semantic_panel_presets_tenant_switching_and_dockerfile(
     app_source = Path(app.__file__).read_text(encoding="utf-8")
     assert "Chrono Quest" not in app_source
     assert "@st.cache_data" in app_source
-    assert "语义指标字典 (Semantic Metrics)" in app_source
+    assert "セマンティック指標辞書 (Semantic Metrics)" in app_source
 
     assert len(app.PRESET_QUESTIONS) == 7
     preset_blob = "\n".join(f"{label} {q}" for label, q in app.PRESET_QUESTIONS[5:])

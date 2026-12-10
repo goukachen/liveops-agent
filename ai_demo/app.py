@@ -88,7 +88,8 @@ ALLOWED_UPLOAD_TYPES: tuple[str, ...] = (
 )
 
 DEFAULT_ATTACHMENT_ONLY_PROMPT = (
-    "请用通俗易懂的语言分析我上传的附件内容，并结合当前游戏运营指标给出建议。"
+    "アップロードした添付ファイルの内容を分かりやすく分析し、"
+    "現在のゲーム運営KPIとあわせて改善提案をしてください。"
 )
 
 
@@ -99,8 +100,8 @@ def _build_attachment_only_prompt(
     if tenant_cfg is None:
         return DEFAULT_ATTACHMENT_ONLY_PROMPT
     return (
-        f"请用通俗易懂的语言分析我上传的附件内容，并结合 {tenant_cfg.display_name} "
-        "运营指标给出建议。"
+        "アップロードした添付ファイルの内容を分かりやすく分析し、"
+        f"{tenant_cfg.display_name} の運営KPIとあわせて改善提案をしてください。"
     )
 
 
@@ -133,14 +134,15 @@ PRESET_QUESTIONS: tuple[tuple[str, str], ...] = (
         "ML離脱確率が高い上位5名の高LTVプレイヤーと主要離脱ドライバー、未解決CSチケット内容、およびVIP対応SOPに基づく挽留アクションを提案して",
     ),
     (
-        "6. 重点关卡失败率 & 统一事件分布分析 (fct_game_events)",
-        "基于 fct_game_events 统计游戏事件类型分布，"
-        "并按 stage_fail_rate 标准口径分析重点关卡（focus_stages）的通关率与失败率排行",
+        "6. 重点ステージ失敗率 & 統合イベント分布分析 (fct_game_events)",
+        "fct_game_events を基にゲーム内イベント種別の分布を集計し、"
+        "stage_fail_rate の標準定義に従って重点ステージ（focus_stages）のクリア率と"
+        "失敗率ランキングを分析して",
     ),
     (
-        "7. 多币种汇率波动 & JPY 换算营收构成 (dim_fx_rates)",
-        "结合 dim_fx_rates 的日次汇率波动与 fct_daily_kpi_summary，"
-        "分析多币种换算为基准货币 JPY 的总营收趋势与 ARPPU 变化",
+        "7. 多通貨為替変動 & JPY 換算売上構成分析 (dim_fx_rates)",
+        "dim_fx_rates の日次為替レート変動と fct_daily_kpi_summary を組み合わせて、"
+        "多通貨から基準通貨 JPY へ換算した総売上推移と ARPPU の変化を分析して",
     ),
 )
 
@@ -297,42 +299,55 @@ def _render_finops_observability_panel(
     summary = _observability.summarize_telemetry(recent_entries)
 
     with st.expander(
-        "FinOps 与可观测性 (24h Health & Session Budget)",
+        "FinOps・オブザーバビリティ (24h Health & Session Budget)",
         expanded=False,
         icon=":material/monitoring:",
     ):
-        st.caption(f"最近一次/当前会话查询预算消耗：已用 {used_mb:.2f} MB / {cap_mb:.2f} MB")
-        st.progress(ratio, text=f"已用 {used_mb:.2f} MB / {cap_mb:.2f} MB")
+        st.caption(
+            f"直近ターン／現在セッションの BigQuery 課金予算消費："
+            f"{used_mb:.2f} MB / {cap_mb:.2f} MB"
+        )
+        st.progress(ratio, text=f"使用済み: {used_mb:.2f} MB / {cap_mb:.2f} MB")
 
         col_runs, col_elapsed, col_billed, col_fallback, col_sec = st.columns(5)
-        col_runs.metric("24h 运行数", f"{summary.total_runs}", border=True, height="stretch")
+        col_runs.metric(
+            "24h 実行回数",
+            f"{summary.total_runs}",
+            help="過去24時間におけるエージェント実行回数",
+            border=True,
+            height="stretch",
+        )
         col_elapsed.metric(
-            "平均耗时",
+            "平均応答時間",
             f"{summary.avg_elapsed_seconds:.2f} s",
+            help="過去24時間の1ターン当たり平均処理時間（秒）",
             border=True,
             height="stretch",
         )
         col_billed.metric(
-            "24h 累计计费 MB",
+            "24h 累計課金 MB",
             f"{summary.total_bytes_billed_mb:.2f} MB",
+            help="過去24時間の BigQuery 累計課金スキャン量（MB）",
             border=True,
             height="stretch",
         )
         col_fallback.metric(
-            "降级率 %",
+            "フォールバック率 %",
             f"{summary.fallback_rate * 100:.1f}%",
+            help="Gemini から DeepSeek へ自動フォールバックした割合",
             border=True,
             height="stretch",
         )
         col_sec.metric(
-            "安全拦截次数",
+            "セキュリティブロック数",
             f"{summary.total_security_violations}",
+            help="読み取り専用ガードレールにより遮断された回数",
             border=True,
             height="stretch",
         )
 
         if load_error:
-            st.caption(f"遥测加载已安全降级：{load_error}")
+            st.caption(f"テレメトリの読み込みを安全にスキップしました：{load_error}")
 
         raw_trace = latest_meta.get("tool_trace") if isinstance(latest_meta, dict) else None
         if isinstance(raw_trace, list) and raw_trace:
@@ -351,19 +366,25 @@ def _render_finops_observability_panel(
             ]
             if trace_rows:
                 summary_steps = " -> ".join(f"{row['tool']}({row['status']})" for row in trace_rows)
-                st.markdown("**最近一次工具 Trace 摘要**")
-                st.caption(f"共 {len(trace_rows)} 次调用：{summary_steps}")
+                st.markdown("**直近の Tool Trace サマリー**")
+                st.caption(f"計 {len(trace_rows)} 回のツール呼び出し：{summary_steps}")
                 st.dataframe(
                     pd.DataFrame(trace_rows),
                     hide_index=True,
                     width="stretch",
-                    alt="Latest assistant turn tool execution trace summary",
+                    alt="直近のアシスタント応答におけるツール実行トレース一覧",
                 )
         elif latest_meta is not None:
             mode_label = str(latest_meta.get("mode") or "-")
-            st.caption(f"最近一次回答模式：`{mode_label}`（本次未触发 ReAct 工具 Trace）。")
+            st.caption(
+                f"直近の回答モード：`{mode_label}`"
+                "（このターンでは ReAct Tool Trace はありません）。"
+            )
         else:
-            st.caption("当前会话暂无工具 Trace，发送问题后将在此展示。")
+            st.caption(
+                "このセッションにはまだ Tool Trace がありません。"
+                "質問を送信するとここに表示されます。"
+            )
 
 
 def _create_empty_session(actor_id: str = DEFAULT_ACTOR_ID) -> dict[str, Any]:
@@ -582,7 +603,7 @@ def _render_attachment_summary_tags(attachments: list[dict[str, Any]]) -> None:
         )
         caption_text = summary
         if pii_count > 0:
-            caption_text += f" | 已自动脱敏 {pii_count} 处 PII"
+            caption_text += f" | {pii_count} 件の PII を自動マスキング済み"
         st.caption(caption_text)
         for warning_msg in warnings:
             st.warning(warning_msg)
@@ -591,13 +612,14 @@ def _render_attachment_summary_tags(attachments: list[dict[str, Any]]) -> None:
 def _render_assistant_details(meta: dict[str, Any]) -> None:
     """Render collapsed execution trace, SQL, model status, and BigQuery metrics."""
     with st.expander(
-        "エージェント思考・ツール実行ログ / 技术细节",
+        "エージェント思考・ツール実行ログ",
         expanded=False,
     ):
         if meta.get("fallback_triggered"):
             st.warning(
-                "Gemini API unavailable or timed out (503/429/timeout). "
-                f"Automatically continued with **{meta.get('model_used', DEEPSEEK_MODEL)}**."
+                "Gemini API が一時的に利用不可またはタイムアウトしました（503/429/timeout）。"
+                f"**{meta.get('model_used', DEEPSEEK_MODEL)}** "
+                "へ自動フォールバックして処理を継続しました。"
             )
 
         model_used = str(meta.get("model_used") or "unknown")
@@ -608,28 +630,28 @@ def _render_assistant_details(meta: dict[str, Any]) -> None:
 
         if trace or meta.get("mode") == MODE_REACT:
             st.info(
-                f"**Responding Model:** `{model_used}` | "
-                f"**Tool Calls:** `{len(trace)}` | "
-                f"**Cumulative Billed:** `{bytes_billed:,}` bytes | "
-                f"**Elapsed:** `{elapsed_seconds}s`"
+                f"**使用モデル:** `{model_used}` | "
+                f"**ツール呼び出し回数:** `{len(trace)}` | "
+                f"**累計課金スキャン量:** `{bytes_billed:,}` bytes | "
+                f"**処理時間:** `{elapsed_seconds}s`"
             )
             if trace:
                 st.dataframe(
                     pd.DataFrame(trace),
                     width="stretch",
-                    alt="Agent tool execution trace",
+                    alt="エージェントのツール実行トレース",
                 )
             else:
-                st.caption("No external tool calls were required for this response.")
+                st.caption("この回答では外部ツールの呼び出しは不要でした。")
         else:
             bytes_processed = int(meta.get("bytes_processed") or 0)
             row_count = int(meta.get("row_count") or 0)
             st.info(
-                f"**Responding Model:** `{model_used}` | "
-                f"**Rows:** `{row_count}` | "
-                f"**Bytes Processed:** `{bytes_processed:,}` | "
-                f"**Bytes Billed:** `{bytes_billed:,}` | "
-                f"**Elapsed:** `{elapsed_seconds}s`"
+                f"**使用モデル:** `{model_used}` | "
+                f"**取得行数:** `{row_count}` | "
+                f"**スキャン量:** `{bytes_processed:,}` bytes | "
+                f"**課金量:** `{bytes_billed:,}` bytes | "
+                f"**処理時間:** `{elapsed_seconds}s`"
             )
 
         if sql:
@@ -641,10 +663,10 @@ def _render_assistant_details(meta: dict[str, Any]) -> None:
                 st.dataframe(
                     pd.DataFrame(rows),
                     width="stretch",
-                    alt="BigQuery query result preview",
+                    alt="BigQuery クエリ結果プレビュー",
                 )
             elif sql:
-                st.info("Query executed successfully and returned 0 rows.")
+                st.info("クエリは正常に実行されましたが、該当行は 0 件でした。")
 
 
 def _render_chat_history(messages: list[dict[str, Any]]) -> None:
@@ -702,17 +724,17 @@ def _render_sidebar(
         st.header(f"{active_tenant.display_name} LiveOps")
         with st.container(border=True):
             st.caption(
-                f"**Active Tenant:** `{active_tenant.game_id}` ({active_tenant.display_name})"
+                f"**有効テナント:** `{active_tenant.game_id}` ({active_tenant.display_name})"
             )
             st.caption(f"**Tool Backend:** `{tool_backend}`")
             st.caption(
-                f"**Currency:** `{active_tenant.base_currency}` | "
+                f"**基準通貨:** `{active_tenant.base_currency}` | "
                 f"**TZ:** `{active_tenant.timezone}`"
             )
-            st.caption(f"**Focus Stages:** `{focus_stages_display}`")
+            st.caption(f"**重点ステージ:** `{focus_stages_display}`")
 
         selected_actor = st.selectbox(
-            "Operator Role (`actor_id`)",
+            "運用担当ロール (`actor_id`)",
             options=list(ACTOR_ROLES),
             index=0,
             key="actor_id_select",
@@ -733,7 +755,7 @@ def _render_sidebar(
         st.caption(f"Storage Backend: **{backend_label}**")
 
         selected_mode = st.radio(
-            "Execution Mode",
+            "実行モード",
             options=list(AGENT_MODES),
             index=0,
             key="execution_mode_radio",
@@ -744,7 +766,7 @@ def _render_sidebar(
         gemini_model = _get_gemini_model()
 
         selected_provider = st.radio(
-            "Primary LLM Provider (`LLM_PROVIDER`)",
+            "プライマリ LLM プロバイダー (`LLM_PROVIDER`)",
             options=list(SUPPORTED_LLM_PROVIDERS),
             index=default_index,
             format_func=lambda p: (
@@ -754,7 +776,7 @@ def _render_sidebar(
         )
 
         st.divider()
-        st.subheader("Conversations")
+        st.subheader("会話履歴")
 
         current_session = st.session_state.get("current_session") or _create_empty_session(
             selected_actor
@@ -762,7 +784,7 @@ def _render_sidebar(
         current_msgs = current_session.get("messages") or []
 
         if st.button(
-            "+ 新建对话",
+            "+ 新規チャット",
             key="new_session_btn",
             width="stretch",
             type="secondary",
@@ -776,7 +798,7 @@ def _render_sidebar(
             f"{current_session.get('session_id') or f'{active_tenant.game_id}_session'}.md"
         )
         st.download_button(
-            "导出 Markdown",
+            "Markdown エクスポート",
             data=export_markdown,
             file_name=export_filename,
             mime="text/markdown",
@@ -789,19 +811,19 @@ def _render_sidebar(
         sessions = store.list_sessions(selected_actor)
         active_session_id = str(current_session.get("session_id") or "")
         if sessions:
-            st.caption("历史对话列表")
+            st.caption("過去の会話一覧")
             for sess in sessions:
                 sess_id = str(sess.get("session_id") or "")
-                sess_title = str(sess.get("title") or "Untitled Session")
+                sess_title = str(sess.get("title") or "無題のチャット")
                 msg_count = int(sess.get("message_count") or 0)
                 prefix = "▶ " if sess_id == active_session_id else ""
-                col_open, col_del = st.columns([0.74, 0.26], vertical_alignment="center")
+                col_open, col_del = st.columns([0.72, 0.28], vertical_alignment="center")
                 with col_open:
                     if st.button(
                         f"{prefix}{sess_title} ({msg_count})",
                         key=f"open_sess_{sess_id}",
                         width="stretch",
-                        help=f"Updated (JST): {sess.get('updated_at_jst', 'N/A')}",
+                        help=f"最終更新 (JST): {sess.get('updated_at_jst', 'N/A')}",
                     ):
                         loaded = store.load_session(selected_actor, sess_id)
                         if loaded is not None:
@@ -810,11 +832,11 @@ def _render_sidebar(
                             st.rerun()
                 with col_del:
                     if st.button(
-                        "删",
+                        "削除",
                         icon=":material/delete:",
                         key=f"del_sess_{sess_id}",
                         width="stretch",
-                        help="删除此历史对话",
+                        help="この会話履歴を削除",
                     ):
                         store.delete_session(selected_actor, sess_id)
                         if sess_id == active_session_id:
@@ -824,10 +846,10 @@ def _render_sidebar(
                             _clear_distill_state()
                         st.rerun()
         else:
-            st.caption("暂无历史对话，发送消息后将自动持久化。")
+            st.caption("会話履歴はまだありません。メッセージを送信すると自動保存されます。")
 
         st.divider()
-        st.subheader("Preset Questions (Demo)")
+        st.subheader("プリセット質問 (デモ)")
         for idx, (label, preset_text) in enumerate(_build_tenant_preset_questions(active_tenant)):
             st.button(
                 label,
@@ -839,30 +861,37 @@ def _render_sidebar(
 
         st.divider()
         with st.expander(
-            "语义指标字典 (Semantic Metrics)",
+            "セマンティック指標辞書 (Semantic Metrics)",
             expanded=False,
             icon=":material/menu_book:",
         ):
             try:
                 catalog = get_semantic_catalog()
-                st.caption(f"已加载 {len(catalog.metrics)} 个受治理语义指标 (`analytics_marts`)")
+                st.caption(
+                    f"`analytics_marts` のガバナンス済み指標 "
+                    f"{len(catalog.metrics)} 件を読み込み済み"
+                )
                 for metric in catalog.metrics:
                     with st.container(border=True):
                         st.markdown(f"**`{metric.name}`** — {metric.label}")
                         st.caption(
-                            f"适用表: `analytics_marts.{metric.source_model}` | "
-                            f"类型: `{metric.metric_type}` | 单位: `{metric.unit or '-'}`"
+                            f"参照モデル: `analytics_marts.{metric.source_model}` | "
+                            f"種別: `{metric.metric_type}` | 単位: `{metric.unit or '-'}`"
                         )
                         st.code(metric.canonical_sql, language="sql")
             except Exception as exc:
-                st.warning(f"语义指标目录加载失败：{exc}")
+                st.warning(f"セマンティック指標辞書の読み込みに失敗しました：{exc}")
 
         st.divider()
         memories = store.list_memories(selected_actor)
-        with st.expander("🧠 已沉淀知识库 (Memory Store)", expanded=False):
-            st.caption(f"角色 `{selected_actor}` 已沉淀 {len(memories)} 条长期记忆")
+        with st.expander("🧠 長期メモリライブラリ (Memory Store)", expanded=False):
+            st.caption(f"ロール `{selected_actor}` の保存済み長期メモリ：{len(memories)} 件")
             if not memories:
-                st.caption("暂无长期记忆。完成对话后可通过主界面「提炼本对话有价值知识」审核写入。")
+                st.caption(
+                    "長期メモリはまだ登録されていません。"
+                    "会話完了後、メイン画面の「✨ この会話から有益な知見を抽出」から"
+                    "確認・保存できます。"
+                )
             for mem in memories:
                 mem_id = str(mem.get("memory_id") or "")
                 category = str(mem.get("category") or "insights")
@@ -873,12 +902,12 @@ def _render_sidebar(
                     st.markdown(str(mem.get("content", "")))
                     if mem.get("superseded_title"):
                         st.caption(
-                            f"替代旧条目：{mem['superseded_title']} "
+                            f"置換対象（旧エントリ）：{mem['superseded_title']} "
                             f"(`{mem.get('supersedes_id', '')}`)"
                         )
-                    st.caption(f"更新时间 (JST): {mem.get('updated_at_jst', 'N/A')}")
+                    st.caption(f"更新日時 (JST): {mem.get('updated_at_jst', 'N/A')}")
                     if st.button(
-                        "删除",
+                        "削除",
                         icon=":material/delete:",
                         key=f"del_mem_{mem_id}",
                         width="stretch",
@@ -887,7 +916,7 @@ def _render_sidebar(
                         st.rerun()
 
         st.divider()
-        st.subheader("Security & Cost Guardrails")
+        st.subheader("セキュリティ & コストガードレール")
 
         has_project = bool(os.environ.get("GCP_PROJECT_ID", "").strip())
         has_gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
@@ -895,24 +924,24 @@ def _render_sidebar(
 
         if selected_provider == "gemini":
             fallback_status = (
-                f"Enabled ({DEEPSEEK_MODEL} on 503/429/timeout)"
+                f"有効（503/429/タイムアウト時に {DEEPSEEK_MODEL} へ切替）"
                 if has_deepseek_key
-                else "Disabled (set DEEPSEEK_API_KEY)"
+                else "無効（DEEPSEEK_API_KEY 未設定）"
             )
         else:
-            fallback_status = "N/A (DeepSeek is primary)"
+            fallback_status = "対象外（DeepSeek がプライマリ）"
 
         st.markdown(
             f"""
-- **Read-Only Gate:** `ON` (`SELECT` / `WITH` only, no `SELECT *`)
-- **Allowed Dataset:** `{ALLOWED_DATASET}`
-- **Max Bytes Billed:** `{MAX_BYTES_BILLED // (1024 * 1024)} MB` (cumulative)
-- **Timeout Guardrail:** `20s / step`, `45s total`
+- **読み取り専用ゲート:** `ON`（`SELECT` / `WITH` のみ、`SELECT *` 禁止）
+- **許可データセット:** `{ALLOWED_DATASET}`
+- **最大課金スキャン上限:** `{MAX_BYTES_BILLED // (1024 * 1024)} MB`（累計）
+- **タイムアウト制限:** `20秒 / ステップ`、`合計 45秒`
 - **Storage Backend:** `{"GCS" if store.backend_name == "gcs" else "Local"}`
-- **Fallback:** `{fallback_status}`
-- **GCP_PROJECT_ID:** `{"Configured" if has_project else "Missing"}`
-- **GEMINI_API_KEY:** `{"Configured" if has_gemini_key else "Missing"}`
-- **DEEPSEEK_API_KEY:** `{"Configured" if has_deepseek_key else "Missing"}`
+- **フォールバック:** `{fallback_status}`
+- **GCP_PROJECT_ID:** `{"設定済み" if has_project else "未設定"}`
+- **GEMINI_API_KEY:** `{"設定済み" if has_gemini_key else "未設定"}`
+- **DEEPSEEK_API_KEY:** `{"設定済み" if has_deepseek_key else "未設定"}`
 """
         )
 
@@ -924,20 +953,18 @@ def _validate_runtime_env(selected_provider: str) -> tuple[str, str] | None:
     project_id = os.environ.get("GCP_PROJECT_ID", "").strip()
     if not project_id:
         st.error(
-            "Environment variable `GCP_PROJECT_ID` is not set. "
-            "Set it in PowerShell before running queries."
+            "環境変数 `GCP_PROJECT_ID` が設定されていません。"
+            "クエリを実行する前に PowerShell または環境設定で指定してください。"
         )
         return None
 
     if selected_provider == "gemini" and not os.environ.get("GEMINI_API_KEY", "").strip():
-        st.error(
-            "Environment variable `GEMINI_API_KEY` is not set for the selected Gemini provider."
-        )
+        st.error("選択中の Gemini プロバイダー用の環境変数 `GEMINI_API_KEY` が設定されていません。")
         return None
 
     if selected_provider == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
         st.error(
-            "Environment variable `DEEPSEEK_API_KEY` is not set for the selected DeepSeek provider."
+            "選択中の DeepSeek プロバイダー用の環境変数 `DEEPSEEK_API_KEY` が設定されていません。"
         )
         return None
 
@@ -948,10 +975,10 @@ def _validate_runtime_env(selected_provider: str) -> tuple[str, str] | None:
 def _validate_distill_provider_env(selected_provider: str) -> bool:
     """Verify API key availability for memory distillation."""
     if selected_provider == "gemini" and not os.environ.get("GEMINI_API_KEY", "").strip():
-        st.error("Environment variable `GEMINI_API_KEY` is not set for memory distillation.")
+        st.error("ナレッジ抽出用の環境変数 `GEMINI_API_KEY` が設定されていません。")
         return False
     if selected_provider == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        st.error("Environment variable `DEEPSEEK_API_KEY` is not set for memory distillation.")
+        st.error("ナレッジ抽出用の環境変数 `DEEPSEEK_API_KEY` が設定されていません。")
         return False
     return True
 
@@ -1005,10 +1032,10 @@ def _execute_fast_turn(
     try:
         schema_yml = get_dbt_metadata()
     except OSError as exc:
-        st.error(f"Failed to load dbt marts metadata: {exc}")
+        st.error(f"dbt marts メタデータの読み込みに失敗しました：{exc}")
         return None
 
-    with st.spinner("Generating & validating read-only BigQuery SQL..."):
+    with st.spinner("読み取り専用 BigQuery SQL を生成・検証中..."):
         try:
             sql_result = generate_sql_with_meta(
                 project_id=project_id,
@@ -1017,7 +1044,7 @@ def _execute_fast_turn(
                 provider=selected_provider,
             )
         except Exception as exc:
-            st.error(f"SQL Generation Error: {exc}")
+            st.error(f"SQL 生成エラー：{exc}")
             return None
 
         try:
@@ -1039,25 +1066,25 @@ def _execute_fast_turn(
                     masked_pii_count=total_masked_pii,
                 ),
             )
-            st.error(f"Blocked by Read-Only Guardrail: {exc}")
+            st.error(f"読み取り専用ガードレールによりブロックされました：{exc}")
             raw_preview = extract_sql(sql_result.text)
             if raw_preview:
-                with st.expander("エージェント思考・ツール実行ログ / 技术细节", expanded=False):
-                    st.markdown("**Blocked Output (Not Executed)**")
+                with st.expander("エージェント思考・ツール実行ログ", expanded=False):
+                    st.markdown("**ブロックされた出力（未実行）**")
                     st.code(raw_preview, language="sql")
             return None
 
-    with st.spinner("Executing BigQuery query (100 MB billing cap)..."):
+    with st.spinner("BigQuery クエリを実行中（課金上限 100 MB）..."):
         try:
             bq_client = get_bq_client(project_id, bq_location)
             rows, bytes_processed, bytes_billed = run_safe_query(bq_client, safe_sql)
         except Exception as exc:
-            st.error(f"BigQuery Execution / Cost Guardrail Error: {exc}")
-            with st.expander("エージェント思考・ツール実行ログ / 技术细节", expanded=False):
+            st.error(f"BigQuery 実行／コストガードレールエラー：{exc}")
+            with st.expander("エージェント思考・ツール実行ログ", expanded=False):
                 st.code(safe_sql, language="sql")
             return None
 
-    with st.spinner("Summarizing operations insights..."):
+    with st.spinner("運営インサイトを要約中..."):
         try:
             summary_result = summarize_answer_with_meta(
                 question=effective_question,
@@ -1066,7 +1093,7 @@ def _execute_fast_turn(
                 provider=selected_provider,
             )
         except Exception as exc:
-            st.error(f"Summarization Error: {exc}")
+            st.error(f"回答サマリー生成エラー：{exc}")
             return None
 
     _, answer_masked = mask_pii_data(str(summary_result.text or "").strip())
@@ -1135,10 +1162,10 @@ def _execute_react_turn(
                 telemetry_store=telemetry_store,
             )
         except SecurityViolationError as exc:
-            st.error(f"Blocked by Read-Only Guardrail (Hard Halt): {exc}")
+            st.error(f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}")
             return None
         except Exception as exc:
-            st.error(f"ReAct Agent Error: {exc}")
+            st.error(f"ReAct エージェント実行エラー：{exc}")
             return None
 
     meta_payload: dict[str, Any] = {
@@ -1170,9 +1197,9 @@ def _render_hitl_distillation_panel(
         return
 
     st.divider()
-    if st.button("✨ 提炼本对话有价值知识", key="distill_memories_btn"):
+    if st.button("✨ この会話から有益な知見を抽出", key="distill_memories_btn"):
         if _validate_distill_provider_env(selected_provider):
-            with st.spinner("正在提炼可跨会话复用的运营知识候选..."):
+            with st.spinner("セッションをまたいで再利用可能な運営知見候補を抽出中..."):
                 try:
                     candidates = distill_session_memories(
                         messages=messages,
@@ -1180,7 +1207,7 @@ def _render_hitl_distillation_panel(
                         provider=selected_provider,
                     )
                 except Exception as exc:
-                    st.error(f"知识提炼失败：{exc}")
+                    st.error(f"知見の抽出に失敗しました：{exc}")
                     candidates = None
 
             if candidates is not None:
@@ -1192,7 +1219,7 @@ def _render_hitl_distillation_panel(
 
     candidates = st.session_state.get("distill_candidates") or []
     if st.session_state.get("distill_empty_notice") and not candidates:
-        st.info("本次对话暂未发现需长期沉淀的新规律")
+        st.info("今回の会話では、長期メモリとして登録すべき新たな知見は見つかりませんでした。")
         return
 
     if not candidates:
@@ -1205,8 +1232,10 @@ def _render_hitl_distillation_panel(
     }
     batch_id = int(st.session_state.get("distill_batch_id", 0))
 
-    st.subheader("待确认知识候选 (Human-in-the-Loop)")
-    st.caption("请人工核对并可微调标题与正文；勾选确认后将写入长期记忆库。")
+    st.subheader("確認待ちの知見候補 (Human-in-the-Loop)")
+    st.caption(
+        "タイトルと内容をご確認のうえ必要に応じて編集し、チェックを入れて長期メモリへ保存してください。"
+    )
 
     selected_entries: list[dict[str, Any]] = []
     for idx, cand in enumerate(candidates):
@@ -1220,35 +1249,35 @@ def _render_hitl_distillation_panel(
             top_left, top_right = st.columns([0.72, 0.28], vertical_alignment="center")
             with top_left:
                 keep = st.checkbox(
-                    "勾选收录此条目",
+                    "この項目を保存対象に含める",
                     value=True,
                     key=f"distill_keep_{batch_id}_{idx}",
                 )
             with top_right:
                 st.badge(
-                    f"{cat} · 置信度 {confidence:.2f}",
+                    f"{cat} · 信頼度 {confidence:.2f}",
                     color=badge_color,
                 )
 
             if supersedes_id:
                 old_title = str(sup_item.get("title") or "") if isinstance(sup_item, dict) else ""
                 target_label = f"`{supersedes_id}`" + (
-                    f"（原条目：{old_title}）" if old_title else ""
+                    f"（旧エントリ：{old_title}）" if old_title else ""
                 )
-                st.warning(f"确认写入后将替代旧条目：{target_label}")
+                st.warning(f"保存確定後、以下の旧エントリを置換します：{target_label}")
 
             edited_title = st.text_input(
-                "标题",
+                "タイトル",
                 value=str(cand.get("title") or ""),
                 key=f"distill_title_{batch_id}_{idx}",
             )
             edited_content = st.text_area(
-                "知识正文",
+                "知見の内容",
                 value=str(cand.get("content") or ""),
                 key=f"distill_content_{batch_id}_{idx}",
                 height=90,
             )
-            st.caption(f"核验证据：{cand.get('evidence', '')} | 置信度：{confidence:.2f}")
+            st.caption(f"根拠データ：{cand.get('evidence', '')} | 信頼度：{confidence:.2f}")
 
             if keep:
                 selected_entries.append(
@@ -1264,24 +1293,24 @@ def _render_hitl_distillation_panel(
 
     with st.container(horizontal=True):
         confirm_clicked = st.button(
-            "确认写入知识库",
+            "長期メモリに保存",
             type="primary",
             key="distill_confirm_btn",
         )
         cancel_clicked = st.button(
-            "取消",
+            "キャンセル",
             key="distill_cancel_btn",
         )
 
     if confirm_clicked:
         if not selected_entries:
-            st.warning("请至少勾选一条待写入的知识条目。")
+            st.warning("保存する知見を少なくとも1件以上選択してください。")
             return
         if any(
             not str(entry["title"]).strip() or not str(entry["content"]).strip()
             for entry in selected_entries
         ):
-            st.warning("已勾选条目的标题和正文不能为空。")
+            st.warning("選択した項目のタイトルと内容は空にできません。")
             return
 
         source_session_id = current_session.get("session_id")
@@ -1301,7 +1330,8 @@ def _render_hitl_distillation_panel(
 
         _clear_distill_state()
         st.session_state["distill_flash_success"] = (
-            f"已写入 {written_count} 条长期知识至 `{actor_id}` 知识库，下一轮对话将立即生效。"
+            f"{written_count} 件の長期知見を `{actor_id}` のメモリライブラリに保存しました。"
+            "次のターンから即座に反映されます。"
         )
         st.rerun()
 
@@ -1328,11 +1358,11 @@ def _run_submitted_turn(
         try:
             parsed_attachments = parse_attachments(raw_files)
         except Exception as exc:
-            st.error(f"附件解析失败：{exc}")
+            st.error(f"添付ファイルの解析に失敗しました：{exc}")
             return False
 
     if not question_text:
-        st.warning("Please enter a question or attach a valid file.")
+        st.warning("質問を入力するか、有効なファイルを添付してください。")
         return False
 
     user_msg = _build_user_message(question_text, parsed_attachments)
@@ -1398,7 +1428,7 @@ def main() -> None:
     """Render the Streamlit multi-tenant LiveOps AI Data Analytics Demo page."""
     tenant_cfg = _tenant_config.load_tenant_config()
     st.set_page_config(
-        page_title=f"{tenant_cfg.display_name} - AI Data Analytics Demo",
+        page_title=f"{tenant_cfg.display_name} - LiveOps AI データ分析ワークスペース",
         page_icon="🛡️",
         layout="wide",
         initial_sidebar_state="expanded",
@@ -1408,7 +1438,7 @@ def main() -> None:
     try:
         store = get_workspace_store(bucket_name)
     except Exception as exc:
-        st.error(f"Failed to initialize WorkspaceStore: {exc}")
+        st.error(f"WorkspaceStore の初期化に失敗しました：{exc}")
         return
 
     st.session_state.setdefault("active_actor_id", DEFAULT_ACTOR_ID)
@@ -1419,7 +1449,7 @@ def main() -> None:
 
     selected_provider, selected_mode, actor_id = _render_sidebar(store, tenant_cfg=tenant_cfg)
 
-    st.title(f"{tenant_cfg.display_name} - AI Data Analytics Demo")
+    st.title(f"{tenant_cfg.display_name} - LiveOps AI データ分析ワークスペース")
     st.caption(
         f"[{tenant_cfg.display_name} ({tenant_cfg.game_id})] "
         "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*) + "
@@ -1437,14 +1467,16 @@ def main() -> None:
     history_messages = list(current_session.get("messages") or [])
     if not history_messages:
         st.info(
-            f"欢迎使用 {tenant_cfg.display_name} ({tenant_cfg.game_id}) 多轮运营分析工作台！"
-            "可直接提问、点击左侧预设问题，或上传截图 / PDF / CSV / TXT 附件。"
+            f"{tenant_cfg.display_name} ({tenant_cfg.game_id}) "
+            "マルチターン運営分析ワークスペースへようこそ！"
+            "質問を入力するか、左側のプリセット質問をクリック、"
+            "または画像 / PDF / CSV / TXT ファイルを添付して分析を開始してください。"
         )
     else:
         _render_chat_history(history_messages)
 
     chat_submission = st.chat_input(
-        "Ask an operations question or attach images / PDF / CSV / TXT...",
+        "運営に関する質問を入力、または画像 / PDF / CSV / TXT を添付してください...",
         accept_file="multiple",
         file_type=list(ALLOWED_UPLOAD_TYPES),
         key="chat_input",
@@ -1458,7 +1490,7 @@ def main() -> None:
                 tenant_cfg=tenant_cfg,
             )
         except Exception as exc:
-            st.error(f"附件读取失败：{exc}")
+            st.error(f"添付ファイルの読み込みに失敗しました：{exc}")
             question_text, raw_files = "", []
     elif pending_preset:
         question_text, raw_files = str(pending_preset).strip(), []

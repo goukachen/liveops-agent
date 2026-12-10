@@ -17,7 +17,7 @@ Android/JPのSTG_08で強制終了バグにより進行が物理的にブロッ�
 - **Confidence**: `0.90`
 - **Evidence Metrics**: DAU下降25%, 联系 [MASKED_EMAIL]
 
-限定卡池第4天进入长草期，建议开启复刻活动。
+限定ガチャ開催4日目から虚無期間（イベントの谷間）に入るため、復刻イベントや追加ミッションの投入を推奨。
 ## [2026-12-06] STG_12 boss-crash bug drives cross-platform VIP churn risk and CS surge
 - **Category**: `anomaly_postmortem`
 - **Confidence**: `0.92`

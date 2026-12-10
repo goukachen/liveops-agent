@@ -64,7 +64,7 @@ worth remembering for future conversations.
 
 ### Strict Anti-Hallucination & Governance Rules
 1. **Durable Knowledge Only**: NEVER store transient daily/weekly metrics or one-off numbers
-   (for example: "昨天营收 31 万日元" / "yesterday's revenue was 310,000 JPY" /
+   (for example: "昨日の売上は31万円" / "yesterday's revenue was 310,000 JPY" /
    "today's DAU was 4,200"). Only distill rules, definitions, workflows, preferences, or
    structural findings that remain valid across future sessions.
 2. **Replace & Supersede**: Check the Existing Memory Index below. If a newly confirmed fact
@@ -75,14 +75,26 @@ worth remembering for future conversations.
    personal names).
 4. **High Precision**: If no durable knowledge exists in this conversation,
    return `{{"candidates": []}}`. Never force or fabricate memories.
-5. **Strict Output Format**: Output ONLY a single JSON object matching this exact schema:
+5. **Output Language & Japanese Mobile Gaming Community Terminology (Japanese ONLY)**:
+   - Regardless of the language used in the conversation transcript (Japanese, Chinese, or
+     English), `"title"`, `"content"`, and `"evidence"` for EVERY candidate MUST be written
+     strictly in natural, professional business Japanese (Japanese ONLY). Standard English
+     technical/KPI identifiers (e.g., `DAU`, `ARPPU`, `LTV`, `SLA`, `user_id`,
+     `fct_daily_kpi_summary`) may be kept where appropriate, but NEVER output Chinese sentences
+     or Chinese gaming slang.
+   - Follow authentic Japanese mobile gaming (ソシャゲ / モバイルゲーム運営) terminology such as
+     「虚無期間」「イベントの谷間（凪期間）」「ガチャ更新の端境期」「課金モチベーション / 課金控え」
+     「高難度ステージでの詰まり」「離脱防止施策 / リテンション対策」「スタミナ消費先・周回目標」.
+   - Strictly NEVER use Chinese community expressions or literal kanji calques such as
+     「長草期」「长草期」「氪金」「劝退」「白嫖」「欧皇」.
+6. **Strict Output Format**: Output ONLY a single JSON object matching this exact schema:
 {{
   "candidates": [
     {{
       "category": "{allowed_categories}",
-      "title": "Concise descriptive title",
-      "content": "Clear, reusable rule/preference/workflow/insight statement",
-      "evidence": "Direct verifiable quote or metric reference from this conversation",
+      "title": "簡潔で分かりやすい日本語タイトル",
+      "content": "今後のセッションでも再利用可能なルール・設定・手順・知見（日本語のみ）",
+      "evidence": "会話ログから直接確認できる根拠・数値参照（日本語のみ）",
       "confidence": 0.88,
       "supersedes_id": null
     }}

@@ -881,11 +881,11 @@ def test_app_fast_mode_telemetry_and_streamlit_finops_dashboard(
         # Before turn: 2 persisted runs -> 25.00 MB cumulative, fallback 50.0%, security 1
         assert len(at.metric) >= 5
         metric_map = {m.label: m.value for m in at.metric}
-        assert metric_map["24h 运行数"] == "2"
-        assert metric_map["平均耗时"] == "2.50 s"
-        assert metric_map["24h 累计计费 MB"] == "25.00 MB"
-        assert metric_map["降级率 %"] == "50.0%"
-        assert metric_map["安全拦截次数"] == "1"
+        assert metric_map["24h 実行回数"] == "2"
+        assert metric_map["平均応答時間"] == "2.50 s"
+        assert metric_map["24h 累計課金 MB"] == "25.00 MB"
+        assert metric_map["フォールバック率 %"] == "50.0%"
+        assert metric_map["セキュリティブロック数"] == "1"
 
         assert len(at.progress) == 1
         assert "5.00 MB / 100.00 MB" in at.progress[0].text
@@ -896,8 +896,8 @@ def test_app_fast_mode_telemetry_and_streamlit_finops_dashboard(
         assert not at.error
 
         updated_metrics = {m.label: m.value for m in at.metric}
-        assert updated_metrics["24h 运行数"] == "3"
-        assert updated_metrics["24h 累计计费 MB"] == "35.00 MB"
+        assert updated_metrics["24h 実行回数"] == "3"
+        assert updated_metrics["24h 累計課金 MB"] == "35.00 MB"
         assert "10.00 MB / 100.00 MB" in at.progress[0].text
         assert any("execute_readonly_bigquery(ok)" in c.value for c in at.caption)
     finally:

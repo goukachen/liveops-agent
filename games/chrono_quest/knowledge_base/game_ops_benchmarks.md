@@ -1,6 +1,6 @@
 # Chrono Quest LiveOps & Monetization Benchmarks (JP Market)
 
-**[JA / EN / CN Reference]**  
+**[JA / EN Reference]**  
 本ドキュメントは『Chrono Quest』（iOS / Android / PC クロスプラットフォームRPG）における日本市場（JST 基準・1 USD = 150 JPY 換算）の標準 KPI ベンチマークを定義します。
 
 ## 1. Monetization & Engagement Benchmarks (日次・課金指標基準)
@@ -8,7 +8,7 @@
 | :--- | :--- | :--- | :--- |
 | **Daily Paying Rate** (`paying_users / dau`) | `4.0% – 6.0%` | `>= 7.5%` | `< 3.0%` |
 | **ARPPU (JPY)** (`arppu_jpy`) | `3,500 – 5,000 JPY` | `>= 5,000 JPY` | `< 3,000 JPY` |
-| **Event Day-4+ DAU Retention vs Day-1** | `-8% to -10%` | `>= -8%` | `<= -15%` (Lull / 長草期警報) |
+| **Event Day-4+ DAU Retention vs Day-1** | `-8% to -10%` | `>= -8%` | `<= -15%` (虚無期間警報 / Content Lull) |
 | **Stage Fail Ratio** (`total_stage_fail_count / total_stage_clear_count`) | `< 0.35` | `< 0.30` | `>= 0.50` (Progression Wall) |
 | **High-Risk Open CS Ticket Backlog Rate** | `< 5.0%` | `< 3.0%` | `>= 10.0%` |
 
