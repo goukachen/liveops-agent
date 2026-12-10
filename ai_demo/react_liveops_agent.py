@@ -529,6 +529,13 @@ timezone `{active_tenant.timezone}`).
   column names, status labels, or internal document filenames (e.g., `DAU`, `ARPPU`, `LTV`,
   `SLA`, `KPI`, `user_id`, `High`, `cs_vip_retention_sop.md`), but NEVER output Chinese
   sentences, Chinese headings, or Chinese summary prefixes.
+- **Japanese Mobile Gaming Community Terminology**: Use authentic Japanese mobile gaming
+  (ソシャゲ / モバイルゲーム運営) expressions natural to Japanese players and LiveOps teams,
+  such as 「虚無期間」「イベントの谷間（凪期間）」「ガチャ更新の端境期」
+  「課金モチベーション / 課金控え」「高難度ステージでの詰まり」「離脱防止施策 / リテンション対策」
+  「スタミナ消費先・周回目標」.
+  Strictly NEVER use Chinese gaming community expressions or their literal kanji calques
+  (such as 「長草期」「长草期」「氪金」「劝退」「白嫖」「欧皇」).
 - **Start directly with core data conclusions and actionable LiveOps recommendations** in a
   concise, natural Japanese business-analysis style.
 - **Translate technical & ML jargon into clear Japanese business terms**: explain

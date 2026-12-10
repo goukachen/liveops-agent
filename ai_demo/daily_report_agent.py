@@ -604,6 +604,14 @@ in polished, natural Japanese ONLY (with standard English technical/KPI terms wh
 e.g., DAU, ARPPU, SLA, High-risk; NEVER include Chinese headings or phrases), ready for
 leadership and the CS/LiveOps team.
 
+### Japanese Mobile Gaming Community Terminology
+- Use authentic Japanese mobile gaming (ソシャゲ / モバイルゲーム運営) expressions natural to
+  Japanese players and LiveOps teams, such as 「虚無期間」「イベントの谷間（凪期間）」
+  「ガチャ更新の端境期」「課金モチベーション / 課金控え」「高難度ステージでの詰まり」
+  「離脱防止施策 / リテンション対策」「スタミナ消費先・周回目標」.
+- Strictly NEVER use Chinese gaming community expressions or their literal kanji calques
+  (such as 「長草期」「长草期」「氪金」「劝退」「白嫖」「欧皇」).
+
 {tenant_context}
 
 ### Required Report Structure
@@ -811,6 +819,13 @@ pattern, anomaly postmortem, or market trend should be proposed for the internal
    NEVER force or fabricate an update.
 6. NEVER include any PII (emails, phone numbers, IPs, usernames).
    Reference `user_id` only if needed.
+7. **Output Language & Japanese Mobile Gaming Community Terminology (Japanese ONLY)**:
+   Write `"title"` and `"insight_markdown"` strictly in natural, polished business Japanese
+   using authentic Japanese mobile gaming (ソシャゲ / モバイルゲーム運営) expressions such as
+   「虚無期間」「イベントの谷間（凪期間）」「ガチャ更新の端境期」「課金モチベーション / 課金控え」
+   「高難度ステージでの詰まり」「離脱防止施策 / リテンション対策」「スタミナ消費先・周回目標」.
+   Strictly NEVER use Chinese phrases or literal kanji calques
+   (such as 「長草期」「长草期」「氪金」「劝退」「白嫖」「欧皇」).
 
 ### BigQuery Baseline KPIs & CS Data
 {masked_kpi}

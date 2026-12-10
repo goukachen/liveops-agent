@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import sys
@@ -14,6 +15,7 @@ import pytest
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+import ai_demo.app as app
 import ai_demo.daily_report_agent as daily_report_agent
 import ai_demo.react_liveops_agent as react_liveops_agent
 import ai_demo.text_to_sql_demo as text_to_sql_demo
@@ -29,6 +31,7 @@ from ai_demo.attachment_parser import (
 )
 from ai_demo.memory_distiller import (
     DISTILL_CONFIDENCE_THRESHOLD,
+    build_distillation_prompt,
     distill_session_memories,
     parse_and_filter_candidates,
 )
@@ -617,7 +620,9 @@ def test_distill_session_memories_masks_conversation_and_calls_llm(
     assert "lead@example.com" not in call["prompt"]
     assert "[MASKED_EMAIL]" in call["prompt"]
     assert existing_idx in call["prompt"]
-    assert "昨天营收" in call["prompt"] or "transient daily/weekly metrics" in call["prompt"]
+    assert "昨日の売上は31万円" in call["prompt"]
+    assert "昨天营收" not in call["prompt"]
+    assert "transient daily/weekly metrics" in call["prompt"]
 
     assert len(res) == 1
     assert res[0]["category"] == "workflows"
@@ -924,3 +929,208 @@ def test_run_react_agent_history_multimodal_gemini_and_deepseek_graceful_skip(
     assert fb_res["answer"] == "Fallback DeepSeek answered safely."
     assert "scanned_doc.pdf" in fallback_ds_questions[0]
     assert "skipped" in fallback_ds_questions[0].lower()
+
+
+# ----------------------------------------------------------------------
+# 6. Anti-Regression: Japanese UI, JP Gaming Terminology & KB Cleanliness
+# ----------------------------------------------------------------------
+
+
+def test_app_ui_strings_strictly_japanese_no_chinese_residuals() -> None:
+    """Ensure ai_demo/app.py has zero Chinese UI strings and uses natural Japanese labels."""
+    app_path = Path(app.__file__).resolve()
+    app_source = app_path.read_text(encoding="utf-8")
+
+    tree = ast.parse(app_source)
+    string_literals = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    joined_literals = "\n".join(string_literals)
+
+    forbidden_cn_phrases = (
+        "提炼本对话",
+        "欢迎使用",
+        "新建对话",
+        "导出 Markdown",
+        "FinOps 与可观测性",
+        "语义指标字典",
+        "历史对话",
+        "长期记忆",
+        "已沉淀知识库",
+        "技术细节",
+        "附件解析失败",
+        "附件读取失败",
+        "已自动脱敏",
+        "最近一次工具",
+        "确认写入知识库",
+        "待确认知识候选",
+        "重点关卡失败率",
+        "多币种汇率波动",
+        "长草期",
+        "長草期",
+    )
+    for phrase in forbidden_cn_phrases:
+        assert phrase not in app_source, f"Forbidden Chinese UI phrase {phrase!r} in app.py"
+        assert phrase not in joined_literals
+
+    # Also block simplified-Chinese-only characters inside user-facing string literals.
+    simplified_only_chars = set("这们为对设历记显获请暂删仅关卡币汇营长氪劝")
+    for lit in string_literals:
+        found = simplified_only_chars.intersection(lit)
+        assert not found, f"Simplified Chinese char(s) {sorted(found)} in app.py literal: {lit!r}"
+
+    expected_jp_ui = (
+        "+ 新規チャット",
+        "Markdown エクスポート",
+        "セマンティック指標辞書 (Semantic Metrics)",
+        "FinOps・オブザーバビリティ (24h Health & Session Budget)",
+        "✨ この会話から有益な知見を抽出",
+        "🧠 長期メモリライブラリ (Memory Store)",
+        "エージェント思考・ツール実行ログ",
+    )
+    for jp_label in expected_jp_ui:
+        assert jp_label in app_source, f"Missing Japanese UI label {jp_label!r} in app.py"
+
+
+def test_distiller_and_agent_prompts_enforce_jp_native_gaming_terminology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify distiller and agent prompts mandate natural JP mobile gaming terms and ban slang."""
+    required_jp_terms = (
+        "虚無期間",
+        "イベントの谷間",
+        "高難度ステージでの詰まり",
+        "課金モチベーション",
+    )
+    forbidden_slang_examples = ("長草期", "长草期", "氪金", "劝退")
+
+    distill_prompt = build_distillation_prompt(
+        messages=[
+            {"role": "user", "content": "イベント4日目のDAU低下について振り返りたい。"},
+            {"role": "assistant", "content": "4日目以降の施策を整理します。"},
+        ]
+    )
+    assert "昨日の売上は31万円" in distill_prompt
+    assert "昨天营收" not in distill_prompt
+    assert "Japanese ONLY" in distill_prompt
+    assert "NEVER output Chinese" in distill_prompt
+    assert "Strictly NEVER use" in distill_prompt
+    for term in required_jp_terms:
+        assert term in distill_prompt
+    for slang in forbidden_slang_examples:
+        assert slang in distill_prompt  # Explicitly listed inside the prohibition rule
+
+    react_prompt = react_liveops_agent._build_system_prompt(DUMMY_PROJECT_ID)
+    assert "Japanese Mobile Gaming Community Terminology" in react_prompt
+    assert "Strictly NEVER use" in react_prompt
+    for term in required_jp_terms:
+        assert term in react_prompt
+    for slang in forbidden_slang_examples:
+        assert slang in react_prompt
+
+    captured_sql_summary_prompts: list[str] = []
+    monkeypatch.setattr(
+        text_to_sql_demo,
+        "call_llm_with_meta",
+        lambda prompt, temperature=0.0, provider=None: (
+            captured_sql_summary_prompts.append(prompt)
+            or text_to_sql_demo.LLMResult(
+                text="直近の傾向をまとめました。",
+                provider="gemini",
+                model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+                used_fallback=False,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        text_to_sql_demo,
+        "fetch_jp_appstore_top_grossing_games",
+        lambda limit=20: "1. **Chrono Quest** — Studio (`Games`)",
+    )
+    text_to_sql_demo.summarize_answer_with_meta(
+        question="Summarize DAU trend.",
+        sql="SELECT metric_date_jst, dau FROM analytics_marts.fct_daily_kpi_summary",
+        rows=[{"metric_date_jst": "2026-12-08", "dau": 1000}],
+    )
+    assert len(captured_sql_summary_prompts) == 1
+    sql_summary_prompt = captured_sql_summary_prompts[0]
+    assert "Japanese Mobile Gaming Community Terminology" in sql_summary_prompt
+    assert "Strictly NEVER use" in sql_summary_prompt
+    for term in required_jp_terms:
+        assert term in sql_summary_prompt
+    for slang in forbidden_slang_examples:
+        assert slang in sql_summary_prompt
+
+    captured_daily_prompts: list[str] = []
+    monkeypatch.setattr(
+        daily_report_agent,
+        "call_llm_with_meta",
+        lambda prompt, temperature=0.0, provider=None, timeout_seconds=None: (
+            captured_daily_prompts.append(prompt)
+            or text_to_sql_demo.LLMResult(
+                text="# Daily Report",
+                provider="gemini",
+                model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+                used_fallback=False,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        daily_report_agent,
+        "fetch_jp_appstore_top_grossing_games",
+        lambda limit=20: "1. **Chrono Quest** — Studio (`Games`)",
+    )
+    daily_report_agent.generate_daily_report(
+        report_date_jst="2026-12-08",
+        generated_at_jst="2026-12-08 09:00 JST",
+        kpi_rows=[{"metric_date_jst": "2026-12-08", "dau": 1000}],
+        high_risk_rows=[],
+        drilldown=daily_report_agent.DrilldownResult(
+            needs_drilldown=False,
+            reason="Normal",
+            executed=False,
+        ),
+    )
+    assert len(captured_daily_prompts) == 1
+    daily_prompt = captured_daily_prompts[0]
+    assert "Japanese Mobile Gaming Community Terminology" in daily_prompt
+    assert "Strictly NEVER use" in daily_prompt
+    for term in required_jp_terms:
+        assert term in daily_prompt
+    for slang in forbidden_slang_examples:
+        assert slang in daily_prompt
+
+
+def test_chrono_quest_knowledge_base_has_no_lull_calques() -> None:
+    """Verify all Markdown files in games/chrono_quest/knowledge_base/ omit 長草期 / 长草期."""
+    kb_dir = Path(__file__).resolve().parent.parent / "games" / "chrono_quest" / "knowledge_base"
+    md_files = sorted(kb_dir.rglob("*.md"))
+    assert len(md_files) >= 5
+
+    for md_path in md_files:
+        text = md_path.read_text(encoding="utf-8")
+        assert "長草期" not in text, f"Found '長草期' in {md_path}"
+        assert "长草期" not in text, f"Found '长草期' in {md_path}"
+
+    benchmarks_text = (kb_dir / "game_ops_benchmarks.md").read_text(encoding="utf-8")
+    assert "虚無期間警報" in benchmarks_text
+
+    postmortem_text = (kb_dir / "internal_docs" / "event_postmortem_limited_gacha.md").read_text(
+        encoding="utf-8"
+    )
+    assert "虚無期間（イベントの谷間" in postmortem_text
+    assert "历史限定卡池复盘报告" not in postmortem_text
+
+    roadmap_text = (kb_dir / "internal_docs" / "liveops_roadmap_next_month.md").read_text(
+        encoding="utf-8"
+    )
+    assert "虚無期間（イベントの谷間）" in roadmap_text
+    assert "下月版本与活动排期备忘" not in roadmap_text
+
+    insights_text = (kb_dir / "internal_docs" / "auto_insights_log.md").read_text(encoding="utf-8")
+    for date_anchor in ("## [2026-12-01]", "## [2099-01-01]", "## [2026-12-06]", "## [2026-12-08]"):
+        assert date_anchor in insights_text
+    assert "限定卡池第4天进入长草期" not in insights_text
+    assert "虚無期間（イベントの谷間）" in insights_text

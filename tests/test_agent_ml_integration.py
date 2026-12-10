@@ -841,7 +841,7 @@ def test_streamlit_app_chat_memory_and_multimodal_structure() -> None:
     assert "export_session_markdown" in app_source
     assert "SecurityViolationError" in app_source
     assert "to_session_metadata" in app_source
-    assert 'st.expander("🧠 已沉淀知识库 (Memory Store)"' in app_source
+    assert 'st.expander("🧠 長期メモリライブラリ (Memory Store)"' in app_source
     assert "use_container_width" not in app_source
     assert len(app.PRESET_QUESTIONS) >= 5
     assert app.ACTOR_ROLES == ("default_operator", "liveops_lead", "cs_manager")
@@ -937,7 +937,7 @@ def test_streamlit_apptest_chat_turn_and_hitl_distillation_offline(
         at.button(key="distill_confirm_btn").click().run()
         assert not at.exception
         assert not at.error
-        assert any("已写入 1 条长期知识" in msg.value for msg in at.success)
+        assert any("1 件の長期知見を" in msg.value for msg in at.success)
 
         sessions_dir = tmp_path / "chat_sessions" / "default_operator"
         memories_file = tmp_path / "memory_store" / "default_operator" / "workflows.json"
@@ -1050,7 +1050,7 @@ def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
         history_messages=[],
     )
     assert ok_empty is False
-    assert any("附件解析失败" in err for err in fake_st.errors)
+    assert any("添付ファイルの解析に失敗しました" in err for err in fake_st.errors)
 
     # 2. Oversized file
     fake_st.errors.clear()
@@ -1065,7 +1065,7 @@ def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
         history_messages=[],
     )
     assert ok_oversized is False
-    assert any("附件解析失败" in err for err in fake_st.errors)
+    assert any("添付ファイルの解析に失敗しました" in err for err in fake_st.errors)
 
     # 3. Unsupported extension
     fake_st.errors.clear()
@@ -1080,7 +1080,7 @@ def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
         history_messages=[],
     )
     assert ok_unsupported is False
-    assert any("附件解析失败" in err for err in fake_st.errors)
+    assert any("添付ファイルの解析に失敗しました" in err for err in fake_st.errors)
 
     # 4. Real encrypted PDF (raises pypdf.errors.FileNotDecryptedError internally)
     writer = PdfWriter()
@@ -1102,7 +1102,7 @@ def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
         history_messages=[],
     )
     assert ok_encrypted is False
-    assert any("附件解析失败" in err for err in fake_st.errors)
+    assert any("添付ファイルの解析に失敗しました" in err for err in fake_st.errors)
 
     # 5. Corrupt upload objects in _extract_chat_input_payload & app.main()
     class _BrokenUpload:
@@ -1141,7 +1141,7 @@ def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
     monkeypatch.setattr(app, "st", main_fake_st)
     monkeypatch.setattr(app, "get_workspace_store", lambda bucket_name: store)
     app.main()
-    assert any("附件读取失败" in err for err in main_fake_st.errors)
+    assert any("添付ファイルの読み込みに失敗しました" in err for err in main_fake_st.errors)
 
 
 def test_fast_mode_masks_pii_in_question_with_and_without_attachments(
