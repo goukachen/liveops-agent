@@ -34,6 +34,8 @@ CLOUD_RUN_VARIABLES: tuple[str, ...] = (
     "cloud_run_image",
     "cloud_run_min_instances",
     "cloud_run_max_instances",
+    "enable_iap",
+    "iap_access_members",
 )
 
 CLOUD_RUN_OUTPUTS: tuple[str, ...] = (
@@ -41,6 +43,7 @@ CLOUD_RUN_OUTPUTS: tuple[str, ...] = (
     "mcp_server_url",
     "agent_ui_url",
     "cloud_run_deployer_service_account_email",
+    "agent_ui_iap_enabled",
 )
 
 
@@ -129,6 +132,15 @@ def test_cloud_run_variables_defaults_validations_and_length(tf_dir: Path) -> No
     assert re.search(r"default\s*=\s*2\b", max_block)
     assert "var.cloud_run_max_instances >= 1 && var.cloud_run_max_instances <= 20" in max_block
 
+    iap_block = _extract_hcl_block(vars_tf, r'variable\s+"enable_iap"\s*\{')
+    assert re.search(r"type\s*=\s*bool\b", iap_block)
+    assert re.search(r"default\s*=\s*false\b", iap_block)
+
+    members_block = _extract_hcl_block(vars_tf, r'variable\s+"iap_access_members"\s*\{')
+    assert "type        = list(string)" in members_block
+    assert "default     = []" in members_block
+    assert "user|group|domain|serviceAccount" in members_block
+
 
 @pytest.mark.parametrize(
     "root_dir",
@@ -158,7 +170,11 @@ def test_module_outputs_conditional_on_cloud_run() -> None:
     for out_name in CLOUD_RUN_OUTPUTS:
         block = _extract_hcl_block(outputs_tf, rf'output\s+"{re.escape(out_name)}"\s*\{{')
         assert "description" in block
-        assert ": null" in block, f"Output {out_name} must evaluate to null when disabled"
+        if out_name != "agent_ui_iap_enabled":
+            assert ": null" in block, f"Output {out_name} must evaluate to null when disabled"
+
+    iap_out_block = _extract_hcl_block(outputs_tf, r'output\s+"agent_ui_iap_enabled"\s*\{')
+    assert "var.enable_cloud_run && var.enable_iap" in iap_out_block
 
     ar_block = _extract_hcl_block(outputs_tf, r'output\s+"artifact_registry_url"\s*\{')
     assert (
@@ -344,6 +360,32 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     assert 'version = "latest"' in ui_block
     assert "google_secret_manager_secret_iam_member.ai_agent_gemini_secret_accessor" in ui_block
     assert "google_secret_manager_secret_iam_member.ai_agent_deepseek_secret_accessor" in ui_block
+    assert "iap_enabled         = var.enable_iap" in ui_block
+    assert 'name  = "REQUIRE_AUTH_HEADER"' in ui_block
+    assert 'value = "true"' in ui_block
+
+    iap_api_block = _extract_hcl_block(
+        main_tf, r'resource\s+"google_project_service"\s+"iap_api"\s*\{'
+    )
+    assert "var.enable_apis && var.enable_cloud_run && var.enable_iap ? 1 : 0" in iap_api_block
+    assert 'service            = "iap.googleapis.com"' in iap_api_block
+
+    iap_invoker_block = _extract_hcl_block(
+        main_tf,
+        r'resource\s+"google_cloud_run_v2_service_iam_member"\s+"iap_agent_ui_invoker"\s*\{',
+    )
+    assert "count = var.enable_cloud_run && var.enable_iap ? 1 : 0" in iap_invoker_block
+    assert "@gcp-sa-iap.iam.gserviceaccount.com" in iap_invoker_block
+    assert 'role     = "roles/run.invoker"' in iap_invoker_block
+
+    iap_accessors_block = _extract_hcl_block(
+        main_tf,
+        r'resource\s+"google_iap_web_cloud_run_service_iam_member"\s+"agent_ui_iap_accessors"\s*\{',
+    )
+    assert "var.enable_cloud_run && var.enable_iap ? toset(var.iap_access_members) : toset([])" in (
+        iap_accessors_block
+    )
+    assert 'role                   = "roles/iap.httpsResourceAccessor"' in iap_accessors_block
 
 
 def test_cloud_run_deployer_least_privilege_and_wif_binding() -> None:

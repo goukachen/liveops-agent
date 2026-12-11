@@ -79,3 +79,8 @@ output "cloud_run_deployer_service_account_email" {
   description = "Email of the least-privilege cloud-run-deployer service account when Cloud Run is enabled."
   value       = length(google_service_account.cloud_run_deployer) > 0 ? google_service_account.cloud_run_deployer[0].email : null
 }
+
+output "agent_ui_iap_enabled" {
+  description = "Whether Cloud Run native Identity-Aware Proxy (IAP) is enabled on liveops-agent-ui."
+  value       = var.enable_cloud_run && var.enable_iap
+}

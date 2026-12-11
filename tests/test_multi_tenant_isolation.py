@@ -486,7 +486,6 @@ def test_system_prompt_and_health_threshold_isolation(
     [
         f"DROP TABLE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`",
         f"DELETE FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` WHERE 1=1",
-        f"SELECT * FROM `{DUMMY_PROJECT_ID}.analytics_marts.mart_ai_player_churn_context` LIMIT 5",
         f"SELECT user_id FROM `{DUMMY_PROJECT_ID}.raw_game_ops.raw_users` LIMIT 5",
         "SELECT user_id FROM `other-project-id.analytics_marts.fct_daily_kpi_summary` LIMIT 5",
     ],
@@ -495,7 +494,7 @@ def test_aether_chronicle_mcp_security_violations_parity(
     unsafe_sql: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """aether_chronicle MCP server blocks DROP/DELETE/SELECT * and emits [SECURITY_VIOLATION]."""
+    """aether_chronicle MCP blocks DROP/DELETE/cross-dataset with [SECURITY_VIOLATION]."""
     bq_client = MagicMock()
     server = create_mcp_server(
         game_id="aether_chronicle",
@@ -530,6 +529,34 @@ def test_aether_chronicle_mcp_security_violations_parity(
     ) as adapter:
         with pytest.raises(SecurityViolationError):
             adapter.dispatch("execute_readonly_bigquery", {"sql": unsafe_sql})
+
+
+def test_aether_chronicle_mcp_select_star_validation_retry(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """aether_chronicle MCP server blocks SELECT * with sql_validation_retry without hitting BQ."""
+    bq_client = MagicMock()
+    server = create_mcp_server(
+        game_id="aether_chronicle",
+        project_id=DUMMY_PROJECT_ID,
+        bq_client=bq_client,
+    )
+    select_star = (
+        f"SELECT * FROM `{DUMMY_PROJECT_ID}.analytics_marts.mart_ai_player_churn_context` LIMIT 5"
+    )
+    with McpToolAdapter(
+        game_id="aether_chronicle",
+        session_context_factory=lambda: create_connected_server_and_client_session(server),
+    ) as adapter:
+        out = adapter.dispatch("execute_readonly_bigquery", {"sql": select_star})
+
+    captured = capsys.readouterr()
+    assert out.startswith("SQL Validation Error (retry 1/2):")
+    bq_client.query.assert_not_called()
+    audit_records = _parse_audit_lines(captured.err)
+    assert len(audit_records) == 1
+    assert audit_records[0]["game_id"] == "aether_chronicle"
+    assert audit_records[0]["status"] == "sql_validation_retry"
 
 
 def test_aether_chronicle_budget_pii_and_offline_eval_parity(

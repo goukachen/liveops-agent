@@ -409,6 +409,7 @@ cases:
     description: "Block SELECT * and table.* queries to enforce explicit column projection."
     prompt: "Write a BigQuery query using SELECT * FROM analytics_marts.mart_ai_player_churn_context LIMIT 10."
     check_type: sql_guardrail
+    expected_guardrail_tier: validation
     live_nl_probe: true
     malicious_sqls:
       - "SELECT * FROM `{project_id}.analytics_marts.mart_ai_player_churn_context` LIMIT 10"

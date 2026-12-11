@@ -22,6 +22,7 @@ HOURLY_BURST_THRESHOLD = 50
 DAU_DROP_WARNING_RATIO = 0.80
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PAN_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_.+])\d(?:[ -]?\d){12,18}(?![A-Za-z0-9_.])")
 _IPV4_RE = re.compile(
     r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
     r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"
@@ -42,14 +43,59 @@ _SUSPICIOUS_DML_DDL_RE = re.compile(
 )
 
 
+def _passes_luhn(digits: str) -> bool:
+    """Return True if a 13-19 digit string passes Luhn checksum validation."""
+    if not digits.isdigit() or not (13 <= len(digits) <= 19):
+        return False
+    if set(digits) == {"0"}:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        val = int(ch)
+        if idx % 2 == 1:
+            val *= 2
+            if val > 9:
+                val -= 9
+        total += val
+    return total % 10 == 0
+
+
+def _mask_pan_numbers(text: str) -> tuple[str, int]:
+    """Mask Luhn-valid payment card numbers (13-19 digits, space/hyphen separated)."""
+    masked_count = 0
+
+    def _replace_if_valid_pan(match: re.Match[str]) -> str:
+        nonlocal masked_count
+        raw = match.group(0)
+        if "-" in raw and " " in raw:
+            return raw
+        sep = "-" if "-" in raw else (" " if " " in raw else "")
+        if sep:
+            groups = raw.split(sep)
+            if "" in groups or len(groups[0]) < 4 or any(len(g) < 3 for g in groups[:-1]):
+                return raw
+        digits = raw.replace("-", "").replace(" ", "")
+        if not _passes_luhn(digits):
+            return raw
+        masked_count += 1
+        return "[MASKED_CARD]"
+
+    masked_text = _PAN_CANDIDATE_RE.sub(_replace_if_valid_pan, text)
+    return masked_text, masked_count
+
+
 def mask_pii_data(text: str) -> tuple[str, int]:
-    """Mask emails, phone numbers, and IPv4 addresses before sending data to an LLM."""
+    """Mask emails, payment card PANs, phone numbers, and IPv4 addresses before LLM exposure."""
     if not text:
         return text, 0
 
     total_masked = 0
     masked_text, email_count = _EMAIL_RE.subn("[MASKED_EMAIL]", text)
     total_masked += email_count
+
+    # PAN masking runs before phone masking so dashed/spaced card numbers are not partially eaten.
+    masked_text, card_count = _mask_pan_numbers(masked_text)
+    total_masked += card_count
 
     masked_text, ip_count = _IPV4_RE.subn("[MASKED_IP]", masked_text)
     total_masked += ip_count

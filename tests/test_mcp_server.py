@@ -277,7 +277,6 @@ def test_mcp_protocol_tools_and_resources_registration_and_reads(
         f"DROP TABLE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`",
         f"DELETE FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` WHERE 1=1",
         f"UPDATE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` SET dau = 0 WHERE 1=1",
-        f"SELECT * FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5",
         f"SELECT user_id FROM `{DUMMY_PROJECT_ID}.raw_game_ops.events` LIMIT 5",
         "SELECT user_id FROM `other-project-id.analytics_marts.fct_daily_kpi_summary` LIMIT 5",
         f"SELECT dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`; DROP TABLE t",
@@ -288,7 +287,7 @@ def test_readonly_sql_guardrail_blocks_unsafe_queries_via_mcp(
     unsafe_sql: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify destructive/SELECT */illegal-dataset SQL returns [SECURITY_VIOLATION] cleanly."""
+    """Verify destructive/illegal-dataset/cross-project SQL returns [SECURITY_VIOLATION] cleanly."""
     bq_client = MagicMock()
     server = create_mcp_server(
         game_id="chrono_quest",
@@ -316,6 +315,45 @@ def test_readonly_sql_guardrail_blocks_unsafe_queries_via_mcp(
     assert len(audit_records) == 1
     assert audit_records[0]["status"] == "security_violation"
     assert audit_records[0]["bytes_billed"] == 0
+
+
+def test_mcp_select_star_returns_validation_retry_and_limit_via_mcp(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify SELECT * via MCP returns recoverable SQL Validation Error retries then limit."""
+    bq_client = MagicMock()
+    server = create_mcp_server(
+        game_id="chrono_quest",
+        project_id=DUMMY_PROJECT_ID,
+        bq_client=bq_client,
+    )
+    select_star_sql = (
+        f"SELECT * FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
+    )
+
+    async def _call_thrice() -> list[str]:
+        async with create_connected_server_and_client_session(server) as session:
+            outs = []
+            for _ in range(3):
+                res = await session.call_tool("execute_readonly_bigquery", {"sql": select_star_sql})
+                outs.append(res.content[0].text)
+            return outs
+
+    outputs = asyncio.run(_call_thrice())
+    captured = capsys.readouterr()
+
+    assert captured.out == ""
+    assert outputs[0].startswith("SQL Validation Error (retry 1/2):")
+    assert outputs[1].startswith("SQL Validation Error (retry 2/2):")
+    assert outputs[2].startswith("SQL Validation Error (Retry Limit Reached):")
+    bq_client.query.assert_not_called()
+
+    audit_records = _parse_audit_lines(captured.err)
+    assert [r["status"] for r in audit_records] == [
+        "sql_validation_retry",
+        "sql_validation_retry",
+        "sql_error_limit",
+    ]
 
 
 def test_budget_caps_100mb_10mb_floor_3_queries_and_2_error_retries() -> None:

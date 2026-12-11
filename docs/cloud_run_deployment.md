@@ -10,9 +10,9 @@
 
 | 组件 / 维度 | 默认配置 / 安全红线 | 说明 |
 | :--- | :--- | :--- |
-| **Terraform 开关** | `enable_cloud_run = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；仅在显式开启后按需创建云端托管资源。 |
-| **`liveops-mcp-server`** | `ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY"` | 强制仅允许同 GCP 项目内网调用，绑定只读 `ai-agent-reader` SA，仅向 `ai-agent-reader` 授予 `roles/run.invoker`。 |
-| **`liveops-agent-ui`** | IAM 鉴权（**严禁 `allUsers` / `allAuthenticatedUsers`**） | 绑定只读 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；运维人员通过 `gcloud run services proxy` 隧道访问。 |
+| **Terraform 开关** | `enable_cloud_run = false`、`enable_iap = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；按需开启 Cloud Run 与原生 IAP。 |
+| **`liveops-mcp-server`** | `ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY"` + Cloud Run OIDC / 可选 `MCP_AUTH_TOKEN` | 强制仅允许同 GCP 项目内网调用，绑定 `ai-agent-reader` SA；客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token），服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
+| **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**） | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true`）。 |
 | **弹性缩容（Scale-to-Zero）** | `min_instance_count = 0`，`max_instance_count = 2` | 闲时自动缩容至 0 实例，避免空转计费。 |
 | **Secret Manager** | 仅 Terraform 创建密钥容器（**严禁 `secret_version`**） | 副本锁定日本区 `asia-northeast1`，仅向 `ai-agent-reader` 授予资源级 `roles/secretmanager.secretAccessor`；真实 API Key 由运维人员通过 CLI 写入。 |
 | **OIDC 无密钥部署** | `cloud-run-deployer` SA + GitHub WIF | 仅授予仓库级 `artifactregistry.writer`、项目级 `run.developer`、`ai-agent-reader` 级 `iam.serviceAccountUser` 与本仓库 WIF 绑定，**零静态 JSON 密钥**。 |
@@ -33,7 +33,14 @@ project_id              = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
 enable_cloud_run        = true
 cloud_run_min_instances = 0
 cloud_run_max_instances = 2
+
+# 可选：启用 Cloud Run 原生 IAP（仅允许指定白名单成员通过浏览器直接访问 UI）
+enable_iap         = true
+iap_access_members = ["user:<OPERATOR_EMAIL>"]
 ```
+
+> 若首次在项目内启用 `iap.googleapis.com` 且尚未自动生成 IAP 服务代理账号，可执行一次：
+> `gcloud beta services identity create --service=iap.googleapis.com --project="$env:GCP_PROJECT_ID"`，然后再执行 `terraform apply` 为 `service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com` 授予 `roles/run.invoker`。
 
 ### Step 1.2：执行 `terraform init` / `plan` / `apply`
 
@@ -57,7 +64,8 @@ terraform -chdir=infra/terraform/games/chrono_quest output
 重点关注：
 - `artifact_registry_url`：`asia-northeast1-docker.pkg.dev/<PROJECT_ID>/chrono-quest-liveops`
 - `mcp_server_url`：内网 `liveops-mcp-server` 服务地址
-- `agent_ui_url`：IAM 保护的 `liveops-agent-ui` 服务地址
+- `agent_ui_url`：IAM / IAP 保护的 `liveops-agent-ui` 服务地址
+- `agent_ui_iap_enabled`：是否已开启 `liveops-agent-ui` 原生 IAP
 - `cloud_run_deployer_service_account_email`：`cloud-run-deployer@<PROJECT_ID>.iam.gserviceaccount.com`
 
 ---
@@ -111,9 +119,20 @@ Terraform 仅创建密钥容器（`chrono-quest-gemini-api-key`、`chrono-quest-
 
 ---
 
-## 4. 通过 IAM 鉴权安全访问 Agent UI（`gcloud run services proxy`）
+## 4. 安全访问 Agent UI（Cloud Run 原生 IAP 与 `gcloud run services proxy`）
 
-因为 `liveops-agent-ui` **严禁授予 `allUsers` 公开访问**，运维与数据分析师需具备该服务的 `roles/run.invoker` IAM 权限，然后通过本地安全代理访问：
+因为 `liveops-agent-ui` **严禁授予 `allUsers` 公开访问**，生产环境提供两种安全访问方式：
+
+### 方式 A：Cloud Run 原生 IAP（推荐浏览器直接访问，`enable_iap = true`）
+
+当 Terraform 开启 `enable_cloud_run = true` 与 `enable_iap = true` 时：
+1. Terraform 自动启用 `iap.googleapis.com`，在 `liveops-agent-ui` 上设置 `iap_enabled = true` 并注入环境变量 `REQUIRE_AUTH_HEADER = "true"`；
+2. 自动向 IAP 服务代理（`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`）授予 `roles/run.invoker`，并向 `iap_access_members` 授予 `roles/iap.httpsResourceAccessor`；
+3. 访问 `agent_ui_url` 时，IAP 会在请求头注入 `X-Goog-Authenticated-User-Email: accounts.google.com:<OPERATOR_EMAIL>`，`ai_demo/app.py` 会去前缀后结合 `ACTOR_ROLE_MAP` 映射并锁定只读角色（侧边栏仅展示脱敏邮箱，禁止切换角色；无合法身份头且 `REQUIRE_AUTH_HEADER=true` 时直接拦截）；
+4. 如需为特定运营人员分配非默认角色，可在 `liveops-agent-ui` 配置环境变量（JSON 字符串）：
+   - `ACTOR_ROLE_MAP='{"<OPERATOR_EMAIL>": "liveops_lead"}'`（仅允许映射到 `default_operator` / `liveops_lead` / `cs_manager`）。
+
+### 方式 B：IAM 隧道代理（`enable_iap = false` 时使用）
 
 ### Step 4.1：为指定运维人员授予最小访问权限（按需执行一次）
 
@@ -137,6 +156,21 @@ gcloud run services proxy liveops-agent-ui \
 随后在浏览器打开 `http://localhost:8080`：
 - 左侧栏顶部卡片将显示当前激活租户（`chrono_quest`）与工具后端（`Tool Backend: mcp`）；
 - 主页面顶部可展开 **「FinOps 与可观测性 (24h Health & Session Budget)」** 面板，查看单次查询 BigQuery 计费进度条（已用 MB / 100 MB）、24 小时运行次数/平均耗时/累计计费/降级率/安全拦截数，以及最近一次工具 Trace 摘要（遥测 JSONL 自动持久化至 `AI_WORKSPACE_BUCKET` 下的 `observability/<game_id>/agent_runs.jsonl`）。
+
+---
+
+## 4.5 服务端安全加固与运维环境变量参考
+
+| 环境变量 | 所属服务 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
+| **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | JSON 映射 `{"<EMAIL>": "<actor_id>"}`，仅支持白名单 `ACTOR_ROLES`；未命中则回退 `default_operator`。 |
+| **`ALLOW_EXTERNAL_LLM_FALLBACK`** | `agent-ui` | 租户配置（`chrono_quest` 默认 `true`） | 可在运行时覆盖 `games/<game_id>/config.yaml` 的 `allow_external_llm_fallback`；设为 `false` 时 Gemini 503/429/超时不切往 DeepSeek。 |
+| **`MCP_AUTH_TOKEN`** | `agent-ui` / `mcp-server` | 空（不启用） | 可选静态 Bearer Token：服务端在 `streamable-http` 下用 `hmac.compare_digest` 校验 `Authorization: Bearer <token>`（未通过返回 `401`）；客户端优先附带该 Token，否则对 `https://*.run.app` 自动获取 Cloud Run OIDC ID Token。 |
+| **`MCP_BQ_TIMEOUT_SECONDS`** | `mcp-server` | `30` | 单次 BigQuery `job_timeout_ms` 与 `result(timeout=...)` 超时上限（秒）。 |
+| **`MCP_MAX_SESSIONS`** | `mcp-server` | `256` | 会话预算与工具缓存的 LRU 最大容量（超限同步淘汰 budget 与 toolkit）。 |
+| **`MCP_SESSION_TTL_SECONDS`** | `mcp-server` | `1800` | 会话空闲淘汰 TTL（秒）。 |
+| **`MCP_GLOBAL_HOURLY_BYTES_CAP`** | `mcp-server` | `2147483648`（2 GiB） | 进程级 1 小时滑动窗口 BigQuery 字节总上限（防伪造 `x-session-id` 刷爆账单）。 |
 
 ---
 

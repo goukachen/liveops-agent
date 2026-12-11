@@ -77,3 +77,8 @@ output "cloud_run_deployer_service_account_email" {
   description = "Email of the least-privilege cloud-run-deployer service account when Cloud Run is enabled."
   value       = module.game_project.cloud_run_deployer_service_account_email
 }
+
+output "agent_ui_iap_enabled" {
+  description = "Whether Cloud Run native Identity-Aware Proxy (IAP) is enabled on liveops-agent-ui."
+  value       = module.game_project.agent_ui_iap_enabled
+}

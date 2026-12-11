@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +77,110 @@ ACTOR_ROLES: tuple[str, ...] = (
     "liveops_lead",
     "cs_manager",
 )
+IAP_EMAIL_HEADER = "X-Goog-Authenticated-User-Email"
+
+
+@dataclass(frozen=True)
+class AuthenticatedActor:
+    """Resolved UI operator identity and whether role switching is locked by auth header."""
+
+    actor_id: str
+    masked_email: str | None = None
+    locked: bool = False
+
+
+def _is_auth_header_required() -> bool:
+    """Return True when REQUIRE_AUTH_HEADER enforces IAP/proxy authentication headers."""
+    return os.environ.get("REQUIRE_AUTH_HEADER", "").strip().lower() in {"true", "1", "yes"}
+
+
+def _get_request_headers() -> Mapping[str, Any]:
+    """Read request headers safely from st.context.headers (compatible with older Streamlit)."""
+    context = getattr(st, "context", None)
+    if context is None:
+        return {}
+    try:
+        headers = getattr(context, "headers", None)
+    except Exception:
+        return {}
+    return headers if isinstance(headers, Mapping) else {}
+
+
+def _lookup_header_ci(headers: Mapping[str, Any], target_name: str) -> str:
+    """Case-insensitive lookup in HTTP request headers."""
+    target_lower = target_name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target_lower:
+            return str(value or "").strip()
+    return ""
+
+
+def _strip_iap_email_prefix(raw_header: str) -> str:
+    """Extract normalized lowercase email from IAP header (e.g. 'accounts.google.com:u@x.com')."""
+    cleaned = raw_header.strip()
+    if not cleaned:
+        return ""
+    if ":" in cleaned:
+        _, candidate = cleaned.split(":", maxsplit=1)
+        cleaned = candidate.strip()
+    if "@" not in cleaned:
+        return ""
+    return cleaned.lower()
+
+
+def _mask_email_for_display(email: str) -> str:
+    """Mask email local part for UI display (e.g. 'user@x.com' -> 'u***@x.com')."""
+    cleaned = email.strip()
+    if "@" not in cleaned:
+        return "***"
+    local, domain = cleaned.split("@", maxsplit=1)
+    if not local:
+        return f"***@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
+def _parse_actor_role_map() -> dict[str, str]:
+    """Parse ACTOR_ROLE_MAP JSON env var into normalized email -> valid actor_id mapping."""
+    raw = os.environ.get("ACTOR_ROLE_MAP", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"[Auth Warning] Invalid ACTOR_ROLE_MAP JSON: {exc}", file=sys.stderr)
+        return {}
+    if not isinstance(parsed, dict):
+        print("[Auth Warning] ACTOR_ROLE_MAP must be a JSON object.", file=sys.stderr)
+        return {}
+    valid_map: dict[str, str] = {}
+    for raw_email, raw_actor in parsed.items():
+        email_key = str(raw_email or "").strip().lower()
+        actor_val = str(raw_actor or "").strip()
+        if email_key and actor_val in ACTOR_ROLES:
+            valid_map[email_key] = actor_val
+    return valid_map
+
+
+def _resolve_authenticated_actor(
+    headers: Mapping[str, Any] | None = None,
+) -> AuthenticatedActor:
+    """Resolve authenticated actor_id from IAP header + ACTOR_ROLE_MAP without raw PII leaks."""
+    resolved_headers = headers if headers is not None else _get_request_headers()
+    raw_email = _lookup_header_ci(resolved_headers, IAP_EMAIL_HEADER)
+    email = _strip_iap_email_prefix(raw_email)
+    if not email:
+        return AuthenticatedActor(actor_id=DEFAULT_ACTOR_ID, masked_email=None, locked=False)
+
+    role_map = _parse_actor_role_map()
+    mapped_actor = role_map.get(email, DEFAULT_ACTOR_ID)
+    if mapped_actor not in ACTOR_ROLES:
+        mapped_actor = DEFAULT_ACTOR_ID
+    return AuthenticatedActor(
+        actor_id=mapped_actor,
+        masked_email=_mask_email_for_display(email),
+        locked=True,
+    )
+
 
 ALLOWED_UPLOAD_TYPES: tuple[str, ...] = (
     "png",
@@ -712,9 +818,11 @@ def _build_tenant_preset_questions(
 def _render_sidebar(
     store: WorkspaceStore,
     tenant_cfg: _tenant_config.TenantConfig | None = None,
+    auth_actor: AuthenticatedActor | None = None,
 ) -> tuple[str, str, str]:
     """Render tenant banner, controls, semantic metrics dictionary, presets, and memory store."""
     active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
+    active_auth = auth_actor if auth_actor is not None else _resolve_authenticated_actor()
     tool_backend = _resolve_active_tool_backend()
     focus_stages_display = (
         ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "-"
@@ -733,14 +841,22 @@ def _render_sidebar(
             )
             st.caption(f"**重点ステージ:** `{focus_stages_display}`")
 
-        selected_actor = st.selectbox(
-            "運用担当ロール (`actor_id`)",
-            options=list(ACTOR_ROLES),
-            index=0,
-            key="actor_id_select",
-        )
-        if selected_actor not in ACTOR_ROLES:
-            selected_actor = DEFAULT_ACTOR_ID
+        if active_auth.locked:
+            selected_actor = active_auth.actor_id
+            with st.container(border=True):
+                st.caption("**運用担当ロール (`actor_id`・固定)**")
+                st.markdown(f"`{selected_actor}`")
+                if active_auth.masked_email:
+                    st.caption(f"認証ユーザー: `{active_auth.masked_email}`")
+        else:
+            selected_actor = st.selectbox(
+                "運用担当ロール (`actor_id`)",
+                options=list(ACTOR_ROLES),
+                index=0,
+                key="actor_id_select",
+            )
+            if selected_actor not in ACTOR_ROLES:
+                selected_actor = DEFAULT_ACTOR_ID
 
         if st.session_state.get("active_actor_id") != selected_actor:
             st.session_state["active_actor_id"] = selected_actor
@@ -922,12 +1038,18 @@ def _render_sidebar(
         has_gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
         has_deepseek_key = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
 
+        try:
+            fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback(active_tenant)
+        except ValueError:
+            fallback_allowed = False
+
         if selected_provider == "gemini":
-            fallback_status = (
-                f"有効（503/429/タイムアウト時に {DEEPSEEK_MODEL} へ切替）"
-                if has_deepseek_key
-                else "無効（DEEPSEEK_API_KEY 未設定）"
-            )
+            if not fallback_allowed:
+                fallback_status = "無効（越境 LLM フォールバック禁止設定）"
+            elif has_deepseek_key:
+                fallback_status = f"有効（503/429/タイムアウト時に {DEEPSEEK_MODEL} へ切替）"
+            else:
+                fallback_status = "無効（DEEPSEEK_API_KEY 未設定）"
         else:
             fallback_status = "対象外（DeepSeek がプライマリ）"
 
@@ -1329,6 +1451,10 @@ def _render_hitl_distillation_panel(
             written_count += 1
 
         _clear_distill_state()
+        print(
+            f"[HITL Audit] actor_id={actor_id} persisted_memories={written_count}",
+            file=sys.stderr,
+        )
         st.session_state["distill_flash_success"] = (
             f"{written_count} 件の長期知見を `{actor_id}` のメモリライブラリに保存しました。"
             "次のターンから即座に反映されます。"
@@ -1434,6 +1560,14 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
 
+    auth_actor = _resolve_authenticated_actor()
+    if _is_auth_header_required() and not auth_actor.locked:
+        st.error(
+            "認証ヘッダー（X-Goog-Authenticated-User-Email）が見つかりません。"
+            "IAP 経由でアクセスするか、ローカル開発時は REQUIRE_AUTH_HEADER を無効にしてください。"
+        )
+        st.stop()
+
     bucket_name = _resolve_workspace_bucket()
     try:
         store = get_workspace_store(bucket_name)
@@ -1441,13 +1575,22 @@ def main() -> None:
         st.error(f"WorkspaceStore の初期化に失敗しました：{exc}")
         return
 
-    st.session_state.setdefault("active_actor_id", DEFAULT_ACTOR_ID)
+    initial_actor = auth_actor.actor_id if auth_actor.locked else DEFAULT_ACTOR_ID
+    st.session_state.setdefault("active_actor_id", initial_actor)
+    if auth_actor.locked and st.session_state.get("active_actor_id") != auth_actor.actor_id:
+        st.session_state["active_actor_id"] = auth_actor.actor_id
+        st.session_state["current_session"] = _create_empty_session(auth_actor.actor_id)
+        _clear_distill_state()
     st.session_state.setdefault(
         "current_session",
         _create_empty_session(st.session_state["active_actor_id"]),
     )
 
-    selected_provider, selected_mode, actor_id = _render_sidebar(store, tenant_cfg=tenant_cfg)
+    selected_provider, selected_mode, actor_id = _render_sidebar(
+        store,
+        tenant_cfg=tenant_cfg,
+        auth_actor=auth_actor,
+    )
 
     st.title(f"{tenant_cfg.display_name} - LiveOps AI データ分析ワークスペース")
     st.caption(

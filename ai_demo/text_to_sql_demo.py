@@ -105,6 +105,14 @@ _FROM_JOIN_TARGET_RE = re.compile(
 _VALID_IDENT_RE = re.compile(r"^[A-Za-z_][\w-]*$")
 
 
+class SqlSecurityError(ValueError):
+    """Raised when SQL violates read-only, project, or dataset security boundaries."""
+
+
+class SqlValidationError(ValueError):
+    """Raised when SQL has recoverable formatting, projection, or table reference issues."""
+
+
 def load_marts_metadata() -> str:
     """Load the bilingual marts schema.yml metadata as prompt context."""
     if not MARTS_SCHEMA_PATH.is_file():
@@ -135,7 +143,7 @@ def _strip_comments_and_strings(sql: str) -> str:
     """Replace string literals and SQL comments with spaces for safe inspection."""
     sanitized = _COMMENT_AND_STRING_RE.sub(" ", sql)
     if "/*" in sanitized:
-        raise ValueError("Unclosed block comment ('/*') is not allowed.")
+        raise SqlValidationError("Unclosed block comment ('/*') is not allowed.")
     return sanitized.strip()
 
 
@@ -168,27 +176,29 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
     if cleaned.endswith(";"):
         cleaned = cleaned[:-1].rstrip()
     if not cleaned:
-        raise ValueError("Generated SQL is empty.")
+        raise SqlValidationError("Generated SQL is empty.")
 
     sanitized = _strip_comments_and_strings(cleaned)
     if not sanitized:
-        raise ValueError("Generated SQL contains no executable statements.")
+        raise SqlValidationError("Generated SQL contains no executable statements.")
 
     if ";" in sanitized:
-        raise ValueError("Multiple SQL statements are not allowed.")
+        raise SqlSecurityError("Multiple SQL statements are not allowed.")
 
     if not re.match(r"^(?:SELECT|WITH)\b", sanitized, re.IGNORECASE):
-        raise ValueError("Only read-only queries starting with SELECT or WITH are allowed.")
+        raise SqlSecurityError("Only read-only queries starting with SELECT or WITH are allowed.")
 
     forbidden_match = _FORBIDDEN_KEYWORD_RE.search(sanitized)
     if forbidden_match:
-        raise ValueError(f"Forbidden SQL keyword detected: {forbidden_match.group(0).upper()}.")
+        raise SqlSecurityError(
+            f"Forbidden SQL keyword detected: {forbidden_match.group(0).upper()}."
+        )
 
     if re.search(r"\bINFORMATION_SCHEMA\b", sanitized, re.IGNORECASE):
-        raise ValueError("Access to INFORMATION_SCHEMA is not allowed.")
+        raise SqlSecurityError("Access to INFORMATION_SCHEMA is not allowed.")
 
     if _SELECT_STAR_RE.search(sanitized) or _COMMA_STAR_RE.search(sanitized):
-        raise ValueError("SELECT * is prohibited; specify explicit column names.")
+        raise SqlValidationError("SELECT * is prohibited; specify explicit column names.")
 
     cte_names = {m.group(1).lower() for m in _CTE_NAME_RE.finditer(sanitized)}
     table_scan_sql = _mask_function_from_clauses(sanitized)
@@ -204,31 +214,31 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
         if len(parts) == 3:
             proj, dataset, table = parts
             if proj != project_id:
-                raise ValueError(f"Cross-project query blocked: '{proj}' != '{project_id}'.")
+                raise SqlSecurityError(f"Cross-project query blocked: '{proj}' != '{project_id}'.")
             if dataset != ALLOWED_DATASET:
-                raise ValueError(
+                raise SqlSecurityError(
                     f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
                 )
             if not _VALID_IDENT_RE.match(table):
-                raise ValueError(f"Invalid table identifier: '{table}'.")
+                raise SqlValidationError(f"Invalid table identifier: '{table}'.")
             real_table_count += 1
         elif len(parts) == 2:
             dataset, table = parts
             if dataset != ALLOWED_DATASET:
-                raise ValueError(
+                raise SqlSecurityError(
                     f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
                 )
             if not _VALID_IDENT_RE.match(table):
-                raise ValueError(f"Invalid table identifier: '{table}'.")
+                raise SqlValidationError(f"Invalid table identifier: '{table}'.")
             real_table_count += 1
         else:
-            raise ValueError(
+            raise SqlValidationError(
                 f"Unqualified or malformed table reference '{raw_ref}'. "
                 f"Must reference `{project_id}.{ALLOWED_DATASET}.<table>`."
             )
 
     if real_table_count == 0:
-        raise ValueError(
+        raise SqlValidationError(
             f"Query must reference at least one table in `{project_id}.{ALLOWED_DATASET}`."
         )
 
@@ -446,6 +456,13 @@ def call_llm_with_meta(
         )
     except Exception as exc:
         if _is_gemini_fallback_error(exc):
+            if not _tenant_config.resolve_allow_external_llm_fallback():
+                print(
+                    "[Fallback Disabled] Gemini API returned 503/429/timeout and external LLM "
+                    "fallback to DeepSeek is disabled by tenant/environment policy.",
+                    file=sys.stderr,
+                )
+                raise
             if os.environ.get("DEEPSEEK_API_KEY", "").strip():
                 print(
                     f"[Fallback] Gemini API unavailable or timed out ({resolved_timeout:g}s). "
@@ -889,12 +906,14 @@ def main() -> None:
     if provider == "gemini":
         _require_env("GEMINI_API_KEY")
         primary_display = f"{provider} ({_get_gemini_model()})"
-        fallback_enabled = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
-        fallback_display = (
-            f"Enabled ({DEEPSEEK_MODEL} on 503/429)"
-            if fallback_enabled
-            else "Disabled (set DEEPSEEK_API_KEY to enable)"
-        )
+        fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback()
+        fallback_enabled = fallback_allowed and bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+        if not fallback_allowed:
+            fallback_display = "Disabled (external LLM fallback disallowed)"
+        elif fallback_enabled:
+            fallback_display = f"Enabled ({DEEPSEEK_MODEL} on 503/429)"
+        else:
+            fallback_display = "Disabled (set DEEPSEEK_API_KEY to enable)"
     else:
         _require_env("DEEPSEEK_API_KEY")
         primary_display = f"{provider} ({DEEPSEEK_MODEL})"

@@ -4,3 +4,10 @@
 project_id        = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
 environment       = "prod"
 github_repository = "goukachen/liveops-agent"
+
+# Optional Cloud Run v2 + IAP hosting (disabled by default)
+# enable_cloud_run        = true
+# cloud_run_min_instances = 0
+# cloud_run_max_instances = 2
+# enable_iap              = true
+# iap_access_members      = ["user:<OPERATOR_EMAIL>"]

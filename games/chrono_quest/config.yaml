@@ -26,3 +26,7 @@ appstore_watchlist_keywords:
   - "原神"
 
 knowledge_base_dir: knowledge_base
+
+# Allow automatic fallback from primary Gemini to external DeepSeek on 503/429/timeout.
+# Can be overridden at runtime via env var ALLOW_EXTERNAL_LLM_FALLBACK (true/false).
+allow_external_llm_fallback: true
