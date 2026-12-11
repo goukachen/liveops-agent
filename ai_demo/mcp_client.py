@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 import anyio
 import anyio.from_thread
+import httpx
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -36,6 +37,7 @@ DEFAULT_MCP_TRANSPORT = "stdio"
 SUPPORTED_MCP_TRANSPORTS: tuple[str, ...] = ("stdio", "streamable-http")
 SECURITY_VIOLATION_PREFIX = "[SECURITY_VIOLATION]"
 MAX_TOTAL_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cumulative cap per request
+DEFAULT_REQUEST_DEADLINE_SECONDS = 45.0
 DEFAULT_READ_TIMEOUT_SECONDS = 30.0
 _PORTAL_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 
@@ -52,10 +54,15 @@ class AgentBudget:
     bytes_billed_used: int = 0
     sql_queries_executed: int = 0
     sql_error_count: int = 0
+    deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS
 
     @property
     def elapsed_seconds(self) -> float:
         return time.monotonic() - self.started_at
+
+    @property
+    def remaining_seconds(self) -> float:
+        return max(0.0, float(self.deadline_seconds) - self.elapsed_seconds)
 
     @property
     def remaining_bytes(self) -> int:
@@ -176,6 +183,42 @@ def _extract_security_violation_reason(raw_text: str, *, is_error: bool) -> str 
         return stripped
 
     return None
+
+
+def _build_http_auth_headers(server_url: str) -> dict[str, str]:
+    """Build Bearer or Cloud Run OIDC Authorization headers for streamable-http MCP."""
+    auth_token = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+    if auth_token:
+        return {"Authorization": f"Bearer {auth_token}"}
+
+    parsed = urlparse(server_url or "")
+    scheme = (parsed.scheme or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme == "https" and host.endswith(".run.app") and parsed.netloc:
+        audience = f"{scheme}://{parsed.netloc}"
+        try:
+            import google.auth.transport.requests as google_auth_requests
+            import google.oauth2.id_token as google_id_token
+
+            token = google_id_token.fetch_id_token(
+                google_auth_requests.Request(),
+                audience=audience,
+            )
+            if isinstance(token, str) and token.strip():
+                return {"Authorization": f"Bearer {token.strip()}"}
+            print(
+                f"[MCP Auth Warning] Empty Cloud Run ID token for {audience}; "
+                "continuing without Authorization header.",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            print(
+                f"[MCP Auth Warning] Failed to fetch Cloud Run ID token for {audience}: {exc}; "
+                "continuing without Authorization header.",
+                file=sys.stderr,
+            )
+
+    return {}
 
 
 def _run_awaitable_sync(awaitable: Any) -> Any:
@@ -344,9 +387,31 @@ class McpToolAdapter:
                                 self._session_context_factory()
                             )
                         elif self.transport == "streamable-http":
-                            read_stream, write_stream, _ = await stack.enter_async_context(
-                                streamable_http_client(self.server_url)
-                            )
+                            auth_headers = _build_http_auth_headers(self.server_url)
+                            if auth_headers:
+                                http_timeout = httpx.Timeout(
+                                    max(
+                                        1.0,
+                                        float(
+                                            self.read_timeout_seconds
+                                            or DEFAULT_READ_TIMEOUT_SECONDS
+                                        ),
+                                    ),
+                                    read=300.0,
+                                )
+                                http_client = await stack.enter_async_context(
+                                    httpx.AsyncClient(headers=auth_headers, timeout=http_timeout)
+                                )
+                                read_stream, write_stream, _ = await stack.enter_async_context(
+                                    streamable_http_client(
+                                        self.server_url,
+                                        http_client=http_client,
+                                    )
+                                )
+                            else:
+                                read_stream, write_stream, _ = await stack.enter_async_context(
+                                    streamable_http_client(self.server_url)
+                                )
                             session = await stack.enter_async_context(
                                 ClientSession(read_stream, write_stream)
                             )
@@ -427,15 +492,28 @@ class McpToolAdapter:
         if portal_cm is not None:
             portal_cm.__exit__(None, None, None)
 
+    def _resolve_call_read_timeout(self) -> float | None:
+        """Cap per-call MCP read timeout by budget.remaining_seconds (floor 1s)."""
+        budget_remaining = getattr(self.budget, "remaining_seconds", None)
+        if self.read_timeout_seconds is None and budget_remaining is None:
+            return None
+        if budget_remaining is None:
+            return max(1.0, float(self.read_timeout_seconds))
+        capped_remaining = max(1.0, float(budget_remaining))
+        if self.read_timeout_seconds is None:
+            return capped_remaining
+        return max(1.0, min(float(self.read_timeout_seconds), capped_remaining))
+
     def _call_session(self, session: Any, name: str, arguments: dict[str, Any]) -> Any:
         """Invoke `session.call_tool` on the session's owning event loop or portal."""
+        effective_timeout = self._resolve_call_read_timeout()
         call_kwargs: dict[str, Any] = {"arguments": arguments}
-        if self.read_timeout_seconds is not None:
+        if effective_timeout is not None:
             try:
                 params = inspect.signature(session.call_tool).parameters
                 if "read_timeout_seconds" in params:
                     call_kwargs["read_timeout_seconds"] = datetime.timedelta(
-                        seconds=float(self.read_timeout_seconds)
+                        seconds=float(effective_timeout)
                     )
             except (TypeError, ValueError):
                 pass
@@ -465,11 +543,7 @@ class McpToolAdapter:
                     "(anyio.to_thread.run_sync / asyncio.to_thread) or pass "
                     "session_context_factory."
                 )
-            timeout = (
-                float(self.read_timeout_seconds) + 5.0
-                if self.read_timeout_seconds is not None
-                else None
-            )
+            timeout = float(effective_timeout) + 5.0 if effective_timeout is not None else None
             future = asyncio.run_coroutine_threadsafe(_invoke_async(), self._injected_session_loop)
             return future.result(timeout=timeout)
 
@@ -511,7 +585,9 @@ class McpToolAdapter:
 
         masked_text, _ = mask_pii_data(raw_text)
         if is_error:
-            if not masked_text.startswith(("SQL Execution Error", "Budget Error", "Tool Error")):
+            if not masked_text.startswith(
+                ("SQL Execution Error", "SQL Validation Error", "Budget Error", "Tool Error")
+            ):
                 return f"Tool Error: {masked_text}".strip()
             return masked_text
 
@@ -533,6 +609,7 @@ class McpToolAdapter:
 __all__ = [
     "DEFAULT_MCP_TRANSPORT",
     "DEFAULT_READ_TIMEOUT_SECONDS",
+    "DEFAULT_REQUEST_DEADLINE_SECONDS",
     "DEFAULT_TOOL_BACKEND",
     "MAX_TOTAL_BYTES_BILLED",
     "SECURITY_VIOLATION_PREFIX",
@@ -542,5 +619,6 @@ __all__ = [
     "McpToolAdapter",
     "SecurityViolationError",
     "ToolExecutorProtocol",
+    "_build_http_auth_headers",
     "resolve_tool_backend",
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import inspect
 import itertools
 import json
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,9 @@ from ai_demo.text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
     DEFAULT_BQ_LOCATION,
     MAX_PREVIEW_ROWS,
+    SqlSecurityError,
+    SqlValidationError,
+    _parse_positive_finite_float,
     _to_json_safe,
     validate_read_only_sql,
 )
@@ -52,6 +57,156 @@ DEFAULT_MCP_PORT = 8090
 SECURITY_VIOLATION_PREFIX = "[SECURITY_VIOLATION]"
 DEFAULT_SESSION_ID = "default"
 MCP_SERVER_NAME = "liveops-agent-mcp"
+DEFAULT_MCP_BQ_TIMEOUT_SECONDS = 30.0
+DEFAULT_MCP_MAX_SESSIONS = 256
+DEFAULT_MCP_SESSION_TTL_SECONDS = 1800.0
+DEFAULT_MCP_GLOBAL_HOURLY_BYTES_CAP = 2 * 1024 * 1024 * 1024  # 2 GiB
+_GLOBAL_WINDOW_SECONDS = 3600.0
+
+_GLOBAL_BYTES_LOCK = threading.Lock()
+_GLOBAL_HOURLY_BYTES_EVENTS: deque[tuple[float, int]] = deque()
+
+
+def _parse_positive_int_env(var_name: str, default: int) -> int:
+    """Parse a positive integer env var (>= 1), returning default on missing/invalid values."""
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return default
+    return parsed if parsed >= 1 else default
+
+
+def _parse_positive_float_env(var_name: str, default: float) -> float:
+    """Parse a finite positive float env var, returning default on missing/invalid values."""
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return default
+    parsed = _parse_positive_finite_float(raw)
+    return parsed if parsed is not None else default
+
+
+def _resolve_mcp_bq_timeout_seconds() -> float:
+    """Resolve BigQuery timeout in seconds from MCP_BQ_TIMEOUT_SECONDS or default 30s."""
+    return _parse_positive_float_env("MCP_BQ_TIMEOUT_SECONDS", DEFAULT_MCP_BQ_TIMEOUT_SECONDS)
+
+
+def _resolve_mcp_max_sessions() -> int:
+    """Resolve max LRU session count from MCP_MAX_SESSIONS or default 256."""
+    return _parse_positive_int_env("MCP_MAX_SESSIONS", DEFAULT_MCP_MAX_SESSIONS)
+
+
+def _resolve_mcp_session_ttl_seconds() -> float:
+    """Resolve session TTL in seconds from MCP_SESSION_TTL_SECONDS or default 1800s."""
+    return _parse_positive_float_env("MCP_SESSION_TTL_SECONDS", DEFAULT_MCP_SESSION_TTL_SECONDS)
+
+
+def _resolve_global_hourly_bytes_cap() -> int:
+    """Resolve process-wide 1h bytes cap from MCP_GLOBAL_HOURLY_BYTES_CAP or default 2 GiB."""
+    return _parse_positive_int_env(
+        "MCP_GLOBAL_HOURLY_BYTES_CAP", DEFAULT_MCP_GLOBAL_HOURLY_BYTES_CAP
+    )
+
+
+def _prune_global_hourly_bytes_locked(now: float) -> None:
+    while _GLOBAL_HOURLY_BYTES_EVENTS and (
+        now - _GLOBAL_HOURLY_BYTES_EVENTS[0][0] >= _GLOBAL_WINDOW_SECONDS
+    ):
+        _GLOBAL_HOURLY_BYTES_EVENTS.popleft()
+
+
+def get_global_hourly_bytes_remaining(now: float | None = None) -> tuple[int, int, int]:
+    """Return (remaining_bytes, used_bytes, cap_bytes) for the 1h global sliding window."""
+    cap = _resolve_global_hourly_bytes_cap()
+    current = time.monotonic() if now is None else now
+    with _GLOBAL_BYTES_LOCK:
+        _prune_global_hourly_bytes_locked(current)
+        used = sum(entry_bytes for _, entry_bytes in _GLOBAL_HOURLY_BYTES_EVENTS)
+    return max(0, cap - used), used, cap
+
+
+def record_global_hourly_bytes(bytes_billed: int, now: float | None = None) -> None:
+    """Record billed bytes into the process-wide 1h sliding window."""
+    if bytes_billed <= 0:
+        return
+    current = time.monotonic() if now is None else now
+    with _GLOBAL_BYTES_LOCK:
+        _prune_global_hourly_bytes_locked(current)
+        _GLOBAL_HOURLY_BYTES_EVENTS.append((current, int(bytes_billed)))
+
+
+def reset_global_hourly_bytes_tracker() -> None:
+    """Clear the process-wide 1h sliding window (used for test isolation)."""
+    with _GLOBAL_BYTES_LOCK:
+        _GLOBAL_HOURLY_BYTES_EVENTS.clear()
+
+
+class BearerTokenAuthMiddleware:
+    """ASGI middleware enforcing optional MCP_AUTH_TOKEN Bearer auth on HTTP transport."""
+
+    def __init__(self, app: Any, expected_token: str | None = None) -> None:
+        self.app = app
+        self._explicit_token = expected_token
+
+    def _resolve_expected_token(self) -> str:
+        if self._explicit_token is not None:
+            return self._explicit_token.strip()
+        return os.environ.get("MCP_AUTH_TOKEN", "").strip()
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        expected = self._resolve_expected_token()
+        if not expected:
+            await self.app(scope, receive, send)
+            return
+
+        auth_header = ""
+        for raw_key, raw_val in scope.get("headers") or ():
+            if raw_key.lower() == b"authorization":
+                auth_header = raw_val.decode("latin-1").strip()
+                break
+
+        provided_token = ""
+        if len(auth_header) >= 7 and auth_header[:7].lower() == "bearer ":
+            provided_token = auth_header[7:].strip()
+
+        if not provided_token or not hmac.compare_digest(provided_token, expected):
+            body = json.dumps(
+                {
+                    "error": "unauthorized",
+                    "message": "Missing or invalid Bearer token.",
+                }
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        await self.app(scope, receive, send)
+
+
+class _LiveOpsFastMCP(FastMCP):
+    """FastMCP subclass wrapping streamable_http_app with BearerTokenAuthMiddleware."""
+
+    def streamable_http_app(self) -> Any:
+        app = super().streamable_http_app()
+        app.add_middleware(BearerTokenAuthMiddleware)
+        return app
+
 
 _READONLY_LOCAL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -178,9 +333,12 @@ class LiveOpsMcpRuntime:
         self.actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
         self.audit_logger = audit_logger or StderrAuditLogger()
 
+        self._max_sessions = _resolve_mcp_max_sessions()
+        self._session_ttl_seconds = _resolve_mcp_session_ttl_seconds()
         self._lock = threading.RLock()
-        self._session_budgets: dict[str, AgentBudget] = {}
-        self._session_toolkits: dict[str, LiveOpsToolkit] = {}
+        self._session_budgets: OrderedDict[str, AgentBudget] = OrderedDict()
+        self._session_toolkits: OrderedDict[str, LiveOpsToolkit] = OrderedDict()
+        self._session_last_access: dict[str, float] = {}
 
     def _create_bq_client(self) -> bigquery.Client:
         if not self.project_id:
@@ -201,23 +359,60 @@ class LiveOpsMcpRuntime:
         cleaned = (session_id or "").strip()
         return cleaned or DEFAULT_SESSION_ID
 
+    def _prune_expired_sessions_locked(self, now: float) -> None:
+        expired = [
+            sid
+            for sid, last_ts in self._session_last_access.items()
+            if (now - last_ts) >= self._session_ttl_seconds
+        ]
+        for sid in expired:
+            self._session_last_access.pop(sid, None)
+            self._session_budgets.pop(sid, None)
+            self._session_toolkits.pop(sid, None)
+
+    def _evict_lru_if_needed_locked(self, incoming_sid: str) -> None:
+        while (
+            incoming_sid not in self._session_budgets
+            and len(self._session_budgets) >= self._max_sessions
+        ):
+            evicted_sid, _ = self._session_budgets.popitem(last=False)
+            self._session_toolkits.pop(evicted_sid, None)
+            self._session_last_access.pop(evicted_sid, None)
+        while (
+            incoming_sid not in self._session_toolkits
+            and len(self._session_toolkits) >= self._max_sessions
+        ):
+            evicted_sid, _ = self._session_toolkits.popitem(last=False)
+            self._session_budgets.pop(evicted_sid, None)
+            self._session_last_access.pop(evicted_sid, None)
+
     def get_budget(self, session_id: str = DEFAULT_SESSION_ID) -> AgentBudget:
         """Return or initialize the isolated AgentBudget for a given session_id."""
         resolved = self._normalize_session_id(session_id)
+        now = time.monotonic()
         with self._lock:
+            self._prune_expired_sessions_locked(now)
             budget = self._session_budgets.get(resolved)
             if budget is None:
+                self._evict_lru_if_needed_locked(resolved)
                 budget = AgentBudget()
                 self._session_budgets[resolved] = budget
+            else:
+                self._session_budgets.move_to_end(resolved)
+                if resolved in self._session_toolkits:
+                    self._session_toolkits.move_to_end(resolved)
+            self._session_last_access[resolved] = now
             return budget
 
     def _get_toolkit(self, session_id: str = DEFAULT_SESSION_ID) -> LiveOpsToolkit:
         """Return or initialize a LiveOpsToolkit bound to the session's AgentBudget."""
         resolved = self._normalize_session_id(session_id)
-        budget = self.get_budget(resolved)
         with self._lock:
+            budget = self.get_budget(resolved)
             toolkit = self._session_toolkits.get(resolved)
             if toolkit is not None:
+                self._session_toolkits.move_to_end(resolved)
+                self._session_last_access[resolved] = time.monotonic()
                 return toolkit
 
             bq_proxy = self._get_bq_client()
@@ -245,7 +440,9 @@ class LiveOpsMcpRuntime:
                 toolkit.game_id = self.game_id
                 toolkit._requested_game_id = self.game_id
 
+            self._evict_lru_if_needed_locked(resolved)
             self._session_toolkits[resolved] = toolkit
+            self._session_last_access[resolved] = time.monotonic()
             return toolkit
 
     def _finalize_result(
@@ -447,8 +644,35 @@ class LiveOpsMcpRuntime:
             validation_project = self.project_id or "__unconfigured_project__"
             try:
                 safe_sql = validate_read_only_sql(sql, validation_project)
-            except ValueError as exc:
+            except SqlSecurityError as exc:
                 raise SecurityViolationError(str(exc)) from exc
+            except SqlValidationError as exc:
+                budget.sql_error_count += 1
+                masked_exc, exc_masked_count = mask_pii_data(str(exc))
+                if budget.sql_error_count <= MAX_SQL_ERROR_RETRIES:
+                    msg = (
+                        f"SQL Validation Error (retry {budget.sql_error_count}/"
+                        f"{MAX_SQL_ERROR_RETRIES}): {masked_exc} "
+                        "Rewrite the query using explicit column names and fully-qualified "
+                        f"`{validation_project}.{ALLOWED_DATASET}.<table>` references."
+                    )
+                    err_status = "sql_validation_retry"
+                else:
+                    msg = (
+                        f"SQL Validation Error (Retry Limit Reached): {masked_exc}. "
+                        "Do not execute additional SQL queries; summarize what is known or "
+                        "explain the failure clearly."
+                    )
+                    err_status = "sql_error_limit"
+                return self._finalize_result(
+                    tool_name=tool_name,
+                    session_id=session_id,
+                    raw_text=msg,
+                    started_at=started,
+                    status=err_status,
+                    detail=masked_exc,
+                    extra_masked_count=exc_masked_count,
+                )
 
             if budget.sql_queries_executed >= MAX_SQL_QUERIES_PER_REQUEST:
                 return self._finalize_result(
@@ -493,6 +717,22 @@ class LiveOpsMcpRuntime:
                     detail="retry_limit_already_reached",
                 )
 
+            global_remaining, global_used, global_cap = get_global_hourly_bytes_remaining()
+            if global_remaining <= 0:
+                return self._finalize_result(
+                    tool_name=tool_name,
+                    session_id=session_id,
+                    raw_text=(
+                        f"Budget Error: Global hourly BigQuery billing cap "
+                        f"({global_cap / (1024 * 1024):.2f} MB) reached "
+                        f"({global_used / (1024 * 1024):.2f} MB used in the last hour). "
+                        "Please try again later."
+                    ),
+                    started_at=started,
+                    status="budget_capped",
+                    detail="global_hourly_bytes_cap_reached",
+                )
+
             if self._injected_bq_client is None and not self.project_id:
                 return self._finalize_result(
                     tool_name=tool_name,
@@ -514,12 +754,17 @@ class LiveOpsMcpRuntime:
                 )
 
             bq_client = self._get_bq_client()
-            job_config = bigquery.QueryJobConfig(maximum_bytes_billed=remaining_bytes)
+            effective_max_bytes = min(remaining_bytes, global_remaining)
+            bq_timeout = _resolve_mcp_bq_timeout_seconds()
+            job_config = bigquery.QueryJobConfig(
+                maximum_bytes_billed=effective_max_bytes,
+                job_timeout_ms=max(1000, int(round(bq_timeout * 1000))),
+            )
             try:
                 query_job = bq_client.query(safe_sql, job_config=job_config)
                 rows = [
                     {key: _to_json_safe(val) for key, val in row.items()}
-                    for row in query_job.result()
+                    for row in query_job.result(timeout=bq_timeout)
                 ]
             except Exception as exc:
                 budget.sql_error_count += 1
@@ -550,6 +795,7 @@ class LiveOpsMcpRuntime:
             bytes_billed = int(getattr(query_job, "total_bytes_billed", 0) or 0)
             budget.sql_queries_executed += 1
             budget.bytes_billed_used += bytes_billed
+            record_global_hourly_bytes(bytes_billed)
 
             preview_rows = rows[:MAX_PREVIEW_ROWS]
             payload = {
@@ -840,7 +1086,7 @@ def create_mcp_server(
         f"{MAX_TOTAL_BYTES_BILLED // (1024 * 1024)} MB cumulative billing budget per session."
     )
 
-    mcp = FastMCP(
+    mcp = _LiveOpsFastMCP(
         MCP_SERVER_NAME,
         instructions=instructions,
         host=host,
@@ -973,12 +1219,20 @@ def create_mcp_server(
 
 
 __all__ = [
+    "DEFAULT_MCP_BQ_TIMEOUT_SECONDS",
+    "DEFAULT_MCP_GLOBAL_HOURLY_BYTES_CAP",
     "DEFAULT_MCP_HOST",
+    "DEFAULT_MCP_MAX_SESSIONS",
     "DEFAULT_MCP_PORT",
+    "DEFAULT_MCP_SESSION_TTL_SECONDS",
     "DEFAULT_SESSION_ID",
     "MCP_SERVER_NAME",
     "SECURITY_VIOLATION_PREFIX",
+    "BearerTokenAuthMiddleware",
     "LiveOpsMcpRuntime",
     "create_mcp_server",
     "extract_session_id",
+    "get_global_hourly_bytes_remaining",
+    "record_global_hourly_bytes",
+    "reset_global_hourly_bytes_tracker",
 ]

@@ -36,6 +36,7 @@ class TenantConfig:
     internal_docs_dir: Path
     auto_insights_log_path: Path
     auto_insights_log_relpath: str
+    allow_external_llm_fallback: bool = True
     raw_config: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -188,6 +189,17 @@ def load_tenant_config(
         config_path,
     )
 
+    if "allow_external_llm_fallback" in cfg:
+        raw_fallback = cfg["allow_external_llm_fallback"]
+        if not isinstance(raw_fallback, bool):
+            raise ValueError(
+                f"Invalid 'allow_external_llm_fallback' in {config_path}: "
+                f"expected boolean, got {type(raw_fallback).__name__}."
+            )
+        allow_external_llm_fallback = raw_fallback
+    else:
+        allow_external_llm_fallback = True
+
     game_ops_benchmarks_path = knowledge_base_dir / "game_ops_benchmarks.md"
     internal_docs_dir = knowledge_base_dir / "internal_docs"
     auto_insights_log_path = internal_docs_dir / "auto_insights_log.md"
@@ -211,8 +223,41 @@ def load_tenant_config(
         internal_docs_dir=internal_docs_dir,
         auto_insights_log_path=auto_insights_log_path,
         auto_insights_log_relpath=auto_insights_log_relpath,
+        allow_external_llm_fallback=allow_external_llm_fallback,
         raw_config=dict(cfg),
     )
+
+
+def resolve_allow_external_llm_fallback(
+    tenant_config: TenantConfig | None = None,
+    *,
+    game_id: str | None = None,
+) -> bool:
+    """Resolve whether external cross-border LLM fallback is enabled.
+
+    Precedence: ALLOW_EXTERNAL_LLM_FALLBACK env var -> tenant_config -> loaded config -> True.
+    """
+    raw_env = os.environ.get("ALLOW_EXTERNAL_LLM_FALLBACK")
+    if raw_env is not None and raw_env.strip():
+        lowered = raw_env.strip().lower()
+        if lowered in {"true", "1", "yes"}:
+            return True
+        if lowered in {"false", "0", "no"}:
+            return False
+        raise ValueError(
+            "Invalid ALLOW_EXTERNAL_LLM_FALLBACK value "
+            f"{raw_env!r}: expected one of true/false/1/0/yes/no."
+        )
+
+    if tenant_config is not None:
+        return bool(tenant_config.allow_external_llm_fallback)
+
+    try:
+        return bool(load_tenant_config(game_id=game_id).allow_external_llm_fallback)
+    except (FileNotFoundError, ValueError):
+        if game_id is not None:
+            raise
+        return True
 
 
 def get_tenant_knowledge_base_dir(
@@ -251,5 +296,6 @@ __all__ = [
     "get_tenant_knowledge_base_dir",
     "load_registry",
     "load_tenant_config",
+    "resolve_allow_external_llm_fallback",
     "resolve_game_id",
 ]

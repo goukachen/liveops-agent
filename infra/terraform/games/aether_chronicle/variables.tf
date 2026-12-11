@@ -183,3 +183,30 @@ variable "cloud_run_max_instances" {
     error_message = "cloud_run_max_instances must be between 1 and 20."
   }
 }
+
+variable "enable_iap" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "Whether to enable Cloud Run native Identity-Aware Proxy (IAP) on liveops-agent-ui (requires enable_cloud_run = true)."
+
+  validation {
+    condition     = contains([true, false], var.enable_iap)
+    error_message = "enable_iap must be a boolean value."
+  }
+}
+
+variable "iap_access_members" {
+  type        = list(string)
+  default     = []
+  nullable    = false
+  description = "IAM members granted roles/iap.httpsResourceAccessor on liveops-agent-ui when enable_iap is true (must start with user:, group:, domain:, or serviceAccount:)."
+
+  validation {
+    condition = alltrue([
+      for member in var.iap_access_members :
+      can(regex("^(user|group|domain|serviceAccount):\\S+$", trimspace(member)))
+    ])
+    error_message = "Each element in iap_access_members must start with user:, group:, domain:, or serviceAccount: followed by a non-empty principal."
+  }
+}

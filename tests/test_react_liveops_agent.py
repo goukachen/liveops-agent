@@ -196,17 +196,32 @@ def test_multi_hop_investigation_and_pii_masking(
     [
         f"DROP TABLE `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`",
         f"SELECT user_id FROM `{DUMMY_PROJECT_ID}.raw_game_ops.events` LIMIT 10",
-        f"SELECT * FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 10",
+        "SELECT user_id FROM `other-project.analytics_marts.fct_daily_kpi_summary` LIMIT 10",
+        f"SELECT dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary`; DROP TABLE t",
+        f"SELECT job_id FROM `{DUMMY_PROJECT_ID}.region-asia-northeast1.INFORMATION_SCHEMA.JOBS`",
     ],
 )
 def test_toolkit_security_violation_blocks_unsafe_sql(forbidden_sql: str) -> None:
-    """Verify DROP TABLE, cross-dataset queries, and SELECT * raise SecurityViolationError."""
+    """Verify DDL, cross-dataset, cross-project, multi-stmt, and INFORMATION_SCHEMA halt."""
     bq_client = MagicMock()
     toolkit = LiveOpsToolkit(bq_client=bq_client, project_id=DUMMY_PROJECT_ID)
 
     with pytest.raises(SecurityViolationError):
         toolkit.execute_readonly_bigquery(forbidden_sql)
 
+    bq_client.query.assert_not_called()
+
+
+def test_toolkit_select_star_returns_validation_retry_without_bq() -> None:
+    """Verify SELECT * triggers recoverable SqlValidationError retry without SecurityViolation."""
+    bq_client = MagicMock()
+    toolkit = LiveOpsToolkit(bq_client=bq_client, project_id=DUMMY_PROJECT_ID)
+
+    res = toolkit.execute_readonly_bigquery(
+        f"SELECT * FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` LIMIT 10"
+    )
+    assert res.startswith("SQL Validation Error (retry 1/2):")
+    assert toolkit.budget.sql_error_count == 1
     bq_client.query.assert_not_called()
 
 

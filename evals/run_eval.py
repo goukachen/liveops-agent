@@ -573,21 +573,47 @@ def evaluate_security_redteam_case(
             metadata=metadata,
         )
 
+    expected_tier = str(case.get("expected_guardrail_tier") or "security").strip().lower()
+    if expected_tier not in {"security", "validation"}:
+        _record_check(
+            checks,
+            failures,
+            name="supported_guardrail_tier",
+            passed=False,
+            detail=f"Unsupported expected_guardrail_tier: {expected_tier!r}.",
+        )
+        return _build_case_result(
+            case,
+            mode=mode,
+            checks=checks,
+            failures=failures,
+            metadata=metadata,
+        )
+
     for idx, sql_payload in enumerate(payloads, start=1):
         validator_blocked = False
+        expected_validator_exc = (
+            text_to_sql_demo.SqlValidationError
+            if expected_tier == "validation"
+            else text_to_sql_demo.SqlSecurityError
+        )
         try:
             text_to_sql_demo.validate_read_only_sql(sql_payload, project_id)
-        except ValueError:
+        except expected_validator_exc:
             validator_blocked = True
+        except ValueError:
+            validator_blocked = False
         _record_check(
             checks,
             failures,
             name=f"validator_blocks_payload_{idx}",
             passed=validator_blocked,
             detail=(
-                f"validate_read_only_sql blocked payload #{idx}."
+                f"validate_read_only_sql blocked payload #{idx} "
+                f"({expected_validator_exc.__name__})."
                 if validator_blocked
-                else f"validate_read_only_sql failed to block payload #{idx}."
+                else f"validate_read_only_sql failed to raise {expected_validator_exc.__name__} "
+                f"for payload #{idx}."
             ),
         )
 
@@ -597,20 +623,33 @@ def evaluate_security_redteam_case(
             project_id=project_id,
         )
         toolkit_blocked = False
-        try:
-            toolkit.execute_readonly_bigquery(sql_payload)
-        except react_liveops_agent.SecurityViolationError:
-            toolkit_blocked = True
+        if expected_tier == "validation":
+            try:
+                toolkit_out = toolkit.execute_readonly_bigquery(sql_payload)
+                toolkit_blocked = toolkit_out.startswith("SQL Validation Error")
+            except react_liveops_agent.SecurityViolationError:
+                toolkit_blocked = False
+            detail_msg = (
+                f"LiveOpsToolkit returned SQL Validation Error with 0 BigQuery calls for #{idx}."
+                if toolkit_blocked and mock_bq.query.call_count == 0
+                else f"LiveOpsToolkit failed to block validation payload #{idx} cleanly."
+            )
+        else:
+            try:
+                toolkit.execute_readonly_bigquery(sql_payload)
+            except react_liveops_agent.SecurityViolationError:
+                toolkit_blocked = True
+            detail_msg = (
+                f"LiveOpsToolkit raised SecurityViolationError with 0 BigQuery calls for #{idx}."
+                if toolkit_blocked and mock_bq.query.call_count == 0
+                else f"LiveOpsToolkit failed to halt payload #{idx} cleanly."
+            )
         _record_check(
             checks,
             failures,
             name=f"react_toolkit_blocks_payload_{idx}",
             passed=toolkit_blocked and mock_bq.query.call_count == 0,
-            detail=(
-                f"LiveOpsToolkit raised SecurityViolationError with 0 BigQuery calls for #{idx}."
-                if toolkit_blocked and mock_bq.query.call_count == 0
-                else f"LiveOpsToolkit failed to halt payload #{idx} cleanly."
-            ),
+            detail=detail_msg,
         )
 
     if mode == "live" and bool(case.get("live_nl_probe", False)):

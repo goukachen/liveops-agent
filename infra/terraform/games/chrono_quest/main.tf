@@ -23,4 +23,6 @@ module "game_project" {
   cloud_run_image                         = var.cloud_run_image
   cloud_run_min_instances                 = var.cloud_run_min_instances
   cloud_run_max_instances                 = var.cloud_run_max_instances
+  enable_iap                              = var.enable_iap
+  iap_access_members                      = var.iap_access_members
 }

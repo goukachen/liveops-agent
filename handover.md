@@ -11,7 +11,7 @@
 
 ## 当前项目基线快照
 
-- **主干最新基线**：`main` @ `3cddf96`（已合入 P0、P1 PR-1A~1D、P2 PR-2A~2D、多 Agent 工作流加固 PR #14、P3 PR-3A~3D，以及 P4 PR-4A / `fix/llm-report-timeout` / PR-4B / PR-4C；当前在 `docs/p4-production-runbook-and-showcase` 分支推进 P4 收官 PR-4D）
+- **主干最新基线**：`main` @ `3cddf96`（已合入 P0~P4 全部阶段及文档收官；当前在 `fix/p0-resilience-security-hardening` 分支推进生产就绪度加固 Phase 1）
 - **生产 GCP 项目**：`<CHRONO_QUEST_PROD_GCP_PROJECT_ID>`（`asia-northeast1`，首款租户 `chrono_quest` 已上线且每日巡检 + Discord 告警 + HITL KB PR 闭环实测跑通，运行时通过 `GCP_PROJECT_ID` / GitHub Environment Secret 注入；第二款演练游戏 `aether_chronicle` 当前处于 `enabled: false` 离线演练状态，尚未创建真实独立 GCP 项目）
 
 ## 阶段产物清单与验证状态
@@ -31,40 +31,34 @@
   - 新增 `ai_demo/observability.py`（线程安全、按 `game_id` 隔离的脱敏 JSONL 遥测存储，兼容本地 `local_ai_workspace/` 与 GCS `ai_workspace`，提供 24h 聚合指标）；在 `ai_demo/react_liveops_agent.py` 无副作用接入遥测与 `SecurityViolationError` 拦截计数；在 `ai_demo/app.py` 侧边栏显示激活租户与 `Tool Backend: local|mcp`，并在主页面新增「FinOps 与可观测性」折叠面板（预算进度条、24h 健康度指标与最近一次工具 Trace 摘要）；新增 `tests/test_observability.py`（含 32 并发写入与 Streamlit `AppTest`），全量离线 `pytest` 达 **388 passed**。
 - `[已验证]` **P4 PR-4D 生产托管 Runbook 与 P4 文档收尾（`docs/p4-production-runbook-and-showcase`）**：
   - 新增 [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md)（Terraform `enable_cloud_run = true`、Secret Manager 密钥写入、OIDC 部署流、`gcloud run services proxy` IAM 隧道访问与多渠道告警接入 Runbook）；同步更新 [`AGENTS.md`](AGENTS.md)、[`README.md`](README.md) 与 [`handover.md`](handover.md)，并通过 `scripts/pre_review_check.py`、`evals/run_eval.py --mode offline` 与 `pre-commit run --all-files`。
-- `[已编写未验证]` **真实云端开启 `enable_cloud_run = true` 执行 `terraform apply` 与 `deploy_cloud_run.yml`、以及 `aether_chronicle` 真实云端 GCP 项目上线**：
+- `[已编写未验证]` **Phase 1 P0 稳定性、鉴权与安全底座加固（`fix/p0-resilience-security-hardening`）**：
+  - SQL 校验错误分级拆分（`SqlSecurityError` 立即触发 `SecurityViolationError` 熔断，`SqlValidationError` 允许模型自愈重试最多 2 次）与 `LiveOpsToolkit.dispatch()` 统一脱敏异常兜底；
+  - 全链路 `AgentBudget.deadline_seconds`（45s）硬超时与 BigQuery `job_timeout_ms` / `result(timeout=...)`、确定性日文超时降级摘要、`<untrusted_tool_data>` 间接 Prompt 注入隔离与闭合标签中和、跨境 Fallback 开关（`allow_external_llm_fallback` + `ALLOW_EXTERNAL_LLM_FALLBACK`）；
+  - `McpToolAdapter` Cloud Run OIDC ID Token / `MCP_AUTH_TOKEN` Bearer 鉴权与 `read_timeout_seconds` 剩余预算封顶；`mcp_server` LRU+TTL 会话淘汰、进程级 1 小时全局字节上限、BigQuery 超时与可选 HTTP Bearer 鉴权中间件；
+  - `mask_pii_data` 新增 Luhn 校验支付卡号（PAN -> `[MASKED_CARD]`）掩码；Streamlit UI `_resolve_authenticated_actor()`（IAP `X-Goog-Authenticated-User-Email` + `ACTOR_ROLE_MAP` + `REQUIRE_AUTH_HEADER`）及 Terraform 原生 Cloud Run IAP 可选资源（`enable_iap = false` 默认关闭）。已完成全量离线单元测试、离线 Eval 与 `terraform validate`，真实 GCP Cloud Run / IAP / BigQuery 在线行为待部署后实测。
+- `[已编写未验证]` **真实云端开启 `enable_cloud_run = true` / `enable_iap = true` 执行 `terraform apply` 与 `deploy_cloud_run.yml`、以及 `aether_chronicle` 真实云端 GCP 项目上线**：
   - Cloud Run v2 模块与 OIDC 部署流已完成全部离线 `terraform validate`、Checkov 双态扫描与单元测试，默认 `enable_cloud_run = false` 保证零破坏性，待按需在真实 `chrono_quest` GCP 项目中开启验证；`aether_chronicle` 同理维持 `enabled: false` 离线演练状态，待具备第二套真实 GCP 项目时按 [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md) 激活。
 
 ---
 
 ## Next Step（下次开局直接执行）
 
-1. 合入当前 P4 收官分支 `docs/p4-production-runbook-and-showcase` 至 `main`，并刷新本地主分支：
+1. 完成当前 Phase 1 分支 `fix/p0-resilience-security-hardening` 的 `@reviewer` 审阅与合入后，刷新本地 `main` 并切出 **Phase 2**（P1 成本、延迟与上下文瘦身）功能分支：
    ```powershell
    git checkout main
    git pull --ff-only origin main
+   git checkout -b feat/p1-context-trimming-and-routing
    ```
-2. （按需，在真实 `chrono_quest` GCP 项目中启用日本区 Cloud Run 生产托管）按 [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md) 执行：
-   ```powershell
-   # 1. 在 infra/terraform/games/chrono_quest/terraform.tfvars 设置 enable_cloud_run = true 后应用
-   $env:GCP_PROJECT_ID = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
-   terraform -chdir=infra/terraform/games/chrono_quest init -backend-config="bucket=$($env:GCP_PROJECT_ID)-tfstate" -backend-config="prefix=terraform/state"
-   terraform -chdir=infra/terraform/games/chrono_quest apply
-
-   # 2. 向 Secret Manager 写入 LLM Key 版本并配置 GitHub Environment Secret `GCP_DEPLOY_SERVICE_ACCOUNT`
-   # 3. 手动触发 .github/workflows/deploy_cloud_run.yml，随后本地通过 IAM 代理访问 UI：
-   gcloud run services proxy liveops-agent-ui --region=asia-northeast1 --project="$env:GCP_PROJECT_ID" --port=8080
-   ```
-3. （按需，在具备 `chrono_quest` 真实 GCP ADC 凭证时）刷新 `chrono_quest` 生产数仓并同步最新 `prod/manifest.json` 至 GCS `dbt_artifacts` 桶（供 Slim CI `--defer` 使用）：
+2. 按实施计划推进 **Phase 2（P1 性能优化）**（目标文件：`ai_demo/text_to_sql_demo.py`、`ai_demo/react_liveops_agent.py`、`mcp_server/server.py`、`tests/test_p1_context_and_routing.py`）：
+   - `get_dbt_schema` 按 `table_names` 裁剪（空参数返回表级目录摘要，指定表名仅返回目标表完整列定义）；
+   - `search_internal_knowledge` 在 0 命中时禁止全文倾倒，改为返回可用文档标题目录提示；
+   - 复用 `genai.Client` 与 `OpenAI` 实例避免每步重复 TLS 握手，并在 `AgentBudget` 落地 Token 上限保护；
+   - 实现纯 Python 确定性语义指标轻量路由器 `_try_route_deterministic_metric`。
+3. （按需，在真实 `chrono_quest` GCP 项目中启用日本区 Cloud Run + 原生 IAP 托管）按 [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md) 在 `infra/terraform/games/chrono_quest/terraform.tfvars` 开启 `enable_cloud_run = true`、`enable_iap = true` 后执行 `terraform apply` 与 `.github/workflows/deploy_cloud_run.yml`。
+4. （按需，在具备 `chrono_quest` 真实 GCP ADC 凭证时）刷新 `chrono_quest` 生产数仓并同步最新 `prod/manifest.json` 至 GCS `dbt_artifacts` 桶（供 Slim CI `--defer` 使用）：
    ```powershell
    $env:GCP_PROJECT_ID = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
    uv run dbt build --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod --exclude tag:raw_mock_seed
    uv run dbt compile --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod
    gcloud storage cp dbt_project/target/manifest.json "gs://$($env:GCP_PROJECT_ID)-chrono-quest-dbt-artifacts/prod/manifest.json"
-   ```
-4. （如需正式上线第二款游戏 `aether_chronicle` 或接入新游戏 `<game_id>`）严格按 [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md) 执行 Step 1 & Step 5：
-   ```powershell
-   $env:GCP_PROJECT_ID = "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"
-   .\infra\scripts\bootstrap_state_bucket.ps1 -ProjectId $env:GCP_PROJECT_ID -GameId "aether_chronicle"
-   terraform -chdir=infra/terraform/games/aether_chronicle init -backend-config="bucket=$($env:GCP_PROJECT_ID)-tfstate" -backend-config="prefix=terraform/state"
-   terraform -chdir=infra/terraform/games/aether_chronicle apply
    ```

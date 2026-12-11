@@ -451,6 +451,20 @@ resource "google_project_service" "cloud_run_apis" {
   disable_on_destroy = false
 }
 
+resource "google_project_service" "iap_api" {
+  count = var.enable_apis && var.enable_cloud_run && var.enable_iap ? 1 : 0
+
+  project            = var.project_id
+  service            = "iap.googleapis.com"
+  disable_on_destroy = false
+}
+
+data "google_project" "current" {
+  count = var.enable_cloud_run && var.enable_iap ? 1 : 0
+
+  project_id = var.project_id
+}
+
 resource "google_artifact_registry_repository" "liveops_images" {
   #checkov:skip=CKV_GCP_84:Artifact Registry uses Google-managed encryption keys (matching the project-wide no-CMEK trade-off documented for CKV_GCP_81).
   count = var.enable_cloud_run ? 1 : 0
@@ -603,8 +617,9 @@ resource "google_cloud_run_v2_service" "agent_ui" {
   name     = "liveops-agent-ui"
   location = var.region
   project  = var.project_id
-  # Accessed via IAM-authenticated `gcloud run services proxy` tunnel; invoker IAM remains strictly enforced (no public unauthenticated bindings).
+  # Accessed via IAM-authenticated `gcloud run services proxy` tunnel or Cloud Run native IAP (when enable_iap = true); invoker IAM / IAP access remains strictly enforced (no public unauthenticated bindings).
   ingress             = "INGRESS_TRAFFIC_ALL"
+  iap_enabled         = var.enable_iap
   deletion_protection = false
 
   template {
@@ -652,6 +667,14 @@ resource "google_cloud_run_v2_service" "agent_ui" {
         value = google_storage_bucket.ai_workspace.name
       }
 
+      dynamic "env" {
+        for_each = var.enable_iap ? [1] : []
+        content {
+          name  = "REQUIRE_AUTH_HEADER"
+          value = "true"
+        }
+      }
+
       env {
         name = "GEMINI_API_KEY"
         value_source {
@@ -682,9 +705,34 @@ resource "google_cloud_run_v2_service" "agent_ui" {
 
   depends_on = [
     google_project_service.cloud_run_apis,
+    google_project_service.iap_api,
     google_secret_manager_secret_iam_member.ai_agent_gemini_secret_accessor,
     google_secret_manager_secret_iam_member.ai_agent_deepseek_secret_accessor,
   ]
+}
+
+resource "google_cloud_run_v2_service_iam_member" "iap_agent_ui_invoker" {
+  count = var.enable_cloud_run && var.enable_iap ? 1 : 0
+
+  project  = var.project_id
+  location = google_cloud_run_v2_service.agent_ui[0].location
+  name     = google_cloud_run_v2_service.agent_ui[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:service-${data.google_project.current[0].number}@gcp-sa-iap.iam.gserviceaccount.com"
+
+  depends_on = [google_project_service.iap_api]
+}
+
+resource "google_iap_web_cloud_run_service_iam_member" "agent_ui_iap_accessors" {
+  for_each = var.enable_cloud_run && var.enable_iap ? toset(var.iap_access_members) : toset([])
+
+  project                = var.project_id
+  location               = google_cloud_run_v2_service.agent_ui[0].location
+  cloud_run_service_name = google_cloud_run_v2_service.agent_ui[0].name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.value
+
+  depends_on = [google_project_service.iap_api]
 }
 
 resource "google_service_account" "cloud_run_deployer" {
