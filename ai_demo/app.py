@@ -94,6 +94,26 @@ def _is_auth_header_required() -> bool:
     return os.environ.get("REQUIRE_AUTH_HEADER", "").strip().lower() in {"true", "1", "yes"}
 
 
+def _is_iap_headers_trusted() -> bool:
+    """Return True when X-Goog-Authenticated-User-Email headers are trusted.
+
+    Defaults to True when REQUIRE_AUTH_HEADER=true and False otherwise so
+    non-IAP reverse proxies or local dev setups cannot spoof identity headers.
+    """
+    raw = os.environ.get("TRUST_IAP_HEADERS", "").strip().lower()
+    if raw in {"true", "1", "yes"}:
+        return True
+    if raw in {"false", "0", "no"}:
+        return False
+    if raw:
+        print(
+            f"[Auth Warning] Invalid TRUST_IAP_HEADERS={raw!r}; "
+            "falling back to REQUIRE_AUTH_HEADER setting.",
+            file=sys.stderr,
+        )
+    return _is_auth_header_required()
+
+
 def _get_request_headers() -> Mapping[str, Any]:
     """Read request headers safely from st.context.headers (compatible with older Streamlit)."""
     context = getattr(st, "context", None)
@@ -165,6 +185,8 @@ def _resolve_authenticated_actor(
     headers: Mapping[str, Any] | None = None,
 ) -> AuthenticatedActor:
     """Resolve authenticated actor_id from IAP header + ACTOR_ROLE_MAP without raw PII leaks."""
+    if not _is_iap_headers_trusted():
+        return AuthenticatedActor(actor_id=DEFAULT_ACTOR_ID, masked_email=None, locked=False)
     resolved_headers = headers if headers is not None else _get_request_headers()
     raw_email = _lookup_header_ci(resolved_headers, IAP_EMAIL_HEADER)
     email = _strip_iap_email_prefix(raw_email)

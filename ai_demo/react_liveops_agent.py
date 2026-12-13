@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
 import re
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +47,8 @@ from text_to_sql_demo import (  # noqa: E402
     fetch_jp_appstore_top_grossing_games,
     format_tenant_context_for_prompt,
     load_dbt_metadata,
+    load_dbt_schema_catalog,
+    load_dbt_schema_for_tables,
     load_knowledge_base,
     validate_read_only_sql,
 )
@@ -54,6 +58,7 @@ try:
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
     from ai_demo.mcp_client import (  # noqa: E402
+        DEFAULT_MAX_INPUT_TOKENS,
         DEFAULT_REQUEST_DEADLINE_SECONDS,
         DEFAULT_TOOL_BACKEND,
         MAX_TOTAL_BYTES_BILLED,
@@ -62,6 +67,7 @@ try:
         McpToolAdapter,
         SecurityViolationError,
         ToolExecutorProtocol,
+        resolve_max_input_tokens,
         resolve_tool_backend,
     )
 except ImportError:
@@ -69,6 +75,7 @@ except ImportError:
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
     from mcp_client import (  # noqa: E402
+        DEFAULT_MAX_INPUT_TOKENS,
         DEFAULT_REQUEST_DEADLINE_SECONDS,
         DEFAULT_TOOL_BACKEND,
         MAX_TOTAL_BYTES_BILLED,
@@ -77,8 +84,13 @@ except ImportError:
         McpToolAdapter,
         SecurityViolationError,
         ToolExecutorProtocol,
+        resolve_max_input_tokens,
         resolve_tool_backend,
     )
+
+DETERMINISTIC_ROUTING_EXCLUSION_KEYWORDS = _semantic_layer.DETERMINISTIC_ROUTING_EXCLUSION_KEYWORDS
+RoutedMetric = _semantic_layer.RoutedMetric
+_try_route_deterministic_metric = _semantic_layer._try_route_deterministic_metric
 
 DEFAULT_MAX_STEPS = 5
 TOTAL_REQUEST_TIMEOUT_SECONDS = DEFAULT_REQUEST_DEADLINE_SECONDS
@@ -87,9 +99,81 @@ MIN_REMAINING_BYTES_BUDGET = 10 * 1024 * 1024  # 10 MB BigQuery minimum billing 
 MAX_SQL_QUERIES_PER_REQUEST = 3
 MAX_SQL_ERROR_RETRIES = 2
 MAX_CHAT_HISTORY_MESSAGES = 12  # Last 6 conversation turns (user + assistant)
+MAX_KB_SEARCH_RESULTS = 3
+MAX_KB_SECTION_CHARS = 4000
+MAX_MEMORY_SECTION_CHARS = 4000
 
 _UNTRUSTED_CLOSE_TAG_RE = re.compile(r"<\s*/\s*untrusted_tool_data\b[^>]*>?", re.IGNORECASE)
 _UNTRUSTED_OPEN_TAG_RE = re.compile(r"<\s*untrusted_tool_data\b[^>]*>?", re.IGNORECASE)
+_KB_SECTION_SPLIT_RE = re.compile(r"(?=^--- \[(?:Benchmark|Internal) Doc: )", re.MULTILINE)
+_KB_DOC_HEADER_RE = re.compile(
+    r"^---\s*\[(Benchmark|Internal)\s+Doc:\s*([^\]]+?)\s*\]\s*---",
+    re.MULTILINE,
+)
+
+_LLM_CLIENT_CACHE_LOCK = threading.Lock()
+_GEMINI_CLIENT_CACHE: dict[tuple[str, ...], tuple[Any, Any]] = {}
+_OPENAI_CLIENT_CACHE: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+
+def _reset_llm_client_cache() -> None:
+    """Clear module-level cached Gemini and OpenAI SDK client instances (for tests)."""
+    with _LLM_CLIENT_CACHE_LOCK:
+        _GEMINI_CLIENT_CACHE.clear()
+        _OPENAI_CLIENT_CACHE.clear()
+
+
+def _hash_cache_secret(value: str) -> str:
+    """Return a SHA-256 hex digest for non-empty cache secrets, or empty string."""
+    if not value:
+        return ""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _get_cached_gemini_client() -> Any:
+    """Return a thread-safe cached google-genai Client keyed by hashed credentials/endpoint."""
+    cache_key = (
+        _hash_cache_secret(os.environ.get("GOOGLE_API_KEY", "").strip()),
+        _hash_cache_secret(os.environ.get("GEMINI_API_KEY", "").strip()),
+        os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip(),
+        os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip(),
+        os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip(),
+    )
+    client_cls = genai.Client
+    with _LLM_CLIENT_CACHE_LOCK:
+        cached = _GEMINI_CLIENT_CACHE.get(cache_key)
+        if cached is not None and cached[0] is client_cls:
+            return cached[1]
+        client = client_cls()
+        _GEMINI_CLIENT_CACHE[cache_key] = (client_cls, client)
+        return client
+
+
+def _get_cached_openai_client(api_key: str, base_url: str) -> Any:
+    """Return a thread-safe cached OpenAI client keyed by (sha256(api_key), base_url)."""
+    cache_key = (_hash_cache_secret(api_key), base_url)
+    client_cls = OpenAI
+    with _LLM_CLIENT_CACHE_LOCK:
+        cached = _OPENAI_CLIENT_CACHE.get(cache_key)
+        if cached is not None and cached[0] is client_cls:
+            return cached[1]
+        client = client_cls(base_url=base_url, api_key=api_key)
+        _OPENAI_CLIENT_CACHE[cache_key] = (client_cls, client)
+        return client
+
+
+def _coerce_token_count(raw: Any) -> int:
+    """Convert provider token count field safely to a non-negative integer."""
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    if isinstance(raw, (int, float)):
+        return max(0, int(raw))
+    if isinstance(raw, str):
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            return 0
+    return 0
 
 
 class _DeadlineExceededError(TimeoutError):
@@ -124,19 +208,31 @@ class _ModelTurnOutput:
     text: str
     tool_calls: list[dict[str, Any]]
     raw_gemini_content: Any = None
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "get_dbt_schema",
         "description": (
-            "Return the governed dbt analytics_marts schema.yml metadata (tables, "
-            "columns, JST definitions, and business rules). Call this before writing "
-            "any BigQuery SQL unless you already retrieved it."
+            "Return the governed dbt analytics_marts schema metadata. Call with no arguments "
+            "(or empty list) first to view a compact table catalog (table names, bilingual "
+            "descriptions, primary keys, and JST date/time columns), then pass `table_names` "
+            "(max 8) to inspect full column definitions, data types, and accepted_values."
         ),
         "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "table_names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional list of specific analytics_marts table names (max 8) to inspect "
+                        "full column definitions. Omit or pass [] to get the compact table catalog."
+                    ),
+                }
+            },
             "additionalProperties": False,
         },
     },
@@ -247,6 +343,7 @@ class LiveOpsToolkit:
         memory_store: Any | None = None,
         actor_id: str = DEFAULT_ACTOR_ID,
         game_id: str | None = None,
+        project_root: Path | None = None,
     ) -> None:
         self.bq_client = bq_client
         self.project_id = project_id
@@ -255,11 +352,15 @@ class LiveOpsToolkit:
         self.memory_store = memory_store
         self.actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
         self._requested_game_id = game_id
-        self.tenant_config = _tenant_config.load_tenant_config(game_id=game_id)
+        self._project_root = project_root.resolve() if project_root is not None else None
+        self.tenant_config = _tenant_config.load_tenant_config(
+            game_id=game_id,
+            project_root=self._project_root,
+        )
         self.game_id = self.tenant_config.game_id
         self.masked_pii_count = 0
         self._tool_dispatch: dict[str, Callable[[dict[str, Any]], str]] = {
-            "get_dbt_schema": lambda _args: self.get_dbt_schema(),
+            "get_dbt_schema": self._dispatch_get_dbt_schema,
             "get_semantic_metrics": self._dispatch_get_semantic_metrics,
             "execute_readonly_bigquery": lambda args: self.execute_readonly_bigquery(
                 str(args.get("sql", ""))
@@ -273,9 +374,26 @@ class LiveOpsToolkit:
             "check_platform_health": lambda _args: self.check_platform_health(),
         }
 
-    def get_dbt_schema(self) -> str:
-        """Return the governed dbt analytics_marts schema.yml metadata."""
-        return load_dbt_metadata()
+    def _dispatch_get_dbt_schema(self, arguments: dict[str, Any]) -> str:
+        """Dispatch get_dbt_schema while keeping 0-arg monkeypatches compatible."""
+        raw_table_names = arguments.get("table_names")
+        if raw_table_names is None:
+            return self.get_dbt_schema()
+        return self.get_dbt_schema(table_names=raw_table_names)
+
+    def _get_dbt_schema_raw(self, table_names: Sequence[str] | None = None) -> str:
+        """Return unmasked compact table catalog or full YAML column definitions for tables."""
+        raw_schema = load_dbt_metadata()
+        if table_names is None:
+            return load_dbt_schema_catalog(schema_text=raw_schema)
+        return load_dbt_schema_for_tables(table_names, schema_text=raw_schema)
+
+    def get_dbt_schema(self, table_names: Sequence[str] | None = None) -> str:
+        """Return compact table catalog or full YAML column definitions for requested tables."""
+        result = self._get_dbt_schema_raw(table_names=table_names)
+        masked_result, masked_count = mask_pii_data(result)
+        self.masked_pii_count += masked_count
+        return masked_result
 
     def get_semantic_metrics(self, query: str = "") -> dict[str, Any]:
         """Search governed semantic layer metrics and return structured matches + SQL table."""
@@ -412,26 +530,72 @@ class LiveOpsToolkit:
             print(f"[Security] Masked {masked_count} PII items before sending to LLM.")
         return masked_json
 
-    def search_internal_knowledge(self, query: str = "") -> str:
-        """Retrieve relevant tenant benchmarks, internal SOPs, and durable memories."""
-        kb_text = (
-            load_knowledge_base()
-            if self._requested_game_id is None
-            else load_knowledge_base(game_id=self._requested_game_id)
+    @staticmethod
+    def _truncate_text_block(text: str, max_chars: int) -> str:
+        """Cap section length with an explicit truncation notice."""
+        if len(text) <= max_chars:
+            return text
+        marker = f"\n... [truncated; showing {max_chars} of {len(text)} chars]"
+        if max_chars <= len(marker):
+            return text[:max_chars]
+        return text[: max_chars - len(marker)].rstrip() + marker
+
+    @staticmethod
+    def _extract_kb_doc_titles(kb_text: str) -> list[str]:
+        """Extract document titles from `--- [Benchmark|Internal] Doc: <name> ---` headers."""
+        titles: list[str] = []
+        seen: set[str] = set()
+        for match in _KB_DOC_HEADER_RE.finditer(kb_text):
+            doc_kind = match.group(1).strip()
+            doc_name = match.group(2).strip()
+            label = f"[{doc_kind}] {doc_name}"
+            if label not in seen:
+                seen.add(label)
+                titles.append(label)
+        return titles
+
+    def _build_kb_catalog_hint(self, kb_text: str, *, empty_query: bool) -> str:
+        """Return a concise JP/EN document title directory without dumping full KB content."""
+        titles = self._extract_kb_doc_titles(kb_text)
+        doc_lines = "\n".join(f"- {title}" for title in titles) if titles else "- (no titled docs)"
+        tenant_label = self.tenant_config.display_name
+        if empty_query:
+            header = (
+                f"検索キーワードが指定されていません（対象: {tenant_label}）。"
+                "利用可能なナレッジベース文書一覧 / Available knowledge base documents:"
+            )
+        else:
+            header = (
+                f"一致するナレッジベース文書が見つかりませんでした（対象: {tenant_label}）。"
+                "No direct match in knowledge base. Available documents:"
+            )
+        footer = (
+            "具体的なキーワード（例: VIP SLA, gacha, roadmap, 補償）を指定して再検索してください。"
+            " / Retry with a specific keyword."
         )
-        clean_query = query.strip()
+        return f"{header}\n{doc_lines}\n{footer}"
+
+    def _search_internal_knowledge_raw(self, query: str = "") -> str:
+        """Retrieve Top-N capped KB sections (or title catalog) and capped workspace memories."""
+        if self._requested_game_id is None and self._project_root is None:
+            kb_text = load_knowledge_base()
+        elif self._project_root is None:
+            kb_text = load_knowledge_base(game_id=self._requested_game_id)
+        else:
+            kb_text = load_knowledge_base(
+                game_id=self._requested_game_id,
+                project_root=self._project_root,
+            )
+        clean_query = str(query or "").strip()
 
         kb_section = ""
         if kb_text:
             if not clean_query:
-                kb_section = kb_text
+                kb_section = self._build_kb_catalog_hint(kb_text, empty_query=True)
             else:
-                sections = re.split(
-                    r"(?=^--- \[(?:Benchmark|Internal) Doc: )",
-                    kb_text,
-                    flags=re.MULTILINE,
-                )
-                sections = [sec.strip() for sec in sections if sec.strip()]
+                sections = [
+                    sec.strip() for sec in _KB_SECTION_SPLIT_RE.split(kb_text) if sec.strip()
+                ]
                 terms = [t.lower() for t in re.split(r"[\s,、。/]+", clean_query) if t.strip()]
 
                 scored: list[tuple[int, str]] = []
@@ -445,25 +609,33 @@ class LiveOpsToolkit:
 
                 if scored:
                     scored.sort(key=lambda item: item[0], reverse=True)
-                    kb_section = "\n\n".join(sec for _, sec in scored)
+                    top_sections = [
+                        self._truncate_text_block(sec, MAX_KB_SECTION_CHARS)
+                        for _, sec in scored[:MAX_KB_SEARCH_RESULTS]
+                    ]
+                    kb_section = "\n\n".join(top_sections)
                 else:
-                    kb_section = kb_text
+                    kb_section = self._build_kb_catalog_hint(kb_text, empty_query=False)
 
         memory_section = ""
         if self.memory_store is not None:
-            memory_section = (
+            raw_memory = (
                 self.memory_store.search_memories(self.actor_id, query=clean_query) or ""
             ).strip()
+            if raw_memory:
+                memory_section = self._truncate_text_block(raw_memory, MAX_MEMORY_SECTION_CHARS)
 
         if kb_section and memory_section:
-            combined = f"{kb_section}\n\n### Durable Workspace Memories\n{memory_section}"
-        elif memory_section:
-            combined = f"### Durable Workspace Memories\n{memory_section}"
-        elif kb_section:
-            combined = kb_section
-        else:
-            return "Internal knowledge base is empty."
+            return f"{kb_section}\n\n### Durable Workspace Memories\n{memory_section}"
+        if memory_section:
+            return f"### Durable Workspace Memories\n{memory_section}"
+        if kb_section:
+            return kb_section
+        return "Internal knowledge base is empty."
 
+    def search_internal_knowledge(self, query: str = "") -> str:
+        """Retrieve relevant tenant benchmarks, internal SOPs, and durable memories."""
+        combined = self._search_internal_knowledge_raw(query=query)
         masked_selected, masked_count = mask_pii_data(combined)
         self.masked_pii_count += masked_count
         return masked_selected
@@ -552,7 +724,9 @@ timezone `{active_tenant.timezone}`).
      Governed Semantic Layer Metrics table below) so your SQL follows the canonical
      `SAFE_DIVIDE` / `NULLIF` definitions.
    - Before writing any BigQuery SQL, inspect the schema via `get_dbt_schema`
-     (unless already retrieved in this session).
+     (unless already retrieved in this session or provided in `### Deterministic Metric Route`):
+     call `get_dbt_schema()` first to view the compact table catalog, then pass
+     `table_names=[...]` only for the specific table(s) whose full columns you need.
    - For multi-hop investigations (e.g., KPI dips, churn risk, VIP CS tickets, revenue
      performance, or focus-stage bottlenecks on `{focus_stages_note}`),
      pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if anomalies
@@ -561,7 +735,7 @@ timezone `{active_tenant.timezone}`).
      `get_jp_appstore_ranking` (when discussing revenue, monetization, or market positioning).
    - If `execute_readonly_bigquery` returns a `SQL Validation Error` or `SQL Execution Error`
      (syntax, projection, prefix, or column mistake), diagnose the error against
-     `get_dbt_schema` and rewrite/retry the SQL cleanly (max 2 retries).
+     `get_dbt_schema(table_names=[...])` and rewrite/retry the SQL cleanly (max 2 retries).
 2. **Prediction vs. Analysis Separation**:
    - Whenever the user asks about future 7-day DAU/revenue forecasts, 95% confidence/anomaly
      intervals (`is_anomaly`, `is_anomaly_below_lower_bound`), player churn probabilities
@@ -767,12 +941,13 @@ def _step_gemini(
     allow_tools: bool,
     step_idx: int,
 ) -> _ModelTurnOutput:
-    """Execute one manual Gemini function-calling turn with automatic calling disabled."""
+    """Execute one manual Gemini function-calling turn using a cached SDK client."""
     timeout_ms = max(1000, int(timeout_seconds * 1000))
-    client = genai.Client(http_options=genai.types.HttpOptions(timeout=timeout_ms))
+    client = _get_cached_gemini_client()
     config_kwargs: dict[str, Any] = {
         "system_instruction": system_prompt,
         "temperature": 0.2 if not allow_tools else 0.0,
+        "http_options": genai.types.HttpOptions(timeout=timeout_ms),
     }
     if allow_tools:
         config_kwargs["tools"] = _build_gemini_tools()
@@ -805,11 +980,21 @@ def _step_gemini(
     if candidates:
         candidate_content = getattr(candidates[0], "content", None)
 
+    usage_meta = getattr(response, "usage_metadata", None)
+    if isinstance(usage_meta, Mapping):
+        input_tokens = _coerce_token_count(usage_meta.get("prompt_token_count", 0))
+        output_tokens = _coerce_token_count(usage_meta.get("candidates_token_count", 0))
+    else:
+        input_tokens = _coerce_token_count(getattr(usage_meta, "prompt_token_count", 0))
+        output_tokens = _coerce_token_count(getattr(usage_meta, "candidates_token_count", 0))
+
     text = (getattr(response, "text", None) or "").strip() if not tool_calls else ""
     return _ModelTurnOutput(
         text=text,
         tool_calls=tool_calls,
         raw_gemini_content=candidate_content,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
 
 
@@ -821,16 +1006,12 @@ def _step_deepseek(
     allow_tools: bool,
     force_final_instruction: str | None = None,
 ) -> _ModelTurnOutput:
-    """Execute one manual DeepSeek function-calling turn via OpenAI-compatible SDK."""
+    """Execute one manual DeepSeek function-calling turn using a cached OpenAI SDK client."""
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("DEEPSEEK_API_KEY environment variable is not set.")
 
-    client = OpenAI(
-        base_url=DEEPSEEK_BASE_URL,
-        api_key=api_key,
-        timeout=timeout_seconds,
-    )
+    client = _get_cached_openai_client(api_key=api_key, base_url=DEEPSEEK_BASE_URL)
     messages = _build_openai_messages(
         system_prompt=system_prompt,
         question=question,
@@ -842,6 +1023,7 @@ def _step_deepseek(
         "model": model_name,
         "temperature": 0.2 if not allow_tools else 0.0,
         "messages": messages,
+        "timeout": timeout_seconds,
     }
     if allow_tools:
         create_kwargs["tools"] = _build_openai_tools()
@@ -872,8 +1054,21 @@ def _step_deepseek(
             }
         )
 
+    usage = getattr(response, "usage", None)
+    if isinstance(usage, Mapping):
+        input_tokens = _coerce_token_count(usage.get("prompt_tokens", 0))
+        output_tokens = _coerce_token_count(usage.get("completion_tokens", 0))
+    else:
+        input_tokens = _coerce_token_count(getattr(usage, "prompt_tokens", 0))
+        output_tokens = _coerce_token_count(getattr(usage, "completion_tokens", 0))
+
     text = (getattr(msg, "content", None) or "").strip() if not tool_calls else ""
-    return _ModelTurnOutput(text=text, tool_calls=tool_calls)
+    return _ModelTurnOutput(
+        text=text,
+        tool_calls=tool_calls,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
 
 
 def _summarize_tool_status(result_text: str) -> str:
@@ -1197,6 +1392,15 @@ def run_react_agent(
     )
 
     masked_question, question_masked_count = mask_pii_data(clean_question)
+    routed_metric_obj = _try_route_deterministic_metric(
+        clean_question,
+        _semantic_layer.load_semantic_catalog(),
+        has_attachments=bool(attachments),
+    )
+    routing_mode = "deterministic_metric" if routed_metric_obj is not None else "react"
+    routed_metric_name = routed_metric_obj.metric.name if routed_metric_obj is not None else None
+    route_prefix = f"{routed_metric_obj.prompt_block}\n\n" if routed_metric_obj is not None else ""
+
     history_block, history_masked_count = _format_chat_history_block_with_count(chat_history)
     attachment_text_block, binary_parts, skipped_binary_names, attachment_masked_count = (
         _prepare_attachment_context_with_count(attachments)
@@ -1206,10 +1410,12 @@ def run_react_agent(
     context_sections = [s for s in (history_block, attachment_text_block) if s]
     if context_sections:
         gemini_user_prompt = (
-            "\n\n".join(context_sections) + f"\n\n### Current Question\n{masked_question}"
+            f"{route_prefix}"
+            + "\n\n".join(context_sections)
+            + f"\n\n### Current Question\n{masked_question}"
         )
     else:
-        gemini_user_prompt = masked_question
+        gemini_user_prompt = f"{route_prefix}{masked_question}"
 
     if skipped_binary_names:
         skipped_notice = (
@@ -1247,7 +1453,7 @@ def run_react_agent(
         step_timeout = min(LLM_TIMEOUT_SECONDS, remaining_wall)
 
         if active_provider == "deepseek":
-            return _step_deepseek(
+            turn_result = _step_deepseek(
                 system_prompt=system_prompt,
                 question=deepseek_user_prompt,
                 canonical_turns=canonical_turns,
@@ -1255,62 +1461,73 @@ def run_react_agent(
                 allow_tools=allow_tools,
                 force_final_instruction=force_final_instruction,
             )
-
-        try:
-            call_contents = gemini_contents
-            if force_final_instruction:
-                call_contents = list(gemini_contents) + [
-                    genai.types.Content(
-                        role="user",
-                        parts=[genai.types.Part.from_text(text=force_final_instruction)],
-                    )
-                ]
-            return _step_gemini(
-                system_prompt=system_prompt,
-                gemini_contents=call_contents,
-                timeout_seconds=step_timeout,
-                allow_tools=allow_tools,
-                step_idx=step_idx,
-            )
-        except Exception as exc:
-            if _is_gemini_fallback_error(exc):
-                if not allow_external_fallback:
-                    print(
-                        "[Fallback Disabled] Gemini API returned 503/429/timeout and external LLM "
-                        "fallback to DeepSeek is disabled by tenant/environment policy.",
-                        file=sys.stderr,
-                    )
-                    raise
-                if os.environ.get("DEEPSEEK_API_KEY", "").strip():
-                    remaining_after = budget.remaining_seconds
-                    if remaining_after <= 1.0:
-                        raise _DeadlineExceededError(
-                            f"Request deadline reached ({budget.deadline_seconds:.1f}s) "
-                            "before DeepSeek fallback."
-                        ) from exc
-                    print(
-                        f"[Fallback] Gemini API unavailable or timed out at ReAct "
-                        f"step {step_idx}. Continuing from checkpoint with DeepSeek..."
-                    )
-                    active_provider = "deepseek"
-                    fallback_triggered = True
-                    ds_timeout = min(LLM_TIMEOUT_SECONDS, remaining_after)
-                    return _step_deepseek(
-                        system_prompt=system_prompt,
-                        question=deepseek_user_prompt,
-                        canonical_turns=canonical_turns,
-                        timeout_seconds=ds_timeout,
-                        allow_tools=allow_tools,
-                        force_final_instruction=force_final_instruction,
-                    )
-                print(
-                    "[Hint] Gemini API returned 503/429/timeout and DEEPSEEK_API_KEY is not set; "
-                    "set DEEPSEEK_API_KEY to enable mid-loop checkpoint fallback.",
-                    file=sys.stderr,
+        else:
+            try:
+                call_contents = gemini_contents
+                if force_final_instruction:
+                    call_contents = list(gemini_contents) + [
+                        genai.types.Content(
+                            role="user",
+                            parts=[genai.types.Part.from_text(text=force_final_instruction)],
+                        )
+                    ]
+                turn_result = _step_gemini(
+                    system_prompt=system_prompt,
+                    gemini_contents=call_contents,
+                    timeout_seconds=step_timeout,
+                    allow_tools=allow_tools,
+                    step_idx=step_idx,
                 )
-            raise
+            except Exception as exc:
+                if _is_gemini_fallback_error(exc):
+                    if not allow_external_fallback:
+                        print(
+                            "[Fallback Disabled] Gemini API returned 503/429/timeout and "
+                            "external LLM fallback to DeepSeek is disabled by tenant/environment "
+                            "policy.",
+                            file=sys.stderr,
+                        )
+                        raise
+                    if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+                        remaining_after = budget.remaining_seconds
+                        if remaining_after <= 1.0:
+                            raise _DeadlineExceededError(
+                                f"Request deadline reached ({budget.deadline_seconds:.1f}s) "
+                                "before DeepSeek fallback."
+                            ) from exc
+                        print(
+                            f"[Fallback] Gemini API unavailable or timed out at ReAct "
+                            f"step {step_idx}. Continuing from checkpoint with DeepSeek..."
+                        )
+                        active_provider = "deepseek"
+                        fallback_triggered = True
+                        ds_timeout = min(LLM_TIMEOUT_SECONDS, remaining_after)
+                        turn_result = _step_deepseek(
+                            system_prompt=system_prompt,
+                            question=deepseek_user_prompt,
+                            canonical_turns=canonical_turns,
+                            timeout_seconds=ds_timeout,
+                            allow_tools=allow_tools,
+                            force_final_instruction=force_final_instruction,
+                        )
+                    else:
+                        print(
+                            "[Hint] Gemini API returned 503/429/timeout and DEEPSEEK_API_KEY is "
+                            "not set; set DEEPSEEK_API_KEY to enable mid-loop checkpoint "
+                            "fallback.",
+                            file=sys.stderr,
+                        )
+                        raise
+                else:
+                    raise
+
+        budget.input_tokens_used += max(0, int(getattr(turn_result, "input_tokens", 0) or 0))
+        budget.output_tokens_used += max(0, int(getattr(turn_result, "output_tokens", 0) or 0))
+        return turn_result
 
     resolved_max_steps = max(1, int(max_steps))
+    if routed_metric_obj is not None:
+        resolved_max_steps = min(resolved_max_steps, 3)
     final_answer = ""
     used_synthesis_model = False
 
@@ -1320,6 +1537,7 @@ def run_react_agent(
                 if (
                     budget.elapsed_seconds >= TOOL_STOP_ELAPSED_SECONDS
                     or budget.remaining_seconds <= 1.0
+                    or budget.input_tokens_used >= budget.max_input_tokens
                 ):
                     break
 
@@ -1469,6 +1687,10 @@ def run_react_agent(
         "bytes_billed_total": bytes_billed_total,
         "elapsed_seconds": round(budget.elapsed_seconds, 2),
         "tool_backend": active_backend,
+        "input_tokens": budget.input_tokens_used,
+        "output_tokens": budget.output_tokens_used,
+        "routing": routing_mode,
+        "routed_metric": routed_metric_name,
     }
     telemetry_entry = _observability.build_telemetry_from_react_result(
         result_payload,
@@ -1493,8 +1715,13 @@ def run_react_agent(
 
 
 __all__ = [
+    "DEFAULT_MAX_INPUT_TOKENS",
     "DEFAULT_MAX_STEPS",
     "DEFAULT_TOOL_BACKEND",
+    "DETERMINISTIC_ROUTING_EXCLUSION_KEYWORDS",
+    "MAX_KB_SEARCH_RESULTS",
+    "MAX_KB_SECTION_CHARS",
+    "MAX_MEMORY_SECTION_CHARS",
     "MAX_SQL_ERROR_RETRIES",
     "MAX_SQL_QUERIES_PER_REQUEST",
     "MAX_TOTAL_BYTES_BILLED",
@@ -1505,11 +1732,15 @@ __all__ = [
     "AgentBudget",
     "LiveOpsToolkit",
     "McpToolAdapter",
+    "RoutedMetric",
     "SecurityViolationError",
     "ToolExecutorProtocol",
     "_build_system_prompt",
     "_get_synthesis_deepseek_model",
     "_get_synthesis_gemini_model",
+    "_reset_llm_client_cache",
+    "_try_route_deterministic_metric",
+    "resolve_max_input_tokens",
     "resolve_tool_backend",
     "run_react_agent",
 ]

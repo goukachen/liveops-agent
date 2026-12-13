@@ -672,7 +672,9 @@ def test_tenant_isolation_for_knowledge_ranking_and_health_thresholds(
 
     outputs = asyncio.run(_run_tools())
 
-    assert "UNIQUE_STAR_BLADE_BENCH" in outputs["kb"]
+    assert "Star Blade" in outputs["kb"]
+    assert "game_ops_benchmarks.md" in outputs["kb"]
+    assert "UNIQUE_STAR_BLADE_BENCH" not in outputs["kb"]
     assert "UNIQUE_CHRONO_BENCH" not in outputs["kb"]
     assert "UNIQUE_CHRONO_VIP_SOP" not in outputs["kb"]
 

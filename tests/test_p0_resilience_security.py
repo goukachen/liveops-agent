@@ -76,7 +76,10 @@ def _clean_env_and_global_state(monkeypatch: pytest.MonkeyPatch) -> None:
         "MCP_SESSION_TTL_SECONDS",
         "MCP_GLOBAL_HOURLY_BYTES_CAP",
         "REQUIRE_AUTH_HEADER",
+        "TRUST_IAP_HEADERS",
         "ACTOR_ROLE_MAP",
+        "AGENT_MAX_INPUT_TOKENS",
+        "ENABLE_DETERMINISTIC_ROUTING",
         "GAME_ID",
         "TOOL_BACKEND",
         "MCP_SERVER_URL",
@@ -931,7 +934,7 @@ def test_app_resolve_authenticated_actor_and_role_mapping(
     assert anon.masked_email is None
     assert anon.locked is False
 
-    # IAP header strips prefix, masks email, maps valid role, ignores invalid role
+    # Untrusted proxy mode (default when REQUIRE_AUTH_HEADER is not true) ignores IAP header
     monkeypatch.setenv(
         "ACTOR_ROLE_MAP",
         json.dumps(
@@ -950,6 +953,13 @@ def test_app_resolve_authenticated_actor_and_role_mapping(
             )
         ),
     )
+    untrusted_actor = app._resolve_authenticated_actor()
+    assert untrusted_actor.actor_id == app.DEFAULT_ACTOR_ID
+    assert untrusted_actor.masked_email is None
+    assert untrusted_actor.locked is False
+
+    # Trusted IAP header strips prefix, masks email, maps valid role, ignores invalid role
+    monkeypatch.setenv("TRUST_IAP_HEADERS", "true")
     lead_actor = app._resolve_authenticated_actor()
     assert lead_actor.actor_id == "liveops_lead"
     assert lead_actor.masked_email == "l***@example.com"

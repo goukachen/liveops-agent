@@ -675,6 +675,14 @@ resource "google_cloud_run_v2_service" "agent_ui" {
         }
       }
 
+      dynamic "env" {
+        for_each = var.enable_iap ? [1] : []
+        content {
+          name  = "TRUST_IAP_HEADERS"
+          value = "true"
+        }
+      }
+
       env {
         name = "GEMINI_API_KEY"
         value_source {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,6 +16,63 @@ DEFAULT_MARTS_DIR = PROJECT_ROOT / "dbt_project" / "models" / "marts"
 
 _REF_PATTERN = re.compile(r"""ref\(\s*['"]([A-Za-z0-9_]+)['"]\s*\)""")
 _WHITESPACE_PATTERN = re.compile(r"\s+")
+
+DETERMINISTIC_ROUTING_EXCLUSION_KEYWORDS: tuple[str, ...] = (
+    # Chinese
+    "为什么",
+    "原因",
+    "归因",
+    "工单",
+    "客诉",
+    "竞品",
+    "排名",
+    "补偿",
+    "预测",
+    "预测值",
+    "流失概率",
+    "流失原因",
+    "策略",
+    "建议",
+    "多跳",
+    "故障",
+    "异常",
+    "健康",
+    # Japanese
+    "なぜ",
+    "理由",
+    "問い合わせ",
+    "チケット",
+    "競合",
+    "ランキング",
+    "補償",
+    "予測",
+    "確率",
+    "離脱確率",
+    "異常",
+    "健全性",
+    "多段階",
+    "対策",
+    "施策",
+    # English
+    "why",
+    "reason",
+    "root cause",
+    "attribution",
+    "ticket",
+    "competitor",
+    "ranking",
+    "sop",
+    "compensation",
+    "forecast",
+    "churn probability",
+    "anomaly",
+    "health",
+    "multi-step",
+    "drill-down",
+    "drilldown",
+    "app store",
+    "appstore",
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +103,14 @@ class SemanticCatalog:
             if metric.name == name:
                 return metric
         return None
+
+
+@dataclass(frozen=True)
+class RoutedMetric:
+    """Deterministic single-metric routing payload for prompt-injected single-query flows."""
+
+    metric: SemanticMetric
+    prompt_block: str
 
 
 def _read_yaml_mapping(path: Path, expected_key: str) -> list[dict[str, Any]]:
@@ -399,6 +465,61 @@ def _score_metric_match(metric: SemanticMetric, query_lower: str, tokens: list[s
     return score
 
 
+def _find_contained_metric_matches(
+    query_lower: str,
+    metrics: Sequence[SemanticMetric],
+) -> list[SemanticMetric]:
+    """Match metric name/label/aliases embedded inside a natural-language question.
+
+    Uses ASCII boundary checks for pure-ASCII terms (so 'dau' does not match 'today')
+    and suppresses spans strictly subsumed by longer matches from another metric
+    (so 'Average Revenue Per Paying User' does not also match 'Revenue').
+    """
+    spans: list[tuple[int, int, int, SemanticMetric]] = []
+    for idx, metric in enumerate(metrics):
+        raw_terms = (metric.name, metric.label, *metric.aliases)
+        seen_terms: set[str] = set()
+        for raw_term in raw_terms:
+            term = str(raw_term or "").strip().lower()
+            if not term or term in seen_terms:
+                continue
+            seen_terms.add(term)
+            if term.isascii():
+                pattern = re.compile(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])")
+                for match in pattern.finditer(query_lower):
+                    spans.append((match.start(), match.end(), idx, metric))
+            else:
+                start = 0
+                while True:
+                    pos = query_lower.find(term, start)
+                    if pos == -1:
+                        break
+                    spans.append((pos, pos + len(term), idx, metric))
+                    start = pos + 1
+
+    if not spans:
+        return []
+
+    kept_by_idx: dict[int, tuple[int, SemanticMetric]] = {}
+    for start, end, idx, metric in spans:
+        span_len = end - start
+        subsumed = any(
+            other_idx != idx
+            and other_start <= start
+            and end <= other_end
+            and (other_end - other_start) > span_len
+            for other_start, other_end, other_idx, _ in spans
+        )
+        if subsumed:
+            continue
+        prev = kept_by_idx.get(idx)
+        if prev is None or span_len > prev[0]:
+            kept_by_idx[idx] = (span_len, metric)
+
+    ordered = sorted(kept_by_idx.items(), key=lambda item: (-item[1][0], item[0]))
+    return [item[1][1] for item in ordered]
+
+
 def lookup_metric(
     query: str,
     *,
@@ -419,8 +540,86 @@ def lookup_metric(
         if score > 0:
             scored.append((-score, idx, metric))
 
-    scored.sort(key=lambda item: (item[0], item[1]))
-    return [item[2] for item in scored]
+    if scored:
+        scored.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in scored]
+
+    return _find_contained_metric_matches(query_lower, resolved_catalog.metrics)
+
+
+def is_deterministic_routing_enabled() -> bool:
+    """Return True unless ENABLE_DETERMINISTIC_ROUTING explicitly disables routing."""
+    raw = os.environ.get("ENABLE_DETERMINISTIC_ROUTING", "").strip().lower()
+    if not raw:
+        return True
+    if raw in {"false", "0", "no", "off"}:
+        return False
+    if raw in {"true", "1", "yes", "on"}:
+        return True
+    return True
+
+
+def _contains_multihop_exclusion_keyword(question: str) -> bool:
+    """Return True if the question asks for multi-hop attribution, SOPs, ranking, or forecasts."""
+    q_lower = question.lower()
+    for keyword in DETERMINISTIC_ROUTING_EXCLUSION_KEYWORDS:
+        kw_lower = keyword.lower()
+        if kw_lower.isascii() and len(kw_lower) <= 4:
+            if re.search(rf"(?<![a-z0-9_]){re.escape(kw_lower)}(?![a-z0-9_])", q_lower):
+                return True
+        elif kw_lower in q_lower:
+            return True
+    return False
+
+
+def _try_route_deterministic_metric(
+    question: str,
+    catalog: SemanticCatalog | None = None,
+    *,
+    has_attachments: bool = False,
+) -> RoutedMetric | None:
+    """Route unambiguous single-metric queries to prompt-injected canonical BigQuery SQL.
+
+    Never executes SQL directly; enriches the first user turn so the LLM validates and
+    runs `execute_readonly_bigquery` through standard read-only guardrails.
+    """
+    if not is_deterministic_routing_enabled() or has_attachments:
+        return None
+    cleaned = str(question or "").strip()
+    if not cleaned or _contains_multihop_exclusion_keyword(cleaned):
+        return None
+
+    resolved_catalog = catalog or load_semantic_catalog()
+    matches = lookup_metric(cleaned, catalog=resolved_catalog)
+    if len(matches) != 1:
+        return None
+
+    metric = matches[0]
+    if not metric.canonical_sql or not metric.source_model:
+        return None
+
+    dims_text = ", ".join(f"`{dim}`" for dim in metric.dimensions) if metric.dimensions else "-"
+    unit_text = f"`{metric.unit}`" if metric.unit else "-"
+    prompt_block = "\n".join(
+        [
+            "### Deterministic Metric Route",
+            f"- **Matched Metric**: `{metric.name}` ({metric.label})",
+            f"- **Source Model**: `analytics_marts.{metric.source_model}`",
+            f"- **Canonical SQL Expression**: `{metric.canonical_sql}`",
+            f"- **Available Dimensions**: {dims_text}",
+            f"- **Unit**: {unit_text}",
+            (
+                "- **Execution Guidance**: Directly construct a complete read-only BigQuery "
+                f"`SELECT` query against `analytics_marts.{metric.source_model}` based on the "
+                "canonical SQL above (adding explicit columns, any requested `GROUP BY` "
+                "dimensions, and date filters anchored to `MAX(...)` / `ORDER BY ... DESC LIMIT N` "
+                "instead of `CURRENT_DATE()`), execute it via `execute_readonly_bigquery` "
+                "(no need to call `get_dbt_schema` or `get_semantic_metrics`), and then provide "
+                "your concise Japanese LiveOps response."
+            ),
+        ]
+    )
+    return RoutedMetric(metric=metric, prompt_block=prompt_block)
 
 
 def _escape_md_cell(text: str) -> str:
@@ -489,10 +688,14 @@ def format_semantic_metrics_for_prompt(
 
 __all__ = [
     "DEFAULT_MARTS_DIR",
+    "DETERMINISTIC_ROUTING_EXCLUSION_KEYWORDS",
     "PROJECT_ROOT",
+    "RoutedMetric",
     "SemanticCatalog",
     "SemanticMetric",
+    "_try_route_deterministic_metric",
     "format_semantic_metrics_for_prompt",
+    "is_deterministic_routing_enabled",
     "load_semantic_catalog",
     "lookup_metric",
 ]

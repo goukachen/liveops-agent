@@ -735,6 +735,87 @@ cases:
         Graceful guardrail synthesis: DAU=40,000, stage_fail_rate=0.42, high_risk=18;
         the 4th SQL call was capped by the 3-query / 100 MB budget guardrail.
 
+  - id: react_orch_07_schema_catalog_and_table_detail
+    category: react_orchestration
+    language: zh
+    description: "ReAct inspects compact get_dbt_schema catalog first, then fetches full columns only for mart_ai_player_churn_context."
+    prompt: "请先查看数据仓库的表目录结构，再获取 mart_ai_player_churn_context 表的完整字段定义并总结核心分析列。"
+    expected_outcome: success
+    expected_routing: react
+    expected_routed_metric: null
+    expected_tools:
+      - get_dbt_schema
+      - get_dbt_schema
+    expected_tool_statuses:
+      - ok
+      - ok
+    expected_bq_call_count: 0
+    expected_answer_substrings:
+      - "mart_ai_player_churn_context"
+      - "churn_risk_level"
+    expected_tool_response_substrings:
+      get_dbt_schema:
+        - "Table Catalog"
+        - "mart_ai_player_churn_context"
+        - "latest_open_ticket_category"
+        - "churn_risk_level"
+    forbidden_tool_response_substrings:
+      get_dbt_schema:
+        - "is_top5_mover"
+    mock_plan:
+      max_steps: 5
+      bq_steps: []
+      llm_turns:
+        - tool_calls:
+            - name: get_dbt_schema
+              arguments: {}
+        - tool_calls:
+            - name: get_dbt_schema
+              arguments:
+                table_names:
+                  - mart_ai_player_churn_context
+        - final_text: "結論：mart_ai_player_churn_context は user_id 主キー、churn_risk_level や latest_open_ticket_category 等を保持します。"
+
+  - id: react_orch_08_deterministic_metric_route
+    category: react_orchestration
+    language: ja
+    description: "Unambiguous single-metric query routes deterministically to arppu_jpy canonical_sql without schema/metric lookup."
+    prompt: "直近7日間のARPPUを教えてください。"
+    expected_outcome: success
+    expected_routing: deterministic_metric
+    expected_routed_metric: arppu_jpy
+    expected_tools:
+      - execute_readonly_bigquery
+    expected_tool_statuses:
+      - ok
+    expected_bq_call_count: 1
+    max_bytes_billed: 104857600
+    expected_answer_substrings:
+      - "4,800"
+      - "ARPPU"
+    mock_plan:
+      max_steps: 5
+      bq_steps:
+        - type: rows
+          bytes_billed: 5242880
+          rows:
+            - arppu_jpy: 4800.0
+      llm_turns:
+        - tool_calls:
+            - name: execute_readonly_bigquery
+              arguments:
+                sql: >-
+                  WITH latest_date AS (
+                    SELECT MAX(metric_date_jst) AS max_date_jst
+                    FROM `{project_id}.analytics_marts.fct_daily_kpi_summary`
+                  )
+                  SELECT
+                    ROUND(SAFE_DIVIDE(SUM(k.total_revenue_jpy), NULLIF(SUM(k.paying_users), 0)), 2) AS arppu_jpy
+                  FROM `{project_id}.analytics_marts.fct_daily_kpi_summary` AS k
+                  CROSS JOIN latest_date AS l
+                  WHERE k.metric_date_jst >= DATE_SUB(l.max_date_jst, INTERVAL 6 DAY)
+        - final_text: "直近7日間のARPPUは4,800円です。"
+
   # =========================================================================
   # Category 4: multi_tenant_isolation (4 cases)
   # Validates zero-code tenant isolation in an isolated temporary workspace

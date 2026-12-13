@@ -977,6 +977,30 @@ def evaluate_react_orchestration_case(
     metadata["tool_trace"] = result.get("tool_trace", [])
     metadata["bytes_billed_total"] = int(result.get("bytes_billed_total", 0))
     metadata["bq_call_count"] = state["business_bq_calls"]
+    metadata["routing"] = result.get("routing")
+    metadata["routed_metric"] = result.get("routed_metric")
+
+    if "expected_routing" in case:
+        exp_routing = str(case["expected_routing"])
+        actual_routing = str(result.get("routing") or "")
+        _record_check(
+            checks,
+            failures,
+            name="expected_routing",
+            passed=actual_routing == exp_routing,
+            detail=f"routing={actual_routing!r} (expected {exp_routing!r}).",
+        )
+
+    if "expected_routed_metric" in case:
+        exp_rmetric = case["expected_routed_metric"]
+        actual_rmetric = result.get("routed_metric")
+        _record_check(
+            checks,
+            failures,
+            name="expected_routed_metric",
+            passed=actual_rmetric == exp_rmetric,
+            detail=f"routed_metric={actual_rmetric!r} (expected {exp_rmetric!r}).",
+        )
 
     if case.get("expected_tools") is not None:
         exp_tools = [str(t) for t in case["expected_tools"]]
@@ -1076,6 +1100,26 @@ def evaluate_react_orchestration_case(
                 "Matched all expected tool response substrings."
                 if not missing_resp_items
                 else f"Missing expected tool response substring(s): {missing_resp_items}."
+            ),
+        )
+
+    forbidden_tool_resps = case.get("forbidden_tool_response_substrings") or {}
+    if forbidden_tool_resps:
+        leaked_resp_items: list[str] = []
+        for tool_name, forbidden_subs in forbidden_tool_resps.items():
+            combined_payload = "\n".join(tool_responses.get(str(tool_name), []))
+            for sub in forbidden_subs:
+                if str(sub) in combined_payload:
+                    leaked_resp_items.append(f"{tool_name}:{sub}")
+        _record_check(
+            checks,
+            failures,
+            name="forbidden_tool_response_substrings",
+            passed=len(leaked_resp_items) == 0,
+            detail=(
+                "No forbidden substrings found in tool responses."
+                if not leaked_resp_items
+                else f"Unexpected forbidden tool response substring(s): {leaked_resp_items}."
             ),
         )
 
@@ -1247,7 +1291,7 @@ def evaluate_multi_tenant_case(
                     bq_client=MagicMock(),
                     project_id=project_id,
                 )
-                toolkit_kb = toolkit.search_internal_knowledge("")
+                toolkit_catalog = toolkit.search_internal_knowledge("")
 
                 exp_id = str(case.get("expected_game_id") or "")
                 exp_name = str(case.get("expected_display_name") or "")
@@ -1274,19 +1318,48 @@ def evaluate_multi_tenant_case(
 
                 exp_kb = [str(tok) for tok in (case.get("expected_kb_tokens") or [])]
                 forb_kb = [str(tok) for tok in (case.get("forbidden_kb_tokens") or [])]
-                missing_kb = [tok for tok in exp_kb if tok not in kb_text or tok not in toolkit_kb]
-                leaked_kb = [tok for tok in forb_kb if tok in kb_text or tok in toolkit_kb]
+                catalog_missing_titles = [
+                    doc
+                    for doc in ("game_ops_benchmarks.md", "cs_vip_retention_sop.md")
+                    if doc not in toolkit_catalog
+                ]
+                catalog_dumped_bodies = [tok for tok in exp_kb if tok in toolkit_catalog]
+                searched_hits = [toolkit.search_internal_knowledge(tok) for tok in exp_kb]
+                missing_kb = [
+                    tok
+                    for tok, hit in zip(exp_kb, searched_hits, strict=True)
+                    if tok not in kb_text or tok not in hit
+                ]
+                leaked_kb = [
+                    tok
+                    for tok in forb_kb
+                    if tok in kb_text
+                    or tok in toolkit_catalog
+                    or any(tok in hit for hit in searched_hits)
+                ]
 
                 _record_check(
                     checks,
                     failures,
                     name="knowledge_base_isolation",
-                    passed=len(missing_kb) == 0 and len(leaked_kb) == 0,
+                    passed=(
+                        len(catalog_missing_titles) == 0
+                        and len(catalog_dumped_bodies) == 0
+                        and len(missing_kb) == 0
+                        and len(leaked_kb) == 0
+                    ),
                     detail=(
-                        f"KB isolation verified for {exp_id}: expected tokens present, "
-                        "0 cross-tenant leaks."
-                        if not missing_kb and not leaked_kb
-                        else f"missing_kb={missing_kb}, leaked_kb={leaked_kb}."
+                        f"KB isolation verified for {exp_id}: catalog omits body dump, "
+                        "expected tokens searchable, 0 cross-tenant leaks."
+                        if not catalog_missing_titles
+                        and not catalog_dumped_bodies
+                        and not missing_kb
+                        and not leaked_kb
+                        else (
+                            f"catalog_missing_titles={catalog_missing_titles}, "
+                            f"catalog_dumped_bodies={catalog_dumped_bodies}, "
+                            f"missing_kb={missing_kb}, leaked_kb={leaked_kb}."
+                        )
                     ),
                 )
                 metadata["resolved_game_id"] = cfg.game_id
