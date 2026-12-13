@@ -64,7 +64,7 @@ output "artifact_registry_url" {
 }
 
 output "mcp_server_url" {
-  description = "Service URI of the internal-only liveops-mcp-server Cloud Run v2 service when Cloud Run is enabled."
+  description = "Service URI of the IAM-authenticated liveops-mcp-server Cloud Run v2 service when Cloud Run is enabled."
   value       = module.game_project.mcp_server_url
 }
 

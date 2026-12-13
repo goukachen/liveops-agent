@@ -184,6 +184,18 @@ variable "cloud_run_max_instances" {
   }
 }
 
+variable "mcp_server_ingress" {
+  type        = string
+  default     = "INGRESS_TRAFFIC_ALL"
+  nullable    = false
+  description = "Ingress setting for liveops-mcp-server (INGRESS_TRAFFIC_ALL or INGRESS_TRAFFIC_INTERNAL_ONLY). INGRESS_TRAFFIC_ALL still strictly enforces IAM OIDC invocation limited to ai-agent-reader (no public unauthenticated access); enable INGRESS_TRAFFIC_INTERNAL_ONLY only when agent_ui has Direct VPC Egress and subnet Private Google Access configured."
+
+  validation {
+    condition     = contains(["INGRESS_TRAFFIC_ALL", "INGRESS_TRAFFIC_INTERNAL_ONLY"], var.mcp_server_ingress)
+    error_message = "mcp_server_ingress must be either INGRESS_TRAFFIC_ALL or INGRESS_TRAFFIC_INTERNAL_ONLY."
+  }
+}
+
 variable "enable_iap" {
   type        = bool
   default     = false

@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import anyio
+import httpx
 import pytest
 import yaml
 from mcp.shared.memory import (
@@ -29,6 +30,7 @@ from ai_demo.mcp_client import (
     McpToolAdapter,
     SecurityViolationError,
     ToolExecutorProtocol,
+    _unwrap_exception_group,
     resolve_tool_backend,
 )
 from ai_demo.react_liveops_agent import (
@@ -705,3 +707,175 @@ def test_dockerfile_compose_and_mcp_example_structure_and_security() -> None:
     assert server_cfg["env"]["GAME_ID"] == "chrono_quest"
     assert server_cfg["env"]["GCP_PROJECT_ID"] == "your-gcp-project-id"
     assert mcp_client.DEFAULT_TOOL_BACKEND == "local"
+
+
+def test_mcp_adapter_unwrap_single_leaf_http_404_exception_group_with_pii_masking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-leaf TaskGroup ExceptionGroup surfaces real HTTP 404 error type with PII masked."""
+    req = httpx.Request("POST", "https://mcp.example.run.app/mcp?operator=alice@example.com")
+    resp = httpx.Response(status_code=404, request=req)
+    http_err = httpx.HTTPStatusError(
+        "Client error '404 Not Found' for url "
+        "'https://mcp.example.run.app/mcp?operator=alice@example.com'",
+        request=req,
+        response=resp,
+    )
+
+    @asynccontextmanager
+    async def _failing_streamable_http_client(url: str, **kwargs: Any) -> Any:
+        del url, kwargs
+        async with anyio.create_task_group() as tg:
+
+            async def _raise_404() -> None:
+                raise http_err
+
+            tg.start_soon(_raise_404)
+        yield None, None, None  # pragma: no cover
+
+    monkeypatch.setattr(mcp_client, "streamable_http_client", _failing_streamable_http_client)
+    monkeypatch.setattr(mcp_client, "_build_http_auth_headers", lambda url: {})
+
+    with McpToolAdapter(
+        server_url="https://mcp.example.run.app/mcp",
+        transport="streamable-http",
+    ) as adapter:
+        with pytest.raises(RuntimeError) as exc_info:
+            adapter.dispatch("get_dbt_schema", {})
+
+    err_msg = str(exc_info.value)
+    assert "unhandled errors in a TaskGroup" not in err_msg
+    assert "HTTPStatusError" in err_msg
+    assert "404 Not Found" in err_msg
+    assert "alice@example.com" not in err_msg
+    assert "[MASKED_EMAIL]" in err_msg
+
+    # Non-group exceptions pass through _unwrap_exception_group unchanged.
+    plain_err = ValueError("plain transport error")
+    assert _unwrap_exception_group(plain_err) is plain_err
+
+
+def test_mcp_adapter_unwrap_nested_multi_leaf_exception_group_and_pii_masking() -> None:
+    """Nested multi-leaf BaseExceptionGroup combines masked leaf summaries into RuntimeError."""
+    nested_group = BaseExceptionGroup(
+        "unhandled errors in a TaskGroup (2 sub-exceptions)",
+        [
+            ExceptionGroup(
+                "inner",
+                [
+                    ValueError("Upstream host 10.20.30.40 rejected handshake"),
+                    ConnectionError("403 Forbidden for 090-1234-5678"),
+                ],
+            ),
+            TimeoutError("Read timeout for vip@example.com"),
+        ],
+    )
+
+    direct_unwrapped = _unwrap_exception_group(nested_group)
+    assert isinstance(direct_unwrapped, RuntimeError)
+    direct_msg = str(direct_unwrapped)
+    assert "unhandled errors in a TaskGroup" not in direct_msg
+    assert "ValueError" in direct_msg
+    assert "ConnectionError" in direct_msg
+    assert "TimeoutError" in direct_msg
+    assert "403 Forbidden" in direct_msg
+    for raw_pii in ("10.20.30.40", "090-1234-5678", "vip@example.com"):
+        assert raw_pii not in direct_msg
+    assert "[MASKED_IP]" in direct_msg
+    assert "[MASKED_PHONE]" in direct_msg
+    assert "[MASKED_EMAIL]" in direct_msg
+
+    # Also verify dispatch() unwraps BaseExceptionGroup raised during tool invocation.
+    def _raise_nested(name: str, args: dict[str, Any]) -> Any:
+        del name, args
+        raise nested_group
+
+    with McpToolAdapter(call_tool_fn=_raise_nested) as adapter:
+        with pytest.raises(RuntimeError) as exc_info:
+            adapter.dispatch("get_dbt_schema", {})
+
+    dispatched_msg = str(exc_info.value)
+    assert "unhandled errors in a TaskGroup" not in dispatched_msg
+    assert "ValueError" in dispatched_msg
+    assert "ConnectionError" in dispatched_msg
+    assert "TimeoutError" in dispatched_msg
+    assert "[MASKED_IP]" in dispatched_msg
+    assert "[MASKED_PHONE]" in dispatched_msg
+    assert "[MASKED_EMAIL]" in dispatched_msg
+
+
+def test_mcp_adapter_unwrap_preserves_security_violation_error_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SecurityViolationError inside nested ExceptionGroup must pass through untouched."""
+    sec_err = SecurityViolationError("DROP blocked by read-only guardrail")
+    nested_sec_group = BaseExceptionGroup(
+        "unhandled errors in a TaskGroup (2 sub-exceptions)",
+        [
+            ExceptionGroup(
+                "inner",
+                [RuntimeError("noise error"), sec_err],
+            ),
+            TimeoutError("secondary noise"),
+        ],
+    )
+
+    # 1. Direct helper returns exact SecurityViolationError instance.
+    assert _unwrap_exception_group(nested_sec_group) is sec_err
+
+    # 2. _ensure_portal_session() path unwraps and preserves SecurityViolationError identity.
+    @asynccontextmanager
+    async def _session_enter_raises_sec() -> Any:
+        raise nested_sec_group
+        yield None  # pragma: no cover
+
+    with McpToolAdapter(session_context_factory=_session_enter_raises_sec) as enter_adapter:
+        with pytest.raises(SecurityViolationError) as enter_exc:
+            enter_adapter.dispatch("get_dbt_schema", {})
+    assert enter_exc.value is sec_err
+
+    # 3. dispatch() + run_react_agent() path preserves SecurityViolationError & halts loop.
+    class _FailingCallSession:
+        async def call_tool(self, name: str, **kwargs: Any) -> Any:
+            del name, kwargs
+            raise nested_sec_group
+
+    @asynccontextmanager
+    async def _session_call_raises_sec() -> Any:
+        yield _FailingCallSession()
+
+    def _step_calls_tool(
+        system_prompt: str,
+        gemini_contents: list[Any],
+        timeout_seconds: float,
+        allow_tools: bool,
+        step_idx: int,
+    ) -> _ModelTurnOutput:
+        del system_prompt, gemini_contents, timeout_seconds, allow_tools, step_idx
+        return _ModelTurnOutput(
+            text="",
+            tool_calls=[
+                {
+                    "call_id": "sec_tg_1",
+                    "name": "execute_readonly_bigquery",
+                    "arguments": {
+                        "sql": (
+                            f"SELECT dau FROM `{DUMMY_PROJECT_ID}.analytics_marts."
+                            "fct_daily_kpi_summary` LIMIT 1"
+                        )
+                    },
+                }
+            ],
+        )
+
+    monkeypatch.setattr(react_liveops_agent, "_step_gemini", _step_calls_tool)
+    with McpToolAdapter(session_context_factory=_session_call_raises_sec) as call_adapter:
+        with pytest.raises(SecurityViolationError) as react_exc:
+            run_react_agent(
+                question="Check DAU.",
+                provider="gemini",
+                project_id=DUMMY_PROJECT_ID,
+                tool_backend="mcp",
+                tool_executor=call_adapter,
+            )
+    assert react_exc.value is sec_err

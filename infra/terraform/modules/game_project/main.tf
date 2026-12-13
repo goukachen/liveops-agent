@@ -549,13 +549,15 @@ resource "google_secret_manager_secret_iam_member" "ai_agent_deepseek_secret_acc
   member    = "serviceAccount:${google_service_account.ai_agent_reader.email}"
 }
 
+# Default INGRESS_TRAFFIC_ALL still strictly enforces ai-agent-reader IAM OIDC invocation (no public unauthenticated access);
+# set mcp_server_ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY" only when agent_ui has Direct VPC Egress and subnet Private Google Access configured.
 resource "google_cloud_run_v2_service" "mcp_server" {
   count = var.enable_cloud_run ? 1 : 0
 
   name                = "liveops-mcp-server"
   location            = var.region
   project             = var.project_id
-  ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  ingress             = var.mcp_server_ingress
   deletion_protection = false
 
   template {

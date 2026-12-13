@@ -237,6 +237,52 @@ def _build_http_auth_headers(server_url: str) -> dict[str, str]:
     return {}
 
 
+def _collect_leaf_exceptions(exc: BaseException) -> list[BaseException]:
+    """Recursively flatten nested BaseExceptionGroup instances into leaf exceptions."""
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub_exc in exc.exceptions:
+            leaves.extend(_collect_leaf_exceptions(sub_exc))
+        return leaves
+    return [exc]
+
+
+def _format_masked_exception_leaf(leaf: BaseException) -> str:
+    """Format a leaf exception as '<Type>: <PII-masked message>' for safe error surfacing."""
+    raw_msg = str(leaf).strip()
+    masked_msg, _ = mask_pii_data(raw_msg) if raw_msg else ("", 0)
+    exc_name = type(leaf).__name__
+    return f"{exc_name}: {masked_msg}" if masked_msg else exc_name
+
+
+def _unwrap_exception_group(exc: BaseException) -> BaseException:
+    """Unwrap nested BaseExceptionGroup into a SecurityViolationError or clear RuntimeError."""
+    if not isinstance(exc, BaseExceptionGroup):
+        return exc
+
+    leaves = _collect_leaf_exceptions(exc)
+    for leaf in leaves:
+        if isinstance(leaf, SecurityViolationError):
+            return leaf
+
+    for leaf in leaves:
+        if isinstance(leaf, (KeyboardInterrupt, SystemExit)):
+            return leaf
+
+    if not leaves:
+        raw_msg = str(exc).strip()
+        masked_msg, _ = mask_pii_data(raw_msg) if raw_msg else ("", 0)
+        exc_name = type(exc).__name__
+        detail = f"{exc_name}: {masked_msg}" if masked_msg else exc_name
+        return RuntimeError(f"MCP transport error: {detail}")
+
+    if len(leaves) == 1:
+        return RuntimeError(f"MCP transport error: {_format_masked_exception_leaf(leaves[0])}")
+
+    summaries = "; ".join(_format_masked_exception_leaf(leaf) for leaf in leaves)
+    return RuntimeError(f"MCP transport errors ({len(leaves)}): {summaries}")
+
+
 def _run_awaitable_sync(awaitable: Any) -> Any:
     """Execute an awaitable synchronously even if the caller thread already has a loop."""
 
@@ -458,7 +504,7 @@ class McpToolAdapter:
                 if "error" in state:
                     raise state["error"]
                 session = state["session"]
-            except BaseException:
+            except BaseException as exc:
                 if stop_event is not None:
                     try:
                         portal.call(stop_event.set)
@@ -470,6 +516,9 @@ class McpToolAdapter:
                     except Exception:
                         pass
                 portal_cm.__exit__(None, None, None)
+                if isinstance(exc, BaseExceptionGroup):
+                    unwrapped = _unwrap_exception_group(exc)
+                    raise unwrapped from exc
                 raise
 
             self._portal_cm = portal_cm
@@ -591,7 +640,11 @@ class McpToolAdapter:
             return "Tool Error: Tool name cannot be empty."
         clean_args = dict(arguments or {})
 
-        raw_result = self._invoke_raw(clean_name, clean_args)
+        try:
+            raw_result = self._invoke_raw(clean_name, clean_args)
+        except BaseExceptionGroup as exc:
+            unwrapped = _unwrap_exception_group(exc)
+            raise unwrapped from exc
         raw_text, is_error = _extract_tool_result(raw_result)
 
         violation_reason = _extract_security_violation_reason(raw_text, is_error=is_error)
@@ -636,5 +689,6 @@ __all__ = [
     "SecurityViolationError",
     "ToolExecutorProtocol",
     "_build_http_auth_headers",
+    "_unwrap_exception_group",
     "resolve_tool_backend",
 ]

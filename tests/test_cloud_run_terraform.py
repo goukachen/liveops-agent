@@ -34,6 +34,7 @@ CLOUD_RUN_VARIABLES: tuple[str, ...] = (
     "cloud_run_image",
     "cloud_run_min_instances",
     "cloud_run_max_instances",
+    "mcp_server_ingress",
     "enable_iap",
     "iap_access_members",
 )
@@ -131,6 +132,17 @@ def test_cloud_run_variables_defaults_validations_and_length(tf_dir: Path) -> No
     assert re.search(r"type\s*=\s*number\b", max_block)
     assert re.search(r"default\s*=\s*2\b", max_block)
     assert "var.cloud_run_max_instances >= 1 && var.cloud_run_max_instances <= 20" in max_block
+
+    ingress_block = _extract_hcl_block(vars_tf, r'variable\s+"mcp_server_ingress"\s*\{')
+    assert re.search(r"type\s*=\s*string\b", ingress_block)
+    assert 'default     = "INGRESS_TRAFFIC_ALL"' in ingress_block
+    assert re.search(r"nullable\s*=\s*false\b", ingress_block)
+    assert '"INGRESS_TRAFFIC_ALL"' in ingress_block
+    assert '"INGRESS_TRAFFIC_INTERNAL_ONLY"' in ingress_block
+    assert "contains(" in ingress_block
+    assert "ai-agent-reader" in ingress_block
+    assert "Direct VPC Egress" in ingress_block
+    assert "Private Google Access" in ingress_block
 
     iap_block = _extract_hcl_block(vars_tf, r'variable\s+"enable_iap"\s*\{')
     assert re.search(r"type\s*=\s*bool\b", iap_block)
@@ -291,7 +303,7 @@ def test_artifact_registry_and_secret_manager_security_baselines() -> None:
 
 
 def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
-    """Verify mcp_server internal-only ingress, agent_ui IAM auth, and zero public access."""
+    """Verify mcp_server configurable ingress, agent_ui IAM auth, and zero public access."""
     main_tf = _read(MODULE_DIR / "main.tf")
 
     # Zero public access anywhere in infra/terraform
@@ -311,7 +323,7 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     assert "count = var.enable_cloud_run ? 1 : 0" in mcp_block
     assert 'name                = "liveops-mcp-server"' in mcp_block
     assert "location            = var.region" in mcp_block
-    assert 'ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"' in mcp_block
+    assert "ingress             = var.mcp_server_ingress" in mcp_block
     assert "deletion_protection = false" in mcp_block
     assert "service_account = google_service_account.ai_agent_reader.email" in mcp_block
     assert "min_instance_count = var.cloud_run_min_instances" in mcp_block

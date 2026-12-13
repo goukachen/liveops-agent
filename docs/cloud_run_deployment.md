@@ -11,7 +11,7 @@
 | 组件 / 维度 | 默认配置 / 安全红线 | 说明 |
 | :--- | :--- | :--- |
 | **Terraform 开关** | `enable_cloud_run = false`、`enable_iap = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；按需开启 Cloud Run 与原生 IAP。 |
-| **`liveops-mcp-server`** | `ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY"` + Cloud Run OIDC / 可选 `MCP_AUTH_TOKEN` | 强制仅允许同 GCP 项目内网调用，绑定 `ai-agent-reader` SA；客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token），服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
+| **`liveops-mcp-server`** | `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（默认）+ 严格 `ai-agent-reader` OIDC IAM / 可选 `MCP_AUTH_TOKEN` | `roles/run.invoker` **仅授予 `ai-agent-reader` SA（严禁 `allUsers`）**，客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token）；因无 Direct VPC Egress / VPC Connector 时 `INGRESS_TRAFFIC_INTERNAL_ONLY` 会导致 `agent-ui` 请求被 Cloud Run 前端直接以 HTTP 404 拦截，默认采用 `INGRESS_TRAFFIC_ALL` + 严格 OIDC IAM；仅当为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 后才开启 `INGRESS_TRAFFIC_INTERNAL_ONLY`。服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
 | **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**） | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true` 与 `TRUST_IAP_HEADERS=true`）。 |
 | **弹性缩容（Scale-to-Zero）** | `min_instance_count = 0`，`max_instance_count = 2` | 闲时自动缩容至 0 实例，避免空转计费。 |
 | **Secret Manager** | 仅 Terraform 创建密钥容器（**严禁 `secret_version`**） | 副本锁定日本区 `asia-northeast1`，仅向 `ai-agent-reader` 授予资源级 `roles/secretmanager.secretAccessor`；真实 API Key 由运维人员通过 CLI 写入。 |
@@ -33,10 +33,13 @@ project_id              = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
 enable_cloud_run        = true
 cloud_run_min_instances = 0
 cloud_run_max_instances = 2
+# 默认 INGRESS_TRAFFIC_ALL 仍严格强制仅允许 ai-agent-reader IAM OIDC 调用（无 allUsers）；
+# 仅当为 liveops-agent-ui 配置了 Direct VPC Egress 与子网 Private Google Access 时才改为 INGRESS_TRAFFIC_INTERNAL_ONLY。
+# mcp_server_ingress      = "INGRESS_TRAFFIC_ALL"
 
-# 可选：启用 Cloud Run 原生 IAP（仅允许指定白名单成员通过浏览器直接访问 UI）
-enable_iap         = true
-iap_access_members = ["user:<OPERATOR_EMAIL>"]
+# 可选：启用 Cloud Run 原生 IAP（仅允许指定白名单成员通过浏览器直接访问 UI；个人 @gmail.com 无组织项目见第 4 节说明）
+# enable_iap         = true
+# iap_access_members = ["user:<OPERATOR_EMAIL>"]
 ```
 
 > 若首次在项目内启用 `iap.googleapis.com` 且尚未自动生成 IAP 服务代理账号，可执行一次：
@@ -63,7 +66,7 @@ terraform -chdir=infra/terraform/games/chrono_quest output
 
 重点关注：
 - `artifact_registry_url`：`asia-northeast1-docker.pkg.dev/<PROJECT_ID>/chrono-quest-liveops`
-- `mcp_server_url`：内网 `liveops-mcp-server` 服务地址
+- `mcp_server_url`：严格受 `ai-agent-reader` OIDC IAM 保护的 `liveops-mcp-server` 服务地址
 - `agent_ui_url`：IAM / IAP 保护的 `liveops-agent-ui` 服务地址
 - `agent_ui_iap_enabled`：是否已开启 `liveops-agent-ui` 原生 IAP
 - `cloud_run_deployer_service_account_email`：`cloud-run-deployer@<PROJECT_ID>.iam.gserviceaccount.com`
@@ -115,7 +118,7 @@ Terraform 仅创建密钥容器（`chrono-quest-gemini-api-key`、`chrono-quest-
    - `image_tag`：留空（自动使用当前 commit 7 位短哈希）或填写自定义版本标签（如 `v2026-12-09`）
 4. 工作流将自动通过 OIDC 无密钥认证：
    - 构建根目录 [`Dockerfile`](../Dockerfile) 镜像并推送至 `asia-northeast1-docker.pkg.dev`；
-   - 滚动更新 `liveops-mcp-server`（保持 `INGRESS_TRAFFIC_INTERNAL_ONLY`）与 `liveops-agent-ui`（保持 IAM 鉴权，**绝不附加 `--allow-unauthenticated`**）。
+   - 滚动更新 `liveops-mcp-server`（保持 Terraform 配置的 `mcp_server_ingress` 与仅限 `ai-agent-reader` 的 OIDC IAM 鉴权）与 `liveops-agent-ui`（保持 IAM 鉴权，**绝不附加 `--allow-unauthenticated`**）。
 
 ---
 
@@ -132,6 +135,12 @@ Terraform 仅创建密钥容器（`chrono-quest-gemini-api-key`、`chrono-quest-
    > 注：当前 IAP 依赖 Cloud Run 原生 `iap_enabled = true` 边界剥离外部伪造头；对多跳反代的 `X-Goog-IAP-JWT-Assertion` JWT 签名密码学校验作为后续增强可选项保留。
 4. 如需为特定运营人员分配非默认角色，可在 `liveops-agent-ui` 配置环境变量（JSON 字符串）：
    - `ACTOR_ROLE_MAP='{"<OPERATOR_EMAIL>": "liveops_lead"}'`（仅允许映射到 `default_operator` / `liveops_lead` / `cs_manager`）。
+
+> **重要提示（个人 `@gmail.com` / 无组织 No organization 项目 IAP 限制）**：
+> 若操作员使用个人 `@gmail.com` 账号，且目标 GCP 项目未归属 Google Workspace / Cloud Identity 组织（即 **No organization**），开启原生 Cloud Run `--iap`（`enable_iap = true`）后，Google 托管默认 OAuth 客户端会拒绝外部/个人账号并返回 **`You don't have access`**。
+> 遇到该情况时，请二选一处理：
+> 1. 在 **Google Auth Platform（OAuth 同意屏幕）** 配置 **External** 类型自定义 OAuth Client，并在 **Test users** 中加入允许登录的 `@gmail.com` 账号后再绑定至 IAP；或
+> 2. 保持 `enable_iap = false`，使用下方 **方式 B（`gcloud run services proxy`）** 通过 IAM 鉴权隧道安全访问 UI（个人无组织项目可零配置直接打通）。
 
 ### 方式 B：IAM 隧道代理（`enable_iap = false` 时使用）
 
@@ -223,3 +232,5 @@ uv run python -c "from ai_demo.notifier import AlertSummary, send_liveops_alert;
 | **日次巡检报 `APITimeoutError`** | 长日报生成耗时超过默认超时或误点旧 Run 的 `Re-run` | 确认使用 `Run workflow` 触发最新 `main`；系统已默认将长日报超时设为 `90s`、Drill-Down/KB 洞察设为 `45s`，也可通过环境变量 `DAILY_REPORT_LLM_TIMEOUT_SECONDS` 进一步调整。 |
 | **Cloud Run 启动报 Secret 挂载失败** | Secret 容器尚未写入任何版本（`latest` 不存在） | 按第 2 节执行 `gcloud secrets versions add` 写入密钥版本后重新部署。 |
 | **直接打开 Cloud Run URL 报 `403 Forbidden`** | 预期安全行为（`liveops-agent-ui` 禁止 `allUsers` 公开访问） | 请按第 4 节授予本人 `roles/run.invoker` 并通过 `gcloud run services proxy` 访问。 |
+| **`agent-ui` 调用 MCP 报 `HTTPStatusError: ... 404 Not Found`** | `liveops-mcp-server` 设置了 `INGRESS_TRAFFIC_INTERNAL_ONLY`，但 `liveops-agent-ui` 未配置 Direct VPC Egress / VPC Connector，导致 Cloud Run 前端直接拦截跨服务请求 | 使用默认 `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（仍强制 `ai-agent-reader` OIDC IAM 校验），或先为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 再切换为 `INGRESS_TRAFFIC_INTERNAL_ONLY`。（`McpToolAdapter` 已展开 `ExceptionGroup`，UI 与日志会直接显示底层 HTTP 状态码。） |
+| **开启原生 IAP 后访问 UI 报 `You don't have access`** | 个人 `@gmail.com` / 无组织（No organization）项目启用原生 `--iap` 时，Google 托管默认 OAuth 客户端拒绝外部/个人账号 | 在 Google Auth Platform 配置 External 自定义 OAuth Client 并将账号加入 Test users，或将 `enable_iap` 设为 `false` 改用第 4 节方式 B `gcloud run services proxy`。 |
