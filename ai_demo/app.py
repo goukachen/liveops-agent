@@ -1,4 +1,4 @@
-"""Streamlit multi-turn LiveOps workspace with multimodal input and dual-layer memory."""
+"""Streamlit multi-turn LiveOps workspace with dashboard, AI copilot, and FinOps views."""
 
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ from text_to_sql_demo import (  # noqa: E402
 )
 
 try:
+    from ai_demo import dashboard_view as _dashboard_view  # noqa: E402
     from ai_demo import observability as _observability  # noqa: E402
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
@@ -61,6 +62,7 @@ try:
         resolve_tool_backend,
     )
 except ImportError:
+    import dashboard_view as _dashboard_view  # noqa: E402
     import observability as _observability  # noqa: E402
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
@@ -68,6 +70,11 @@ except ImportError:
         MAX_TOTAL_BYTES_BILLED,
         resolve_tool_backend,
     )
+
+VIEW_DASHBOARD = "ダッシュボード"
+VIEW_COPILOT = "AI コパイロット"
+VIEW_OPS = "運用・FinOps"
+APP_VIEWS: tuple[str, ...] = (VIEW_DASHBOARD, VIEW_COPILOT, VIEW_OPS)
 
 MODE_REACT = "自律型 ReAct エージェント (多段階推論・自己修復)"
 MODE_FAST = "高速ワークフロー (単発 Text-to-SQL)"
@@ -413,7 +420,7 @@ def _render_finops_observability_panel(
     tenant_cfg: _tenant_config.TenantConfig | None,
     current_session: dict[str, Any] | None,
 ) -> None:
-    """Render collapsed FinOps budget progress, 24h health metrics, and latest tool trace."""
+    """Render FinOps budget progress, 24h health metrics, and latest tool trace."""
     active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
     recent_entries: list[_observability.AgentRunTelemetry] = []
     load_error: str | None = None
@@ -442,11 +449,12 @@ def _render_finops_observability_panel(
     used_mb, cap_mb, ratio = _compute_budget_usage(latest_bytes_billed, MAX_TOTAL_BYTES_BILLED)
     summary = _observability.summarize_telemetry(recent_entries)
 
-    with st.expander(
-        "FinOps・オブザーバビリティ (24h Health & Session Budget)",
-        expanded=False,
-        icon=":material/monitoring:",
-    ):
+    with st.container(border=True):
+        st.subheader(
+            "FinOps・オブザーバビリティ (24h Health & Session Budget)",
+            icon=":material/monitoring:",
+            anchor=False,
+        )
         st.caption(
             f"直近ターン／現在セッションの BigQuery 課金予算消費："
             f"{used_mb:.2f} MB / {cap_mb:.2f} MB"
@@ -549,7 +557,7 @@ def _render_finops_observability_panel(
         else:
             st.caption(
                 "このセッションにはまだ Tool Trace がありません。"
-                "質問を送信するとここに表示されます。"
+                "AI コパイロットで質問を送信するとここに表示されます。"
             )
 
 
@@ -747,8 +755,42 @@ def _clear_distill_state() -> None:
 
 
 def _set_preset_question(question: str) -> None:
-    """Queue a sidebar preset question to execute immediately in the active chat."""
+    """Queue a preset question and switch to the AI Copilot view."""
     st.session_state["pending_preset_question"] = question
+    st.session_state["active_view"] = VIEW_COPILOT
+
+
+def _queue_copilot_drilldown(prompt_text: str) -> None:
+    """Switch to the AI Copilot view and execute the selected dashboard drill-down prompt."""
+    st.session_state["pending_preset_question"] = prompt_text
+    st.session_state["active_view"] = VIEW_COPILOT
+
+
+def _start_new_chat(actor_id: str) -> None:
+    """Reset the active chat session, clear pending distillation state, and open Copilot."""
+    st.session_state["current_session"] = _create_empty_session(actor_id)
+    _clear_distill_state()
+    st.session_state["active_view"] = VIEW_COPILOT
+
+
+def _open_saved_session(store: WorkspaceStore, actor_id: str, session_id: str) -> None:
+    """Load a persisted session into state and switch to the AI Copilot view."""
+    loaded = store.load_session(actor_id, session_id)
+    if loaded is not None:
+        st.session_state["current_session"] = loaded
+        _clear_distill_state()
+        st.session_state["active_view"] = VIEW_COPILOT
+
+
+def _format_view_label(view: str) -> str:
+    """Attach Material Symbols icons to the 3 top-level workspace views."""
+    icons = {
+        VIEW_DASHBOARD: ":material/dashboard:",
+        VIEW_COPILOT: ":material/smart_toy:",
+        VIEW_OPS: ":material/monitoring:",
+    }
+    icon = icons.get(view, "")
+    return f"{icon} {view}" if icon else view
 
 
 def _render_attachment_summary_tags(attachments: list[dict[str, Any]]) -> None:
@@ -776,10 +818,11 @@ def _render_attachment_summary_tags(attachments: list[dict[str, Any]]) -> None:
 
 
 def _render_assistant_details(meta: dict[str, Any]) -> None:
-    """Render collapsed execution trace, SQL, model status, and BigQuery metrics."""
+    """Render subtle collapsed execution trace, SQL, model status, and Trace ID footer."""
     with st.expander(
         "エージェント思考・ツール実行ログ",
         expanded=False,
+        icon=":material/terminal:",
     ):
         if meta.get("fallback_triggered"):
             st.warning(
@@ -795,16 +838,15 @@ def _render_assistant_details(meta: dict[str, Any]) -> None:
         sql = str(meta.get("sql") or "").strip()
 
         if trace or meta.get("mode") == MODE_REACT:
-            st.info(
-                f"**使用モデル:** `{model_used}` | "
-                f"**ツール呼び出し回数:** `{len(trace)}` | "
-                f"**累計課金スキャン量:** `{bytes_billed:,}` bytes | "
-                f"**処理時間:** `{elapsed_seconds}s`"
+            st.caption(
+                f"モデル: `{model_used}` · ツール呼び出し: `{len(trace)}` 回 · "
+                f"課金スキャン: `{bytes_billed:,}` bytes · 処理時間: `{elapsed_seconds}s`"
             )
             if trace:
                 st.dataframe(
                     pd.DataFrame(trace),
                     width="stretch",
+                    hide_index=True,
                     alt="エージェントのツール実行トレース",
                 )
             else:
@@ -812,12 +854,10 @@ def _render_assistant_details(meta: dict[str, Any]) -> None:
         else:
             bytes_processed = int(meta.get("bytes_processed") or 0)
             row_count = int(meta.get("row_count") or 0)
-            st.info(
-                f"**使用モデル:** `{model_used}` | "
-                f"**取得行数:** `{row_count}` | "
-                f"**スキャン量:** `{bytes_processed:,}` bytes | "
-                f"**課金量:** `{bytes_billed:,}` bytes | "
-                f"**処理時間:** `{elapsed_seconds}s`"
+            st.caption(
+                f"モデル: `{model_used}` · 取得行数: `{row_count}` · "
+                f"スキャン: `{bytes_processed:,}` bytes · 課金: `{bytes_billed:,}` bytes · "
+                f"処理時間: `{elapsed_seconds}s`"
             )
 
         if sql:
@@ -829,10 +869,11 @@ def _render_assistant_details(meta: dict[str, Any]) -> None:
                 st.dataframe(
                     pd.DataFrame(rows),
                     width="stretch",
+                    hide_index=True,
                     alt="BigQuery クエリ結果プレビュー",
                 )
             elif sql:
-                st.info("クエリは正常に実行されましたが、該当行は 0 件でした。")
+                st.caption("クエリは正常に実行されましたが、該当行は 0 件でした。")
 
     trace_id = _extract_trace_id(meta)
     if trace_id:
@@ -887,12 +928,25 @@ def _build_tenant_preset_questions(
     return personalized
 
 
+def _build_copilot_quick_prompts(
+    tenant_cfg: _tenant_config.TenantConfig,
+) -> dict[str, str]:
+    """Return 4 concise quick-start pill labels mapped to personalized Japanese prompts."""
+    presets = _build_tenant_preset_questions(tenant_cfg)
+    return {
+        ":material/person_alert: 高リスク離脱・未解決CS": presets[0][1],
+        ":material/insights: 日別 KPI・ARPPU": presets[1][1],
+        ":material/timeline: 7日間 KPI 予測・異常": presets[3][1],
+        ":material/flag: 重点ステージ失敗率": presets[5][1],
+    }
+
+
 def _render_sidebar(
     store: WorkspaceStore,
     tenant_cfg: _tenant_config.TenantConfig | None = None,
     auth_actor: AuthenticatedActor | None = None,
 ) -> tuple[str, str, str]:
-    """Render tenant banner, controls, semantic metrics dictionary, presets, and memory store."""
+    """Render slim SaaS sidebar with tenant info, role/IAP state, mode, LLM, and chat history."""
     active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
     active_auth = auth_actor if auth_actor is not None else _resolve_authenticated_actor()
     tool_backend = _resolve_active_tool_backend()
@@ -935,51 +989,47 @@ def _render_sidebar(
             st.session_state["current_session"] = _create_empty_session(selected_actor)
             _clear_distill_state()
 
-        backend_label = (
-            "GCS (`AI_WORKSPACE_BUCKET`)"
-            if store.backend_name == "gcs"
-            else "Local (`local_ai_workspace/`)"
-        )
-        st.caption(f"Storage Backend: **{backend_label}**")
-
-        selected_mode = st.radio(
+        selected_mode = st.segmented_control(
             "実行モード",
             options=list(AGENT_MODES),
-            index=0,
-            key="execution_mode_radio",
+            default=MODE_REACT,
+            required=True,
+            format_func=lambda m: "ReAct 推論" if m == MODE_REACT else "高速 SQL",
+            key="execution_mode_control",
         )
+        if selected_mode not in AGENT_MODES:
+            selected_mode = MODE_REACT
 
         default_provider = _resolve_default_provider()
-        default_index = SUPPORTED_LLM_PROVIDERS.index(default_provider)
         gemini_model = _get_gemini_model()
 
-        selected_provider = st.radio(
-            "プライマリ LLM プロバイダー (`LLM_PROVIDER`)",
+        selected_provider = st.segmented_control(
+            "LLM プロバイダー",
             options=list(SUPPORTED_LLM_PROVIDERS),
-            index=default_index,
-            format_func=lambda p: (
-                f"Gemini ({gemini_model})" if p == "gemini" else f"DeepSeek ({DEEPSEEK_MODEL})"
-            ),
-            key="llm_provider_radio",
+            default=default_provider,
+            required=True,
+            format_func=lambda p: "Gemini" if p == "gemini" else "DeepSeek",
+            key="llm_provider_control",
         )
+        if selected_provider not in SUPPORTED_LLM_PROVIDERS:
+            selected_provider = default_provider
+        active_model_name = gemini_model if selected_provider == "gemini" else DEEPSEEK_MODEL
+        st.caption(f"モデル: `{active_model_name}`")
 
-        st.divider()
-        st.subheader("会話履歴")
-
+        st.markdown("**会話履歴**")
         current_session = st.session_state.get("current_session") or _create_empty_session(
             selected_actor
         )
         current_msgs = current_session.get("messages") or []
 
-        if st.button(
+        st.button(
             "+ 新規チャット",
             key="new_session_btn",
             width="stretch",
             type="secondary",
-        ):
-            st.session_state["current_session"] = _create_empty_session(selected_actor)
-            _clear_distill_state()
-            st.rerun()
+            on_click=_start_new_chat,
+            args=(selected_actor,),
+        )
 
         export_markdown = store.export_session_markdown(current_session)
         export_filename = (
@@ -1000,144 +1050,46 @@ def _render_sidebar(
         active_session_id = str(current_session.get("session_id") or "")
         if sessions:
             st.caption("過去の会話一覧")
-            for sess in sessions:
-                sess_id = str(sess.get("session_id") or "")
-                sess_title = str(sess.get("title") or "無題のチャット")
-                msg_count = int(sess.get("message_count") or 0)
-                prefix = "▶ " if sess_id == active_session_id else ""
-                col_open, col_del = st.columns([0.72, 0.28], vertical_alignment="center")
-                with col_open:
-                    if st.button(
-                        f"{prefix}{sess_title} ({msg_count})",
-                        key=f"open_sess_{sess_id}",
-                        width="stretch",
-                        help=f"最終更新 (JST): {sess.get('updated_at_jst', 'N/A')}",
-                    ):
-                        loaded = store.load_session(selected_actor, sess_id)
-                        if loaded is not None:
-                            st.session_state["current_session"] = loaded
-                            _clear_distill_state()
+            with st.container(gap=None):
+                for sess in sessions:
+                    sess_id = str(sess.get("session_id") or "")
+                    sess_title = str(sess.get("title") or "無題のチャット")
+                    msg_count = int(sess.get("message_count") or 0)
+                    label = (
+                        f"**{sess_title} ({msg_count})**"
+                        if sess_id == active_session_id
+                        else f"{sess_title} ({msg_count})"
+                    )
+                    col_open, col_del = st.columns([0.82, 0.18], vertical_alignment="center")
+                    with col_open:
+                        st.button(
+                            label,
+                            type="tertiary",
+                            wrap=False,
+                            key=f"open_sess_{sess_id}",
+                            width="stretch",
+                            help=f"最終更新 (JST): {sess.get('updated_at_jst', 'N/A')}",
+                            on_click=_open_saved_session,
+                            args=(store, selected_actor, sess_id),
+                        )
+                    with col_del:
+                        if st.button(
+                            "",
+                            icon=":material/delete:",
+                            type="tertiary",
+                            key=f"del_sess_{sess_id}",
+                            width="content",
+                            help="この会話履歴を削除",
+                        ):
+                            store.delete_session(selected_actor, sess_id)
+                            if sess_id == active_session_id:
+                                st.session_state["current_session"] = _create_empty_session(
+                                    selected_actor
+                                )
+                                _clear_distill_state()
                             st.rerun()
-                with col_del:
-                    if st.button(
-                        "削除",
-                        icon=":material/delete:",
-                        key=f"del_sess_{sess_id}",
-                        width="stretch",
-                        help="この会話履歴を削除",
-                    ):
-                        store.delete_session(selected_actor, sess_id)
-                        if sess_id == active_session_id:
-                            st.session_state["current_session"] = _create_empty_session(
-                                selected_actor
-                            )
-                            _clear_distill_state()
-                        st.rerun()
         else:
-            st.caption("会話履歴はまだありません。メッセージを送信すると自動保存されます。")
-
-        st.divider()
-        st.subheader("プリセット質問 (デモ)")
-        for idx, (label, preset_text) in enumerate(_build_tenant_preset_questions(active_tenant)):
-            st.button(
-                label,
-                key=f"preset_btn_{idx}",
-                width="stretch",
-                on_click=_set_preset_question,
-                args=(preset_text,),
-            )
-
-        st.divider()
-        with st.expander(
-            "セマンティック指標辞書 (Semantic Metrics)",
-            expanded=False,
-            icon=":material/menu_book:",
-        ):
-            try:
-                catalog = get_semantic_catalog()
-                st.caption(
-                    f"`analytics_marts` のガバナンス済み指標 "
-                    f"{len(catalog.metrics)} 件を読み込み済み"
-                )
-                for metric in catalog.metrics:
-                    with st.container(border=True):
-                        st.markdown(f"**`{metric.name}`** — {metric.label}")
-                        st.caption(
-                            f"参照モデル: `analytics_marts.{metric.source_model}` | "
-                            f"種別: `{metric.metric_type}` | 単位: `{metric.unit or '-'}`"
-                        )
-                        st.code(metric.canonical_sql, language="sql")
-            except Exception as exc:
-                st.warning(f"セマンティック指標辞書の読み込みに失敗しました：{exc}")
-
-        st.divider()
-        memories = store.list_memories(selected_actor)
-        with st.expander("🧠 長期メモリライブラリ (Memory Store)", expanded=False):
-            st.caption(f"ロール `{selected_actor}` の保存済み長期メモリ：{len(memories)} 件")
-            if not memories:
-                st.caption(
-                    "長期メモリはまだ登録されていません。"
-                    "会話完了後、メイン画面の「✨ この会話から有益な知見を抽出」から"
-                    "確認・保存できます。"
-                )
-            for mem in memories:
-                mem_id = str(mem.get("memory_id") or "")
-                category = str(mem.get("category") or "insights")
-                badge_color = MEMORY_CATEGORY_BADGE_COLORS.get(category, "blue")
-                with st.container(border=True):
-                    st.badge(category, color=badge_color)
-                    st.markdown(f"**{mem.get('title', '')}**")
-                    st.markdown(str(mem.get("content", "")))
-                    if mem.get("superseded_title"):
-                        st.caption(
-                            f"置換対象（旧エントリ）：{mem['superseded_title']} "
-                            f"(`{mem.get('supersedes_id', '')}`)"
-                        )
-                    st.caption(f"更新日時 (JST): {mem.get('updated_at_jst', 'N/A')}")
-                    if st.button(
-                        "削除",
-                        icon=":material/delete:",
-                        key=f"del_mem_{mem_id}",
-                        width="stretch",
-                    ):
-                        store.delete_memory(selected_actor, mem_id)
-                        st.rerun()
-
-        st.divider()
-        st.subheader("セキュリティ & コストガードレール")
-
-        has_project = bool(os.environ.get("GCP_PROJECT_ID", "").strip())
-        has_gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-        has_deepseek_key = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
-
-        try:
-            fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback(active_tenant)
-        except ValueError:
-            fallback_allowed = False
-
-        if selected_provider == "gemini":
-            if not fallback_allowed:
-                fallback_status = "無効（越境 LLM フォールバック禁止設定）"
-            elif has_deepseek_key:
-                fallback_status = f"有効（503/429/タイムアウト時に {DEEPSEEK_MODEL} へ切替）"
-            else:
-                fallback_status = "無効（DEEPSEEK_API_KEY 未設定）"
-        else:
-            fallback_status = "対象外（DeepSeek がプライマリ）"
-
-        st.markdown(
-            f"""
-- **読み取り専用ゲート:** `ON`（`SELECT` / `WITH` のみ、`SELECT *` 禁止）
-- **許可データセット:** `{ALLOWED_DATASET}`
-- **最大課金スキャン上限:** `{MAX_BYTES_BILLED // (1024 * 1024)} MB`（累計）
-- **タイムアウト制限:** `20秒 / ステップ`、`合計 45秒`
-- **Storage Backend:** `{"GCS" if store.backend_name == "gcs" else "Local"}`
-- **フォールバック:** `{fallback_status}`
-- **GCP_PROJECT_ID:** `{"設定済み" if has_project else "未設定"}`
-- **GEMINI_API_KEY:** `{"設定済み" if has_gemini_key else "未設定"}`
-- **DEEPSEEK_API_KEY:** `{"設定済み" if has_deepseek_key else "未設定"}`
-"""
-        )
+            st.caption("会話履歴はまだありません。")
 
     return selected_provider, selected_mode, selected_actor
 
@@ -1148,7 +1100,7 @@ def _validate_runtime_env(selected_provider: str) -> tuple[str, str] | None:
     if not project_id:
         st.error(
             "環境変数 `GCP_PROJECT_ID` が設定されていません。"
-            "クエリを実行する前に PowerShell または環境設定で指定してください。"
+            "クエリを実行する前に環境設定で指定してください。"
         )
         return None
 
@@ -1444,8 +1396,12 @@ def _render_hitl_distillation_panel(
     if len(messages) < 2:
         return
 
-    st.divider()
-    if st.button("✨ この会話から有益な知見を抽出", key="distill_memories_btn"):
+    if st.button(
+        "この会話から有益な知見を抽出",
+        icon=":material/auto_awesome:",
+        type="secondary",
+        key="distill_memories_btn",
+    ):
         if _validate_distill_provider_env(selected_provider):
             with st.spinner("セッションをまたいで再利用可能な運営知見候補を抽出中..."):
                 try:
@@ -1467,7 +1423,7 @@ def _render_hitl_distillation_panel(
 
     candidates = st.session_state.get("distill_candidates") or []
     if st.session_state.get("distill_empty_notice") and not candidates:
-        st.info("今回の会話では、長期メモリとして登録すべき新たな知見は見つかりませんでした。")
+        st.caption("今回の会話では、長期メモリとして登録すべき新たな知見は見つかりませんでした。")
         return
 
     if not candidates:
@@ -1480,7 +1436,7 @@ def _render_hitl_distillation_panel(
     }
     batch_id = int(st.session_state.get("distill_batch_id", 0))
 
-    st.subheader("確認待ちの知見候補 (Human-in-the-Loop)")
+    st.subheader("確認待ちの知見候補 (Human-in-the-Loop)", anchor=False)
     st.caption(
         "タイトルと内容をご確認のうえ必要に応じて編集し、チェックを入れて長期メモリへ保存してください。"
     )
@@ -1676,12 +1632,207 @@ def _run_submitted_turn(
     return True
 
 
+def _render_copilot_view(
+    *,
+    tenant_cfg: _tenant_config.TenantConfig,
+    store: WorkspaceStore,
+    telemetry_store: Any,
+    actor_id: str,
+    selected_provider: str,
+    selected_mode: str,
+    current_session: dict[str, Any],
+) -> None:
+    """Render the clean AI Copilot multi-turn workspace with pills suggestions and HITL."""
+    flash_success = st.session_state.pop("distill_flash_success", None)
+    if flash_success:
+        st.success(str(flash_success))
+
+    history_messages = list(current_session.get("messages") or [])
+    if history_messages:
+        _render_chat_history(history_messages)
+
+    suggestions_slot = st.empty()
+    quick_prompts = _build_copilot_quick_prompts(tenant_cfg)
+    selected_pill: str | None = None
+    if not history_messages:
+        with suggestions_slot.container():
+            st.caption(f"{tenant_cfg.display_name} のデータ分析・離脱要因調査を開始できます。")
+            selected_pill = st.pills(
+                "クイック分析",
+                options=list(quick_prompts.keys()),
+                label_visibility="collapsed",
+                key="copilot_quick_pills",
+            )
+
+    chat_submission = st.chat_input(
+        "運営に関する質問を入力、または画像 / PDF / CSV / TXT を添付してください...",
+        accept_file="multiple",
+        file_type=list(ALLOWED_UPLOAD_TYPES),
+        key="chat_input",
+    )
+    pending_preset = st.session_state.pop("pending_preset_question", None)
+
+    if chat_submission is not None:
+        try:
+            question_text, raw_files = _extract_chat_input_payload(
+                chat_submission,
+                tenant_cfg=tenant_cfg,
+            )
+        except Exception as exc:
+            st.error(f"添付ファイルの読み込みに失敗しました：{exc}")
+            question_text, raw_files = "", []
+    elif pending_preset:
+        question_text, raw_files = str(pending_preset).strip(), []
+    elif selected_pill and selected_pill in quick_prompts:
+        question_text, raw_files = quick_prompts[selected_pill], []
+    else:
+        question_text, raw_files = "", []
+
+    if question_text or raw_files:
+        suggestions_slot.empty()
+        _clear_distill_state()
+        turn_saved = _run_submitted_turn(
+            question_text=question_text,
+            raw_files=raw_files,
+            selected_provider=selected_provider,
+            selected_mode=selected_mode,
+            store=store,
+            actor_id=actor_id,
+            current_session=current_session,
+            history_messages=history_messages,
+            telemetry_store=telemetry_store,
+            game_id=tenant_cfg.game_id,
+        )
+        if turn_saved:
+            st.rerun()
+
+    _render_hitl_distillation_panel(
+        store,
+        actor_id,
+        current_session,
+        selected_provider,
+    )
+
+
+def _render_ops_view(
+    *,
+    tenant_cfg: _tenant_config.TenantConfig,
+    store: WorkspaceStore,
+    telemetry_store: Any,
+    actor_id: str,
+    selected_provider: str,
+    current_session: dict[str, Any],
+) -> None:
+    """Render FinOps telemetry, security guardrails, semantic metrics, and memory library."""
+    _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
+
+    has_project = bool(os.environ.get("GCP_PROJECT_ID", "").strip())
+    has_gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    has_deepseek_key = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+
+    try:
+        fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback(tenant_cfg)
+    except ValueError:
+        fallback_allowed = False
+
+    if selected_provider == "gemini":
+        if not fallback_allowed:
+            fallback_status = "無効（越境 LLM フォールバック禁止）"
+        elif has_deepseek_key:
+            fallback_status = f"有効（503/429時に {DEEPSEEK_MODEL} へ切替）"
+        else:
+            fallback_status = "無効（DEEPSEEK_API_KEY 未設定）"
+    else:
+        fallback_status = "対象外（DeepSeek がプライマリ）"
+
+    with st.container(border=True):
+        st.subheader(
+            "セキュリティ & コストガードレール",
+            icon=":material/verified_user:",
+            anchor=False,
+        )
+        st.table(
+            {
+                "読み取り専用ゲート": "`ON`（`SELECT` / `WITH` のみ、`SELECT *` 禁止）",
+                "許可データセット": f"`{ALLOWED_DATASET}`",
+                "最大課金スキャン上限": f"`{MAX_BYTES_BILLED // (1024 * 1024)} MB`（累計）",
+                "タイムアウト制限": "`20秒 / ステップ`・`合計 45秒`",
+                "Storage Backend": f"`{'GCS' if store.backend_name == 'gcs' else 'Local'}`",
+                "フォールバック": fallback_status,
+                "GCP_PROJECT_ID": "設定済み" if has_project else "未設定",
+                "GEMINI_API_KEY": "設定済み" if has_gemini_key else "未設定",
+                "DEEPSEEK_API_KEY": "設定済み" if has_deepseek_key else "未設定",
+            },
+            border="horizontal",
+            width="content",
+            alt="セキュリティガードレールおよび接続環境のステータス一覧",
+        )
+
+    with st.container(border=True):
+        st.subheader(
+            "セマンティック指標辞書 (Semantic Metrics)",
+            icon=":material/menu_book:",
+            anchor=False,
+        )
+        try:
+            catalog = get_semantic_catalog()
+            st.caption(
+                f"`analytics_marts` のガバナンス済み指標 {len(catalog.metrics)} 件を読み込み済み"
+            )
+            for metric in catalog.metrics:
+                with st.container(border=True):
+                    st.markdown(f"**`{metric.name}`** — {metric.label}")
+                    st.caption(
+                        f"参照モデル: `analytics_marts.{metric.source_model}` | "
+                        f"種別: `{metric.metric_type}` | 単位: `{metric.unit or '-'}`"
+                    )
+                    st.code(metric.canonical_sql, language="sql")
+        except Exception as exc:
+            st.warning(f"セマンティック指標辞書の読み込みに失敗しました：{exc}")
+
+    memories = store.list_memories(actor_id)
+    with st.container(border=True):
+        st.subheader(
+            "長期メモリライブラリ (Memory Store)",
+            icon=":material/psychology:",
+            anchor=False,
+        )
+        st.caption(f"ロール `{actor_id}` の保存済み長期メモリ：{len(memories)} 件")
+        if not memories:
+            st.caption(
+                "長期メモリはまだ登録されていません。"
+                "AI コパイロットでの会話完了後、「この会話から有益な知見を抽出」から登録できます。"
+            )
+        for mem in memories:
+            mem_id = str(mem.get("memory_id") or "")
+            category = str(mem.get("category") or "insights")
+            badge_color = MEMORY_CATEGORY_BADGE_COLORS.get(category, "blue")
+            with st.container(border=True):
+                st.badge(category, color=badge_color)
+                st.markdown(f"**{mem.get('title', '')}**")
+                st.markdown(str(mem.get("content", "")))
+                if mem.get("superseded_title"):
+                    st.caption(
+                        f"置換対象（旧エントリ）：{mem['superseded_title']} "
+                        f"(`{mem.get('supersedes_id', '')}`)"
+                    )
+                st.caption(f"更新日時 (JST): {mem.get('updated_at_jst', 'N/A')}")
+                if st.button(
+                    "削除",
+                    icon=":material/delete:",
+                    key=f"del_mem_{mem_id}",
+                    width="content",
+                ):
+                    store.delete_memory(actor_id, mem_id)
+                    st.rerun()
+
+
 def main() -> None:
-    """Render the Streamlit multi-tenant LiveOps AI Data Analytics Demo page."""
+    """Render the Streamlit multi-tenant LiveOps SaaS workspace."""
     tenant_cfg = _tenant_config.load_tenant_config()
     st.set_page_config(
-        page_title=f"{tenant_cfg.display_name} - LiveOps AI データ分析ワークスペース",
-        page_icon="🛡️",
+        page_title=f"{tenant_cfg.display_name} — LiveOps AI",
+        page_icon=":material/analytics:",
         layout="wide",
         initial_sidebar_state="expanded",
     )
@@ -1718,77 +1869,70 @@ def main() -> None:
         auth_actor=auth_actor,
     )
 
-    st.title(f"{tenant_cfg.display_name} - LiveOps AI データ分析ワークスペース")
-    st.caption(
-        f"[{tenant_cfg.display_name} ({tenant_cfg.game_id})] "
-        "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*) + "
-        "Read-Only Guardrail & 100MB Cost Cap"
+    tool_backend = _resolve_active_tool_backend()
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.title(f"{tenant_cfg.display_name}", anchor=False)
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="right",
+            width="content",
+            vertical_alignment="center",
+        ):
+            st.badge(
+                tenant_cfg.game_id,
+                icon=":material/sports_esports:",
+                color="blue",
+            )
+            st.badge(
+                f"Backend: {tool_backend.upper()}",
+                icon=":material/hub:",
+                color="green" if tool_backend == "mcp" else "gray",
+            )
+            st.badge(
+                f"{tenant_cfg.base_currency} · {tenant_cfg.timezone}",
+                icon=":material/schedule:",
+                color="gray",
+            )
+
+    selected_view = st.segmented_control(
+        "ビュー切替",
+        options=list(APP_VIEWS),
+        default=VIEW_DASHBOARD,
+        required=True,
+        format_func=_format_view_label,
+        key="active_view",
+        label_visibility="collapsed",
     )
+    if selected_view not in APP_VIEWS:
+        selected_view = VIEW_DASHBOARD
 
     telemetry_store = _create_telemetry_store(store)
     current_session = st.session_state.get("current_session") or _create_empty_session(actor_id)
-    _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
 
-    flash_success = st.session_state.pop("distill_flash_success", None)
-    if flash_success:
-        st.success(str(flash_success))
-
-    history_messages = list(current_session.get("messages") or [])
-    if not history_messages:
-        st.info(
-            f"{tenant_cfg.display_name} ({tenant_cfg.game_id}) "
-            "マルチターン運営分析ワークスペースへようこそ！"
-            "質問を入力するか、左側のプリセット質問をクリック、"
-            "または画像 / PDF / CSV / TXT ファイルを添付して分析を開始してください。"
+    if selected_view == VIEW_DASHBOARD:
+        _dashboard_view.render_dashboard(
+            tenant_cfg=tenant_cfg,
+            on_drilldown=_queue_copilot_drilldown,
         )
-    else:
-        _render_chat_history(history_messages)
-
-    chat_submission = st.chat_input(
-        "運営に関する質問を入力、または画像 / PDF / CSV / TXT を添付してください...",
-        accept_file="multiple",
-        file_type=list(ALLOWED_UPLOAD_TYPES),
-        key="chat_input",
-    )
-    pending_preset = st.session_state.pop("pending_preset_question", None)
-
-    if chat_submission is not None:
-        try:
-            question_text, raw_files = _extract_chat_input_payload(
-                chat_submission,
-                tenant_cfg=tenant_cfg,
-            )
-        except Exception as exc:
-            st.error(f"添付ファイルの読み込みに失敗しました：{exc}")
-            question_text, raw_files = "", []
-    elif pending_preset:
-        question_text, raw_files = str(pending_preset).strip(), []
-    else:
-        question_text, raw_files = "", []
-
-    if question_text or raw_files:
-        _clear_distill_state()
-        turn_saved = _run_submitted_turn(
-            question_text=question_text,
-            raw_files=raw_files,
+    elif selected_view == VIEW_COPILOT:
+        _render_copilot_view(
+            tenant_cfg=tenant_cfg,
+            store=store,
+            telemetry_store=telemetry_store,
+            actor_id=actor_id,
             selected_provider=selected_provider,
             selected_mode=selected_mode,
-            store=store,
-            actor_id=actor_id,
             current_session=current_session,
-            history_messages=history_messages,
-            telemetry_store=telemetry_store,
-            game_id=tenant_cfg.game_id,
         )
-        if turn_saved:
-            st.rerun()
-
-    _render_hitl_distillation_panel(
-        store,
-        actor_id,
-        current_session,
-        selected_provider,
-    )
+    elif selected_view == VIEW_OPS:
+        _render_ops_view(
+            tenant_cfg=tenant_cfg,
+            store=store,
+            telemetry_store=telemetry_store,
+            actor_id=actor_id,
+            selected_provider=selected_provider,
+            current_session=current_session,
+        )
 
 
 if __name__ == "__main__":

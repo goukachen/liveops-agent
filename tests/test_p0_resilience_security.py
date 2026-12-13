@@ -987,6 +987,7 @@ def test_app_apptest_require_auth_header_and_locked_sidebar(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    import google.cloud.bigquery as bigquery_mod
     import memory_store
     import streamlit as st
 
@@ -994,6 +995,7 @@ def test_app_apptest_require_auth_header_and_locked_sidebar(
 
     monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(pkg_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(bigquery_mod, "Client", lambda **kwargs: MagicMock())
 
     # 1. REQUIRE_AUTH_HEADER=true with missing header triggers st.error + st.stop()
     monkeypatch.setenv("REQUIRE_AUTH_HEADER", "true")

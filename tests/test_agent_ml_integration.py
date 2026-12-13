@@ -712,9 +712,10 @@ def test_streamlit_app_ml_presets_and_caption() -> None:
     assert "VIP対応SOP" in q5
 
     main_source = inspect.getsource(app.main)
-    assert (
-        "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*)" in main_source
-    )
+    assert "VIEW_DASHBOARD" in main_source
+    assert "VIEW_COPILOT" in main_source
+    assert "VIEW_OPS" in main_source
+    assert "st.segmented_control" in main_source
 
 
 def test_extract_chat_input_payload_variants() -> None:
@@ -841,7 +842,10 @@ def test_streamlit_app_chat_memory_and_multimodal_structure() -> None:
     assert "export_session_markdown" in app_source
     assert "SecurityViolationError" in app_source
     assert "to_session_metadata" in app_source
-    assert 'st.expander("🧠 長期メモリライブラリ (Memory Store)"' in app_source
+    assert "長期メモリライブラリ (Memory Store)" in app_source
+    assert "VIEW_DASHBOARD" in app_source
+    assert "VIEW_COPILOT" in app_source
+    assert "VIEW_OPS" in app_source
     assert "use_container_width" not in app_source
     assert len(app.PRESET_QUESTIONS) >= 5
     assert app.ACTOR_ROLES == ("default_operator", "liveops_lead", "cs_manager")
@@ -914,9 +918,14 @@ def test_streamlit_apptest_chat_turn_and_hitl_distillation_offline(
         lambda **kwargs: fake_candidates,
     )
 
+    st.cache_data.clear()
     st.cache_resource.clear()
     try:
         at = AppTest.from_file(str(Path(app.__file__)), default_timeout=10).run()
+        assert not at.exception
+        assert not at.error
+
+        at.segmented_control(key="active_view").set_value(app.VIEW_COPILOT).run()
         assert not at.exception
         assert not at.error
 
@@ -947,6 +956,7 @@ def test_streamlit_apptest_chat_turn_and_hitl_distillation_offline(
         assert len(stored_memories) == 1
         assert stored_memories[0]["title"] == "VIP 流失优先排查工单"
     finally:
+        st.cache_data.clear()
         st.cache_resource.clear()
 
 
@@ -958,6 +968,9 @@ class _NullContext:
 
     def __exit__(self, *args: Any) -> bool:
         return False
+
+    def container(self, *args: Any, **kwargs: Any) -> _NullContext:
+        return self
 
     def __getattr__(self, name: str) -> Any:
         return lambda *args, **kwargs: None
@@ -1013,6 +1026,20 @@ class _FakeStreamlitUI:
 
     def radio(self, label: str, options: list[Any], index: int = 0, **kwargs: Any) -> Any:
         return options[index]
+
+    def segmented_control(
+        self, label: str, options: list[Any], default: Any = None, **kwargs: Any
+    ) -> Any:
+        key = kwargs.get("key")
+        if key and key in self.session_state:
+            return self.session_state[key]
+        return default if default is not None else options[0]
+
+    def empty(self, *args: Any, **kwargs: Any) -> _NullContext:
+        return _NullContext()
+
+    def pills(self, *args: Any, **kwargs: Any) -> Any:
+        return None
 
     def chat_input(self, *args: Any, **kwargs: Any) -> Any:
         return self._chat_submission
@@ -1138,6 +1165,7 @@ def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
     main_fake_st = _FakeStreamlitUI(
         chat_submission=_ChatSubmission("Analyze corrupt upload", [_BrokenUpload()])
     )
+    main_fake_st.session_state["active_view"] = app.VIEW_COPILOT
     monkeypatch.setattr(app, "st", main_fake_st)
     monkeypatch.setattr(app, "get_workspace_store", lambda bucket_name: store)
     app.main()

@@ -868,6 +868,7 @@ def test_app_fast_mode_telemetry_and_streamlit_finops_dashboard(
     monkeypatch.setattr(plain_react_liveops_agent, "run_react_agent", _fake_run_react_agent)
     monkeypatch.setenv("TOOL_BACKEND", "mcp")
 
+    st.cache_data.clear()
     st.cache_resource.clear()
     try:
         at = AppTest.from_file(str(Path(app.__file__)), default_timeout=10).run()
@@ -878,7 +879,10 @@ def test_app_fast_mode_telemetry_and_streamlit_finops_dashboard(
         assert any("chrono_quest" in cap and "Chrono Quest" in cap for cap in sidebar_captions)
         assert any("**Tool Backend:** `mcp`" in cap for cap in sidebar_captions)
 
-        # Before turn: 2 persisted runs -> 25.00 MB cumulative, fallback 50.0%, security 1
+        # Switch to Ops view: 2 persisted runs -> 25.00 MB cumulative, fallback 50.0%, security 1
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        assert not at.error
         assert len(at.metric) >= 5
         metric_map = {m.label: m.value for m in at.metric}
         assert metric_map["24h 実行回数"] == "2"
@@ -890,17 +894,22 @@ def test_app_fast_mode_telemetry_and_streamlit_finops_dashboard(
         assert len(at.progress) == 1
         assert "5.00 MB / 100.00 MB" in at.progress[0].text
 
-        # Execute a ReAct turn via chat_input -> updates session budget (10 MB) + trace summary
+        # Execute a ReAct turn in AI Copilot view -> updates session budget (10 MB) + trace summary
+        at.segmented_control(key="active_view").set_value(app.VIEW_COPILOT).run()
         at.chat_input(key="chat_input").set_value("检查今日 KPI 与重点关卡").run()
         assert not at.exception
         assert not at.error
 
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        assert not at.error
         updated_metrics = {m.label: m.value for m in at.metric}
         assert updated_metrics["24h 実行回数"] == "3"
         assert updated_metrics["24h 累計課金 MB"] == "35.00 MB"
         assert "10.00 MB / 100.00 MB" in at.progress[0].text
         assert any("execute_readonly_bigquery(ok)" in c.value for c in at.caption)
     finally:
+        st.cache_data.clear()
         st.cache_resource.clear()
 
 

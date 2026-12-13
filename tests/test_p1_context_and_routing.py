@@ -929,6 +929,7 @@ def test_trust_iap_headers_toggle_and_fail_closed_behavior(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    import google.cloud.bigquery as bigquery_mod
     import memory_store
     import streamlit as st
 
@@ -936,6 +937,7 @@ def test_trust_iap_headers_toggle_and_fail_closed_behavior(
 
     monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(pkg_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(bigquery_mod, "Client", lambda **kwargs: MagicMock())
     monkeypatch.setenv("ACTOR_ROLE_MAP", json.dumps({"lead@example.com": "liveops_lead"}))
 
     spoofed_headers = {"X-Goog-Authenticated-User-Email": "accounts.google.com:lead@example.com"}
