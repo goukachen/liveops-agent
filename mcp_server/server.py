@@ -7,7 +7,6 @@ import inspect
 import itertools
 import json
 import os
-import re
 import sys
 import threading
 import time
@@ -166,16 +165,30 @@ class BearerTokenAuthMiddleware:
             return
 
         auth_header = ""
+        decode_failed = False
         for raw_key, raw_val in scope.get("headers") or ():
-            if raw_key.lower() == b"authorization":
-                auth_header = raw_val.decode("latin-1").strip()
+            if isinstance(raw_key, bytes) and raw_key.lower() == b"authorization":
+                try:
+                    auth_header = raw_val.decode("utf-8").strip()
+                except (UnicodeDecodeError, AttributeError):
+                    decode_failed = True
                 break
 
         provided_token = ""
-        if len(auth_header) >= 7 and auth_header[:7].lower() == "bearer ":
+        if not decode_failed and len(auth_header) >= 7 and auth_header[:7].lower() == "bearer ":
             provided_token = auth_header[7:].strip()
 
-        if not provided_token or not hmac.compare_digest(provided_token, expected):
+        is_valid = False
+        if not decode_failed and provided_token:
+            try:
+                is_valid = hmac.compare_digest(
+                    provided_token.encode("utf-8"),
+                    expected.encode("utf-8"),
+                )
+            except (UnicodeEncodeError, TypeError, ValueError):
+                is_valid = False
+
+        if not is_valid:
             body = json.dumps(
                 {
                     "error": "unauthorized",
@@ -220,7 +233,6 @@ _READONLY_MARKET_ANNOTATIONS = ToolAnnotations(
     idempotentHint=True,
     openWorldHint=True,
 )
-_KB_SECTION_SPLIT_RE = re.compile(r"(?=^--- \[(?:Benchmark|Internal) Doc: )", re.MULTILINE)
 _SESSION_ID_LOCK = threading.Lock()
 _SESSION_COUNTER = itertools.count(1)
 _SESSION_ID_MAP: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
@@ -416,29 +428,16 @@ class LiveOpsMcpRuntime:
                 return toolkit
 
             bq_proxy = self._get_bq_client()
-            if self.project_root is None:
-                toolkit = LiveOpsToolkit(
-                    bq_client=bq_proxy,
-                    project_id=self.project_id,
-                    bq_location=self.bq_location,
-                    budget=budget,
-                    memory_store=self.memory_store,
-                    actor_id=self.actor_id,
-                    game_id=self.game_id,
-                )
-            else:
-                toolkit = LiveOpsToolkit(
-                    bq_client=bq_proxy,
-                    project_id=self.project_id,
-                    bq_location=self.bq_location,
-                    budget=budget,
-                    memory_store=self.memory_store,
-                    actor_id=self.actor_id,
-                    game_id=_tenant_config.DEFAULT_GAME_ID,
-                )
-                toolkit.tenant_config = self.tenant_config
-                toolkit.game_id = self.game_id
-                toolkit._requested_game_id = self.game_id
+            toolkit = LiveOpsToolkit(
+                bq_client=bq_proxy,
+                project_id=self.project_id,
+                bq_location=self.bq_location,
+                budget=budget,
+                memory_store=self.memory_store,
+                actor_id=self.actor_id,
+                game_id=self.game_id,
+                project_root=self.project_root,
+            )
 
             self._evict_lru_if_needed_locked(resolved)
             self._session_toolkits[resolved] = toolkit
@@ -549,20 +548,38 @@ class LiveOpsMcpRuntime:
     # Controlled Read-Only Tool Implementations
     # ------------------------------------------------------------------
 
-    def get_dbt_schema(self, *, session_id: str = DEFAULT_SESSION_ID) -> str:
-        """Return governed analytics_marts schema.yml metadata with PII masking."""
+    def get_dbt_schema(
+        self,
+        table_names: list[str] | None = None,
+        *,
+        session_id: str = DEFAULT_SESSION_ID,
+    ) -> str:
+        """Return compact marts table catalog or full YAML definitions for selected tables."""
         started = time.monotonic()
         tool_name = "get_dbt_schema"
         try:
             if self.project_root is not None:
                 raw_schema = self._load_schema_text()
+                if table_names is None:
+                    selected_schema = _text_to_sql_demo.load_dbt_schema_catalog(
+                        schema_text=raw_schema
+                    )
+                else:
+                    selected_schema = _text_to_sql_demo.load_dbt_schema_for_tables(
+                        table_names,
+                        schema_text=raw_schema,
+                    )
             else:
-                raw_schema = self._get_toolkit(session_id).get_dbt_schema()
+                selected_schema = self._get_toolkit(session_id)._get_dbt_schema_raw(
+                    table_names=table_names
+                )
+            detail = f"tables={len(table_names)}" if table_names else "catalog"
             return self._finalize_result(
                 tool_name=tool_name,
                 session_id=session_id,
-                raw_text=raw_schema,
+                raw_text=selected_schema,
                 started_at=started,
+                detail=detail,
             )
         except Exception as exc:
             return self._handle_unexpected_error(
@@ -841,50 +858,10 @@ class LiveOpsMcpRuntime:
         started = time.monotonic()
         tool_name = "search_internal_knowledge"
         try:
-            kb_text = _text_to_sql_demo.load_knowledge_base(
-                game_id=self.game_id,
-                project_root=self.project_root,
-            )
             clean_query = str(query or "").strip()
-
-            kb_section = ""
-            if kb_text:
-                if not clean_query:
-                    kb_section = kb_text
-                else:
-                    sections = [
-                        sec.strip() for sec in _KB_SECTION_SPLIT_RE.split(kb_text) if sec.strip()
-                    ]
-                    terms = [t.lower() for t in re.split(r"[\s,、。/]+", clean_query) if t.strip()]
-                    scored: list[tuple[int, str]] = []
-                    for sec in sections:
-                        sec_lower = sec.lower()
-                        score = sum(sec_lower.count(term) for term in terms)
-                        if clean_query.lower() in sec_lower:
-                            score += 5
-                        if score > 0:
-                            scored.append((score, sec))
-                    if scored:
-                        scored.sort(key=lambda item: item[0], reverse=True)
-                        kb_section = "\n\n".join(sec for _, sec in scored)
-                    else:
-                        kb_section = kb_text
-
-            memory_section = ""
-            if self.memory_store is not None:
-                memory_section = (
-                    self.memory_store.search_memories(self.actor_id, query=clean_query) or ""
-                ).strip()
-
-            if kb_section and memory_section:
-                combined = f"{kb_section}\n\n### Durable Workspace Memories\n{memory_section}"
-            elif memory_section:
-                combined = f"### Durable Workspace Memories\n{memory_section}"
-            elif kb_section:
-                combined = kb_section
-            else:
-                combined = "Internal knowledge base is empty."
-
+            combined = self._get_toolkit(session_id)._search_internal_knowledge_raw(
+                query=clean_query
+            )
             return self._finalize_result(
                 tool_name=tool_name,
                 session_id=session_id,
@@ -1098,15 +1075,21 @@ def create_mcp_server(
     @mcp.tool(
         name="get_dbt_schema",
         description=(
-            "Return the governed dbt analytics_marts schema.yml metadata (tables, "
-            "columns, JST definitions, and business rules). Call this before writing "
-            "any BigQuery SQL unless you already retrieved it."
+            "Return the governed dbt analytics_marts schema metadata. Call with no arguments "
+            "(or empty list) first to view a compact table catalog, then pass `table_names` "
+            "(max 8) to inspect full column definitions, data types, and accepted_values."
         ),
         annotations=_READONLY_LOCAL_ANNOTATIONS,
         structured_output=False,
     )
-    def get_dbt_schema(ctx: Context | None = None) -> str:
-        return active_runtime.get_dbt_schema(session_id=extract_session_id(ctx))
+    def get_dbt_schema(
+        table_names: list[str] | None = None,
+        ctx: Context | None = None,
+    ) -> str:
+        return active_runtime.get_dbt_schema(
+            table_names=table_names,
+            session_id=extract_session_id(ctx),
+        )
 
     @mcp.tool(
         name="get_semantic_metrics",

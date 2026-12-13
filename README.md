@@ -409,7 +409,8 @@ To prevent corrupted records and metric drift from propagating into BI and AI wo
 
 [`react_liveops_agent.py`](ai_demo/react_liveops_agent.py)（[`app.py`](ai_demo/app.py) のデフォルトモード）は、**6 つの受控ツール**（`get_dbt_schema`, `get_semantic_metrics`, `execute_readonly_bigquery`, `search_internal_knowledge`, `get_jp_appstore_ranking`, `check_platform_health`）と厳格なサーキットブレーカーを備えています：
 - **`SecurityViolationError` 即時ハード遮断**: `DROP`・対象外データセット・クロスプロジェクト参照・`SELECT *` を検知した瞬間に LLM へ再注入せず即停止。
-- **予算・回数・時間の上限**: 1 リクエスト **100 MB** 累計課金上限（残余 **10 MB** 未満で SQL 拒否）、SQL 実行最大 **3 回**・エラー修復最大 **2 回**、総ステップ **5 回**・総経過時間 **45 秒**（**35 秒**到達で新規ツール呼び出し停止）。
+- **予算・回数・時間・Token 上限**: 1 リクエスト **100 MB** 累計課金上限（残余 **10 MB** 未満で SQL 拒否）、SQL 実行最大 **3 回**・エラー修復最大 **2 回**、総ステップ **5 回**・総経過時間 **45 秒**（**35 秒**到達で新規ツール呼び出し停止）、累計入力 Token 上限 **80,000**（`AGENT_MAX_INPUT_TOKENS` で調整可）。
+- **コンテキスト最適化 & 決定論的メトリクスルート**: `get_dbt_schema` は引数なし時にコンパクトなテーブルカタログ（`table_names` 指定時のみ最大 8 テーブルの詳細列を返却）、`search_internal_knowledge` は未一致時にタイトル一覧のみ返却（一致時は Top 3・4,000 文字上限）、さらに単一メトリクス質問には `ENABLE_DETERMINISTIC_ROUTING`（デフォルト `true`）で正規 SQL テンプレートをプロンプト注入して不要な往復を削減（UI 認証ヘッダーの信頼制御は `TRUST_IAP_HEADERS` を参照）。
 ### 6.4 独立受控 MCP Server 層と `TOOL_BACKEND=local|mcp` / Controlled MCP Server Layer
 
 **[JA / EN]**  

@@ -12,10 +12,12 @@ import re
 import sys
 import time
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
 from google import genai
 from google.cloud import bigquery
 from openai import OpenAI
@@ -63,6 +65,9 @@ _APPSTORE_RANKING_CACHE: dict[int, tuple[float, str]] = {}
 MARTS_SCHEMA_PATH = (
     Path(__file__).resolve().parent.parent / "dbt_project" / "models" / "marts" / "schema.yml"
 )
+MAX_SCHEMA_TABLE_NAMES = 8
+_CATALOG_DESCRIPTION_MAX_CHARS = 240
+_TIME_COLUMN_DATA_TYPES = frozenset({"date", "datetime", "timestamp", "time"})
 
 FORBIDDEN_SQL_KEYWORDS = (
     "INSERT",
@@ -124,6 +129,233 @@ def load_marts_metadata() -> str:
 
 
 load_dbt_metadata = load_marts_metadata
+
+
+def _parse_marts_schema_entries(
+    schema_text: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Parse marts schema.yml into raw dict plus ordered table metadata records."""
+    raw_yaml = schema_text if schema_text is not None else load_marts_metadata()
+    parsed = yaml.safe_load(raw_yaml)
+    if not isinstance(parsed, dict):
+        raise ValueError("Invalid marts schema.yml: expected a top-level mapping.")
+
+    entries: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    for model in parsed.get("models") or ():
+        if not isinstance(model, dict):
+            continue
+        name = str(model.get("name") or "").strip()
+        if not name or name in seen_names:
+            continue
+        seen_names.add(name)
+        entries.append(
+            {
+                "name": name,
+                "kind": "model",
+                "source_name": "",
+                "source_schema": "",
+                "raw": model,
+            }
+        )
+
+    for source in parsed.get("sources") or ():
+        if not isinstance(source, dict):
+            continue
+        source_name = str(source.get("name") or "").strip()
+        source_schema = str(source.get("schema") or "").strip()
+        for table in source.get("tables") or ():
+            if not isinstance(table, dict):
+                continue
+            name = str(table.get("name") or "").strip()
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            entries.append(
+                {
+                    "name": name,
+                    "kind": "source",
+                    "source_name": source_name,
+                    "source_schema": source_schema,
+                    "raw": table,
+                }
+            )
+
+    return parsed, entries
+
+
+def _column_has_unique_test(column: dict[str, Any]) -> bool:
+    """Return True if a schema.yml column configures a `unique` test."""
+    for tests_key in ("tests", "data_tests"):
+        for test_item in column.get(tests_key) or ():
+            if isinstance(test_item, str) and test_item.strip() == "unique":
+                return True
+            if isinstance(test_item, dict) and "unique" in test_item:
+                return True
+    return False
+
+
+def _extract_primary_keys(columns: Sequence[Any]) -> list[str]:
+    """Extract primary key column names marked with a `unique` dbt test."""
+    pks: list[str] = []
+    for col in columns:
+        if not isinstance(col, dict):
+            continue
+        col_name = str(col.get("name") or "").strip()
+        if col_name and _column_has_unique_test(col):
+            pks.append(col_name)
+    return pks
+
+
+def _extract_time_columns(columns: Sequence[Any]) -> list[str]:
+    """Extract JST timestamp/date columns from schema.yml column metadata."""
+    time_cols: list[str] = []
+    for col in columns:
+        if not isinstance(col, dict):
+            continue
+        col_name = str(col.get("name") or "").strip()
+        if not col_name:
+            continue
+        data_type = str(col.get("data_type") or "").strip().lower()
+        has_time_name = col_name.endswith(("_at_jst", "_date_jst")) or col_name == "date_day"
+        if has_time_name or data_type in _TIME_COLUMN_DATA_TYPES or bool(col.get("granularity")):
+            time_cols.append(col_name)
+    return time_cols
+
+
+def _truncate_text_snippet(text: str, max_chars: int) -> str:
+    """Truncate text cleanly to at most max_chars characters."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+def _truncate_catalog_description(
+    description: str,
+    max_chars: int = _CATALOG_DESCRIPTION_MAX_CHARS,
+) -> str:
+    """Normalize whitespace and keep compact bilingual [JA]/[EN] summary within max_chars."""
+    cleaned = re.sub(r"\s+", " ", str(description or "")).strip()
+    if not cleaned:
+        return "-"
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    en_idx = cleaned.find("[EN]")
+    ja_idx = cleaned.find("[JA]")
+    if ja_idx != -1 and en_idx > ja_idx:
+        ja_part = cleaned[ja_idx:en_idx].strip()
+        en_part = cleaned[en_idx:].strip()
+        half_budget = max(24, (max_chars - 1) // 2)
+        ja_short = _truncate_text_snippet(ja_part, half_budget)
+        en_short = _truncate_text_snippet(en_part, max_chars - len(ja_short) - 1)
+        return f"{ja_short} {en_short}"
+
+    return _truncate_text_snippet(cleaned, max_chars)
+
+
+def validate_schema_table_names(table_names: Any) -> list[str]:
+    """Validate optional schema table_names list (max 8, valid identifiers, deduplicated)."""
+    if table_names is None:
+        return []
+    if isinstance(table_names, (str, bytes, bytearray)) or not isinstance(table_names, Sequence):
+        raise ValueError("table_names must be a list of table name strings.")
+    if len(table_names) > MAX_SCHEMA_TABLE_NAMES:
+        raise ValueError(
+            f"Too many table_names requested ({len(table_names)} > max {MAX_SCHEMA_TABLE_NAMES})."
+        )
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw_name in table_names:
+        if not isinstance(raw_name, str):
+            raise ValueError(f"Invalid table name type {type(raw_name).__name__}: expected string.")
+        cleaned = raw_name.strip()
+        if not cleaned or not _VALID_IDENT_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid table identifier {raw_name!r}: must match {_VALID_IDENT_RE.pattern}."
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            deduped.append(cleaned)
+    return deduped
+
+
+def load_dbt_schema_catalog(schema_text: str | None = None) -> str:
+    """Return a compact table-level catalog of marts models/sources with PK and time columns."""
+    _, entries = _parse_marts_schema_entries(schema_text=schema_text)
+    lines = [
+        f"### dbt `{ALLOWED_DATASET}` Table Catalog ({len(entries)} tables)",
+        (
+            f"Pass `table_names=[...]` (max {MAX_SCHEMA_TABLE_NAMES}) to `get_dbt_schema` "
+            "to retrieve full column definitions, data types, and accepted_values."
+        ),
+        "",
+    ]
+    for entry in entries:
+        raw = entry["raw"]
+        columns = raw.get("columns") or ()
+        pk_cols = _extract_primary_keys(columns)
+        time_cols = _extract_time_columns(columns)
+        pk_text = ", ".join(pk_cols) if pk_cols else "-"
+        time_text = ", ".join(time_cols) if time_cols else "-"
+        desc_text = _truncate_catalog_description(str(raw.get("description") or ""))
+        kind_tag = "model" if entry["kind"] == "model" else f"source:{entry['source_name']}"
+        lines.append(
+            f"- `{entry['name']}` ({kind_tag}) | pk: `{pk_text}` | "
+            f"time: `{time_text}` | {desc_text}"
+        )
+    return "\n".join(lines)
+
+
+def load_dbt_schema_for_tables(
+    table_names: Sequence[str] | None,
+    schema_text: str | None = None,
+) -> str:
+    """Return full YAML column definitions for selected marts tables, or catalog if empty."""
+    cleaned_names = validate_schema_table_names(table_names)
+    if not cleaned_names:
+        return load_dbt_schema_catalog(schema_text=schema_text)
+
+    parsed, entries = _parse_marts_schema_entries(schema_text=schema_text)
+    by_name = {entry["name"]: entry for entry in entries}
+    available_tables = [entry["name"] for entry in entries]
+
+    matched_models: list[dict[str, Any]] = []
+    matched_sources_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    unknown_tables: list[str] = []
+
+    for name in cleaned_names:
+        entry = by_name.get(name)
+        if entry is None:
+            unknown_tables.append(name)
+            continue
+        if entry["kind"] == "model":
+            matched_models.append(entry["raw"])
+        else:
+            src_key = (entry["source_name"], entry["source_schema"])
+            matched_sources_by_key.setdefault(src_key, []).append(entry["raw"])
+
+    payload: dict[str, Any] = {"version": parsed.get("version", 2)}
+    if matched_models:
+        payload["models"] = matched_models
+    if matched_sources_by_key:
+        payload["sources"] = [
+            {
+                "name": src_name,
+                **({"schema": src_schema} if src_schema else {}),
+                "tables": tables,
+            }
+            for (src_name, src_schema), tables in matched_sources_by_key.items()
+        ]
+    if unknown_tables:
+        payload["unknown_tables"] = unknown_tables
+        payload["available_tables"] = available_tables
+
+    return yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).strip()
 
 
 def extract_sql(raw_text: str) -> str:

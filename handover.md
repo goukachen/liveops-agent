@@ -11,7 +11,7 @@
 
 ## 当前项目基线快照
 
-- **主干最新基线**：`main` @ `3cddf96`（已合入 P0~P4 全部阶段及文档收官；当前在 `fix/p0-resilience-security-hardening` 分支推进生产就绪度加固 Phase 1）
+- **主干最新基线**：`main` @ `dfdf9eb`（已合入 P0~P4 全部阶段及 PR #29 生产就绪度加固 Phase 1；当前在 `feat/p1-context-trimming-and-routing` 分支推进 Phase 2）
 - **生产 GCP 项目**：`<CHRONO_QUEST_PROD_GCP_PROJECT_ID>`（`asia-northeast1`，首款租户 `chrono_quest` 已上线且每日巡检 + Discord 告警 + HITL KB PR 闭环实测跑通，运行时通过 `GCP_PROJECT_ID` / GitHub Environment Secret 注入；第二款演练游戏 `aether_chronicle` 当前处于 `enabled: false` 离线演练状态，尚未创建真实独立 GCP 项目）
 
 ## 阶段产物清单与验证状态
@@ -31,11 +31,17 @@
   - 新增 `ai_demo/observability.py`（线程安全、按 `game_id` 隔离的脱敏 JSONL 遥测存储，兼容本地 `local_ai_workspace/` 与 GCS `ai_workspace`，提供 24h 聚合指标）；在 `ai_demo/react_liveops_agent.py` 无副作用接入遥测与 `SecurityViolationError` 拦截计数；在 `ai_demo/app.py` 侧边栏显示激活租户与 `Tool Backend: local|mcp`，并在主页面新增「FinOps 与可观测性」折叠面板（预算进度条、24h 健康度指标与最近一次工具 Trace 摘要）；新增 `tests/test_observability.py`（含 32 并发写入与 Streamlit `AppTest`），全量离线 `pytest` 达 **388 passed**。
 - `[已验证]` **P4 PR-4D 生产托管 Runbook 与 P4 文档收尾（`docs/p4-production-runbook-and-showcase`）**：
   - 新增 [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md)（Terraform `enable_cloud_run = true`、Secret Manager 密钥写入、OIDC 部署流、`gcloud run services proxy` IAM 隧道访问与多渠道告警接入 Runbook）；同步更新 [`AGENTS.md`](AGENTS.md)、[`README.md`](README.md) 与 [`handover.md`](handover.md)，并通过 `scripts/pre_review_check.py`、`evals/run_eval.py --mode offline` 与 `pre-commit run --all-files`。
-- `[已编写未验证]` **Phase 1 P0 稳定性、鉴权与安全底座加固（`fix/p0-resilience-security-hardening`）**：
+- `[已验证]` **Phase 1 P0 稳定性、鉴权与安全底座加固（PR #29 `fix/p0-resilience-security-hardening`，已合入 `main` @ `dfdf9eb`）**：
   - SQL 校验错误分级拆分（`SqlSecurityError` 立即触发 `SecurityViolationError` 熔断，`SqlValidationError` 允许模型自愈重试最多 2 次）与 `LiveOpsToolkit.dispatch()` 统一脱敏异常兜底；
   - 全链路 `AgentBudget.deadline_seconds`（45s）硬超时与 BigQuery `job_timeout_ms` / `result(timeout=...)`、确定性日文超时降级摘要、`<untrusted_tool_data>` 间接 Prompt 注入隔离与闭合标签中和、跨境 Fallback 开关（`allow_external_llm_fallback` + `ALLOW_EXTERNAL_LLM_FALLBACK`）；
   - `McpToolAdapter` Cloud Run OIDC ID Token / `MCP_AUTH_TOKEN` Bearer 鉴权与 `read_timeout_seconds` 剩余预算封顶；`mcp_server` LRU+TTL 会话淘汰、进程级 1 小时全局字节上限、BigQuery 超时与可选 HTTP Bearer 鉴权中间件；
-  - `mask_pii_data` 新增 Luhn 校验支付卡号（PAN -> `[MASKED_CARD]`）掩码；Streamlit UI `_resolve_authenticated_actor()`（IAP `X-Goog-Authenticated-User-Email` + `ACTOR_ROLE_MAP` + `REQUIRE_AUTH_HEADER`）及 Terraform 原生 Cloud Run IAP 可选资源（`enable_iap = false` 默认关闭）。已完成全量离线单元测试、离线 Eval 与 `terraform validate`，真实 GCP Cloud Run / IAP / BigQuery 在线行为待部署后实测。
+  - `mask_pii_data` 新增 Luhn 校验支付卡号（PAN -> `[MASKED_CARD]`）掩码；Streamlit UI `_resolve_authenticated_actor()`（IAP `X-Goog-Authenticated-User-Email` + `ACTOR_ROLE_MAP` + `REQUIRE_AUTH_HEADER`）及 Terraform 原生 Cloud Run IAP 可选资源（`enable_iap = false` 默认关闭）。
+- `[已编写未验证]` **Phase 2 P1 成本、延迟、上下文瘦身与 Phase 1 遗留加固（`feat/p1-context-trimming-and-routing`）**：
+  - **`get_dbt_schema` 按表裁剪**：`LiveOpsToolkit`、`TOOL_DEFINITIONS` 与 `mcp_server` 均新增可选 `table_names`（上限 8，过 `_VALID_IDENT_RE` 校验），空参数返回 <25% 体积的精简表目录（表名 + 双语描述 + 主键 + JST 时间列），传入表名仅返回目标表完整列定义与 `unknown_tables`/`available_tables`；
+  - **`search_internal_knowledge` 禁止全文倾倒**：空查询或 0 命中时仅返回可用文档标题列表与提示，命中时返回 Top-3 段并设单段/记忆 4000 字符上限，MCP 服务端与本地共用同一核心逻辑；
+  - **LLM SDK 客户端复用与 Token 预算保护**：`_step_gemini` / `_step_deepseek` 模块级线程安全缓存（按 key/base_url 键控并支持 `_reset_llm_client_cache()`）配合每请求 timeout 覆盖；`AgentBudget` 新增 `input_tokens_used` / `output_tokens_used` / `max_input_tokens`（默认 `80_000`，`AGENT_MAX_INPUT_TOKENS` 可调），超限停止工具循环并进入最终合成；
+  - **确定性语义指标轻量路由**：新增 `_try_route_deterministic_metric()`（受 `ENABLE_DETERMINISTIC_ROUTING` 控制），对无多跳关键词/无附件的单一指标查询注入 `### Deterministic Metric Route` 并将 `max_steps` 收紧至 `min(max_steps, 3)`，同时保留全部 `validate_read_only_sql` 与安全护栏；
+  - **Phase 1 遗留小修**：`BearerTokenAuthMiddleware` 使用 UTF-8 bytes 执行 `hmac.compare_digest` 防止非 ASCII 头 500；`ai_demo/app.py` 与 Terraform `enable_iap` 新增 `TRUST_IAP_HEADERS` 开关防止非 IAP 反代伪造身份头。已完成全量离线单元测试、离线 Eval 与 Terraform 静态校验；真实在线 LLM Token/Cloud Run IAP 行为待部署实测。
 - `[已编写未验证]` **真实云端开启 `enable_cloud_run = true` / `enable_iap = true` 执行 `terraform apply` 与 `deploy_cloud_run.yml`、以及 `aether_chronicle` 真实云端 GCP 项目上线**：
   - Cloud Run v2 模块与 OIDC 部署流已完成全部离线 `terraform validate`、Checkov 双态扫描与单元测试，默认 `enable_cloud_run = false` 保证零破坏性，待按需在真实 `chrono_quest` GCP 项目中开启验证；`aether_chronicle` 同理维持 `enabled: false` 离线演练状态，待具备第二套真实 GCP 项目时按 [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md) 激活。
 
@@ -43,17 +49,16 @@
 
 ## Next Step（下次开局直接执行）
 
-1. 完成当前 Phase 1 分支 `fix/p0-resilience-security-hardening` 的 `@reviewer` 审阅与合入后，刷新本地 `main` 并切出 **Phase 2**（P1 成本、延迟与上下文瘦身）功能分支：
+1. 完成当前 Phase 2 分支 `feat/p1-context-trimming-and-routing` 的 `@reviewer` 审阅与合入后，刷新本地 `main` 并切出 **Phase 3**（P2 可观测性与评测闭环）功能分支：
    ```powershell
    git checkout main
    git pull --ff-only origin main
-   git checkout -b feat/p1-context-trimming-and-routing
+   git checkout -b feat/p2-token-telemetry-and-eval-grounding
    ```
-2. 按实施计划推进 **Phase 2（P1 性能优化）**（目标文件：`ai_demo/text_to_sql_demo.py`、`ai_demo/react_liveops_agent.py`、`mcp_server/server.py`、`tests/test_p1_context_and_routing.py`）：
-   - `get_dbt_schema` 按 `table_names` 裁剪（空参数返回表级目录摘要，指定表名仅返回目标表完整列定义）；
-   - `search_internal_knowledge` 在 0 命中时禁止全文倾倒，改为返回可用文档标题目录提示；
-   - 复用 `genai.Client` 与 `OpenAI` 实例避免每步重复 TLS 握手，并在 `AgentBudget` 落地 Token 上限保护；
-   - 实现纯 Python 确定性语义指标轻量路由器 `_try_route_deterministic_metric`。
+2. 按实施计划推进 **Phase 3（P2 可观测性与评测门禁闭环）**（目标文件：`ai_demo/observability.py`、`ai_demo/react_liveops_agent.py`、`ai_demo/app.py`、`evals/run_eval.py`、`evals/datasets/liveops_eval_cases.yaml`、`tests/test_p2_telemetry_and_eval.py`）：
+   - 扩展 `AgentRunTelemetry`（`trace_id`、`input_tokens`、`output_tokens`、`llm_steps`、`failure_category`），保持历史 JSONL 100% 向后兼容；
+   - 在 Streamlit FinOps 面板新增 Total Input/Output Tokens、Estimated LLM Cost (USD) 与答案底部 `trace_id` 展示；
+   - 在 `evals/run_eval.py` 落地 Numeric Grounding Scorer 与 `--tier smoke` 选项，并补充 SQL 自愈、BigQuery 超时降级、间接 Prompt 注入隔离 3 类黄金评测用例。
 3. （按需，在真实 `chrono_quest` GCP 项目中启用日本区 Cloud Run + 原生 IAP 托管）按 [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md) 在 `infra/terraform/games/chrono_quest/terraform.tfvars` 开启 `enable_cloud_run = true`、`enable_iap = true` 后执行 `terraform apply` 与 `.github/workflows/deploy_cloud_run.yml`。
 4. （按需，在具备 `chrono_quest` 真实 GCP ADC 凭证时）刷新 `chrono_quest` 生产数仓并同步最新 `prod/manifest.json` 至 GCS `dbt_artifacts` 桶（供 Slim CI `--defer` 使用）：
    ```powershell

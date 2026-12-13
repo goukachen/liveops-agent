@@ -39,7 +39,20 @@ SECURITY_VIOLATION_PREFIX = "[SECURITY_VIOLATION]"
 MAX_TOTAL_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cumulative cap per request
 DEFAULT_REQUEST_DEADLINE_SECONDS = 45.0
 DEFAULT_READ_TIMEOUT_SECONDS = 30.0
+DEFAULT_MAX_INPUT_TOKENS = 80_000
 _PORTAL_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+
+
+def resolve_max_input_tokens() -> int:
+    """Resolve max cumulative input token budget from AGENT_MAX_INPUT_TOKENS or 80,000."""
+    raw = os.environ.get("AGENT_MAX_INPUT_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_MAX_INPUT_TOKENS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_INPUT_TOKENS
+    return parsed if parsed >= 1 else DEFAULT_MAX_INPUT_TOKENS
 
 
 class SecurityViolationError(Exception):
@@ -55,6 +68,9 @@ class AgentBudget:
     sql_queries_executed: int = 0
     sql_error_count: int = 0
     deadline_seconds: float = DEFAULT_REQUEST_DEADLINE_SECONDS
+    input_tokens_used: int = 0
+    output_tokens_used: int = 0
+    max_input_tokens: int = field(default_factory=resolve_max_input_tokens)
 
     @property
     def elapsed_seconds(self) -> float:

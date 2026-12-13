@@ -362,6 +362,7 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     assert "google_secret_manager_secret_iam_member.ai_agent_deepseek_secret_accessor" in ui_block
     assert "iap_enabled         = var.enable_iap" in ui_block
     assert 'name  = "REQUIRE_AUTH_HEADER"' in ui_block
+    assert 'name  = "TRUST_IAP_HEADERS"' in ui_block
     assert 'value = "true"' in ui_block
 
     iap_api_block = _extract_hcl_block(
