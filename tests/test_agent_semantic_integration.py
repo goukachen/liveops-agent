@@ -548,6 +548,7 @@ def test_streamlit_app_semantic_panel_presets_tenant_switching_and_dockerfile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify UI presets, zero Chrono Quest hardcoding, Dockerfile COPY, and AppTest rendering."""
+    import google.cloud.bigquery as bigquery_mod
     import memory_store
     import streamlit as st
     from streamlit.testing.v1 import AppTest
@@ -582,6 +583,7 @@ def test_streamlit_app_semantic_panel_presets_tenant_switching_and_dockerfile(
     monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
     monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
     monkeypatch.setattr(pkg_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+    monkeypatch.setattr(bigquery_mod, "Client", lambda **kwargs: MagicMock())
 
     st.cache_data.clear()
     st.cache_resource.clear()
@@ -602,13 +604,20 @@ def test_streamlit_app_semantic_panel_presets_tenant_switching_and_dockerfile(
         assert "RAID_99" in sidebar_text
         assert "Chrono Quest" not in sidebar_text
 
-        # All 8 governed semantic metrics appear in the sidebar Semantic Metrics dictionary
+        # All 8 governed semantic metrics appear in the 運用・FinOps view
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        assert not at.error
+
         catalog = semantic_layer.load_semantic_catalog()
-        sidebar_code = "\n".join(el.value for el in at.sidebar.code)
+        main_text = "\n".join(
+            [*(el.value for el in at.main.caption), *(el.value for el in at.main.markdown)]
+        )
+        main_code = "\n".join(el.value for el in at.main.code)
         for metric in catalog.metrics:
-            assert metric.name in sidebar_text
-            assert metric.source_model in sidebar_text
-            assert metric.canonical_sql in sidebar_code
+            assert metric.name in main_text
+            assert metric.source_model in main_text
+            assert metric.canonical_sql in main_code
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()

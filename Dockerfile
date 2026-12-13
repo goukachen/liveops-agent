@@ -13,6 +13,7 @@ RUN uv sync --frozen --only-group agent --no-install-project --no-dev
 ENV PATH="/app/.venv/bin:$PATH"
 
 COPY games/ ./games/
+COPY .streamlit/ ./.streamlit/
 COPY ai_demo/ ./ai_demo/
 COPY mcp_server/ ./mcp_server/
 COPY dbt_project/models/marts/*.yml ./dbt_project/models/marts/

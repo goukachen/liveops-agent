@@ -566,9 +566,13 @@ def test_app_fast_mode_error_telemetry_and_ui_tokens_cost_trace_display(
     monkeypatch.setattr(react_liveops_agent, "run_react_agent", _fake_react)
     monkeypatch.setattr(plain_react_liveops_agent, "run_react_agent", _fake_react)
 
+    st.cache_data.clear()
     st.cache_resource.clear()
     try:
         at = AppTest.from_file(str(Path(app.__file__)), default_timeout=10).run()
+        assert not at.exception
+
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
         assert not at.exception
         metric_map = {m.label: m.value for m in at.metric}
         assert metric_map["24h Input / Output Tokens"] == "10,000 / 2,000"
@@ -576,7 +580,12 @@ def test_app_fast_mode_error_telemetry_and_ui_tokens_cost_trace_display(
         assert metric_map["24h 推定 LLM コスト (USD)"] == f"${expected_seed_cost:.6f}"
         assert any("seedtrace123" in c.value for c in at.caption)
 
+        at.segmented_control(key="active_view").set_value(app.VIEW_COPILOT).run()
         at.chat_input(key="chat_input").set_value("最新DAUは？").run()
+        assert not at.exception
+        assert any("Trace ID: `runtrace9988`" in c.value for c in at.caption)
+
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
         assert not at.exception
         updated_map = {m.label: m.value for m in at.metric}
         assert updated_map["24h Input / Output Tokens"] == "15,000 / 3,000"
@@ -586,8 +595,8 @@ def test_app_fast_mode_error_telemetry_and_ui_tokens_cost_trace_display(
             6,
         )
         assert updated_map["24h 推定 LLM コスト (USD)"] == f"${expected_total_cost:.6f}"
-        assert any("Trace ID: `runtrace9988`" in c.value for c in at.caption)
     finally:
+        st.cache_data.clear()
         st.cache_resource.clear()
 
 

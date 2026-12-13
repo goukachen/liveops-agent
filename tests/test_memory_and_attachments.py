@@ -986,8 +986,8 @@ def test_app_ui_strings_strictly_japanese_no_chinese_residuals() -> None:
         "Markdown エクスポート",
         "セマンティック指標辞書 (Semantic Metrics)",
         "FinOps・オブザーバビリティ (24h Health & Session Budget)",
-        "✨ この会話から有益な知見を抽出",
-        "🧠 長期メモリライブラリ (Memory Store)",
+        "この会話から有益な知見を抽出",
+        "長期メモリライブラリ (Memory Store)",
         "エージェント思考・ツール実行ログ",
     )
     for jp_label in expected_jp_ui:
