@@ -66,7 +66,7 @@ output "artifact_registry_url" {
 }
 
 output "mcp_server_url" {
-  description = "Service URI of the internal-only liveops-mcp-server Cloud Run v2 service when Cloud Run is enabled."
+  description = "Service URI of the IAM-authenticated liveops-mcp-server Cloud Run v2 service when Cloud Run is enabled."
   value       = length(google_cloud_run_v2_service.mcp_server) > 0 ? google_cloud_run_v2_service.mcp_server[0].uri : null
 }
 

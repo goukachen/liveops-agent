@@ -9,5 +9,6 @@ github_repository = "goukachen/liveops-agent"
 # enable_cloud_run        = true
 # cloud_run_min_instances = 0
 # cloud_run_max_instances = 2
+# mcp_server_ingress      = "INGRESS_TRAFFIC_ALL"  # Keeps strict ai-agent-reader OIDC IAM; use INGRESS_TRAFFIC_INTERNAL_ONLY only when agent_ui configures Direct VPC Egress + Private Google Access
 # enable_iap              = true
 # iap_access_members      = ["user:<OPERATOR_EMAIL>"]
