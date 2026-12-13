@@ -25,7 +25,19 @@ else:
 
 DEFAULT_MAX_TELEMETRY_ENTRIES = 500
 _BYTES_PER_MB = 1024 * 1024
+_TOKENS_PER_MILLION = 1_000_000.0
 _SAFE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+# Conservative USD reference rates per 1M tokens (input, output) for FinOps estimation only.
+_DEFAULT_LLM_PRICING_PER_1M: tuple[float, float] = (0.30, 2.50)
+_LLM_PRICING_RULES_PER_1M: tuple[tuple[tuple[str, ...], tuple[float, float]], ...] = (
+    (("deepseek-reasoner",), (0.55, 2.19)),
+    (("deepseek",), (0.27, 1.10)),
+    (("gemini", "pro"), (1.25, 10.00)),
+    (("gemini", "flash-lite"), (0.10, 0.40)),
+    (("gemini", "flash"), (0.30, 2.50)),
+    (("gemini",), (0.30, 2.50)),
+)
 
 
 def _validate_game_id(game_id: str) -> str:
@@ -45,7 +57,7 @@ def _mask_text(value: Any) -> str:
 
 
 def _coerce_non_negative_int(value: Any, *, field_name: str, strict: bool = False) -> int:
-    """Normalize an integer value to >= 0, rejecting invalid types when strict=True."""
+    """Normalize an integer value to >= 0, rejecting invalid types or negatives when strict=True."""
     if isinstance(value, bool):
         if strict:
             raise ValueError(f"Invalid integer for {field_name}: bool is not allowed.")
@@ -58,11 +70,15 @@ def _coerce_non_negative_int(value: Any, *, field_name: str, strict: bool = Fals
         if strict:
             raise ValueError(f"Invalid integer for {field_name}: {value!r}.") from exc
         return 0
-    return max(0, parsed)
+    if parsed < 0:
+        if strict:
+            raise ValueError(f"Negative integer for {field_name}: {parsed} is not allowed.")
+        return 0
+    return parsed
 
 
 def _coerce_non_negative_float(value: Any, *, field_name: str, strict: bool = False) -> float:
-    """Normalize a finite float value to >= 0.0, rejecting invalid values when strict=True."""
+    """Normalize a finite float value to >= 0.0, rejecting invalid/negative values when strict."""
     if isinstance(value, bool):
         if strict:
             raise ValueError(f"Invalid float for {field_name}: bool is not allowed.")
@@ -79,7 +95,30 @@ def _coerce_non_negative_float(value: Any, *, field_name: str, strict: bool = Fa
         if strict:
             raise ValueError(f"Non-finite float for {field_name}: {value!r}.")
         return 0.0
-    return max(0.0, parsed)
+    if parsed < 0.0:
+        if strict:
+            raise ValueError(f"Negative float for {field_name}: {parsed} is not allowed.")
+        return 0.0
+    return parsed
+
+
+def estimate_llm_cost_usd(
+    model_used: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> float:
+    """Estimate conservative FinOps USD cost from model family and token counts."""
+    normalized_model = str(model_used or "").strip().lower()
+    in_rate, out_rate = _DEFAULT_LLM_PRICING_PER_1M
+    for tokens, rates in _LLM_PRICING_RULES_PER_1M:
+        if all(tok in normalized_model for tok in tokens):
+            in_rate, out_rate = rates
+            break
+
+    safe_input = _coerce_non_negative_int(input_tokens, field_name="input_tokens")
+    safe_output = _coerce_non_negative_int(output_tokens, field_name="output_tokens")
+    cost_usd = (safe_input * in_rate + safe_output * out_rate) / _TOKENS_PER_MILLION
+    return round(cost_usd, 6)
 
 
 def _parse_bool(value: Any) -> bool:
@@ -125,6 +164,11 @@ class AgentRunTelemetry:
     elapsed_seconds: float
     security_violations: int = 0
     masked_pii_count: int = 0
+    trace_id: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    llm_steps: int = 0
+    failure_category: str = ""
 
     def to_sanitized_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dictionary with all string fields PII-masked and numeric >= 0."""
@@ -154,6 +198,20 @@ class AgentRunTelemetry:
                 self.masked_pii_count,
                 field_name="masked_pii_count",
             ),
+            "trace_id": _mask_text(self.trace_id),
+            "input_tokens": _coerce_non_negative_int(
+                self.input_tokens,
+                field_name="input_tokens",
+            ),
+            "output_tokens": _coerce_non_negative_int(
+                self.output_tokens,
+                field_name="output_tokens",
+            ),
+            "llm_steps": _coerce_non_negative_int(
+                self.llm_steps,
+                field_name="llm_steps",
+            ),
+            "failure_category": _mask_text(self.failure_category),
         }
 
     @classmethod
@@ -200,6 +258,23 @@ class AgentRunTelemetry:
                 field_name="masked_pii_count",
                 strict=True,
             ),
+            trace_id=_mask_text(data.get("trace_id") or ""),
+            input_tokens=_coerce_non_negative_int(
+                data.get("input_tokens", 0),
+                field_name="input_tokens",
+                strict=True,
+            ),
+            output_tokens=_coerce_non_negative_int(
+                data.get("output_tokens", 0),
+                field_name="output_tokens",
+                strict=True,
+            ),
+            llm_steps=_coerce_non_negative_int(
+                data.get("llm_steps", 0),
+                field_name="llm_steps",
+                strict=True,
+            ),
+            failure_category=_mask_text(data.get("failure_category") or ""),
         )
 
 
@@ -216,6 +291,9 @@ class ObservabilitySummary:
     total_tool_calls: int
     total_security_violations: int
     total_masked_pii_count: int
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    estimated_llm_cost_usd: float = 0.0
 
 
 class TelemetryStore:
@@ -339,7 +417,7 @@ class TelemetryStore:
 
 
 def summarize_telemetry(entries: Sequence[AgentRunTelemetry]) -> ObservabilitySummary:
-    """Aggregate run count, latency, billing MB, fallback rate, and security counts."""
+    """Aggregate run count, latency, billing MB, fallback rate, tokens, cost, and security."""
     if not entries:
         return ObservabilitySummary(
             total_runs=0,
@@ -351,6 +429,9 @@ def summarize_telemetry(entries: Sequence[AgentRunTelemetry]) -> ObservabilitySu
             total_tool_calls=0,
             total_security_violations=0,
             total_masked_pii_count=0,
+            total_input_tokens=0,
+            total_output_tokens=0,
+            estimated_llm_cost_usd=0.0,
         )
 
     total_runs = len(entries)
@@ -360,6 +441,9 @@ def summarize_telemetry(entries: Sequence[AgentRunTelemetry]) -> ObservabilitySu
     total_tool_calls = 0
     total_security_violations = 0
     total_masked_pii_count = 0
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_estimated_cost_usd = 0.0
 
     for entry in entries:
         total_elapsed += _coerce_non_negative_float(
@@ -384,6 +468,21 @@ def summarize_telemetry(entries: Sequence[AgentRunTelemetry]) -> ObservabilitySu
             entry.masked_pii_count,
             field_name="masked_pii_count",
         )
+        entry_in_tokens = _coerce_non_negative_int(
+            entry.input_tokens,
+            field_name="input_tokens",
+        )
+        entry_out_tokens = _coerce_non_negative_int(
+            entry.output_tokens,
+            field_name="output_tokens",
+        )
+        total_input_tokens += entry_in_tokens
+        total_output_tokens += entry_out_tokens
+        total_estimated_cost_usd += estimate_llm_cost_usd(
+            entry.model_used,
+            entry_in_tokens,
+            entry_out_tokens,
+        )
 
     return ObservabilitySummary(
         total_runs=total_runs,
@@ -395,7 +494,13 @@ def summarize_telemetry(entries: Sequence[AgentRunTelemetry]) -> ObservabilitySu
         total_tool_calls=total_tool_calls,
         total_security_violations=total_security_violations,
         total_masked_pii_count=total_masked_pii_count,
+        total_input_tokens=total_input_tokens,
+        total_output_tokens=total_output_tokens,
+        estimated_llm_cost_usd=round(total_estimated_cost_usd, 6),
     )
+
+
+summarize_runs = summarize_telemetry
 
 
 def build_telemetry_from_react_result(
@@ -448,6 +553,20 @@ def build_telemetry_from_react_result(
             masked_pii_count,
             field_name="masked_pii_count",
         ),
+        trace_id=_mask_text(result.get("trace_id") or ""),
+        input_tokens=_coerce_non_negative_int(
+            result.get("input_tokens", 0),
+            field_name="input_tokens",
+        ),
+        output_tokens=_coerce_non_negative_int(
+            result.get("output_tokens", 0),
+            field_name="output_tokens",
+        ),
+        llm_steps=_coerce_non_negative_int(
+            result.get("llm_steps", 0),
+            field_name="llm_steps",
+        ),
+        failure_category=_mask_text(result.get("failure_category") or ""),
     )
 
 
@@ -457,5 +576,7 @@ __all__ = [
     "ObservabilitySummary",
     "TelemetryStore",
     "build_telemetry_from_react_result",
+    "estimate_llm_cost_usd",
+    "summarize_runs",
     "summarize_telemetry",
 ]

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -392,6 +393,21 @@ def _get_latest_assistant_meta(current_session: Any) -> dict[str, Any] | None:
     return None
 
 
+def _extract_trace_id(meta: Mapping[str, Any] | None) -> str:
+    """Extract sanitized trace_id from assistant message metadata or nested telemetry."""
+    if not isinstance(meta, Mapping):
+        return ""
+    direct = str(meta.get("trace_id") or "").strip()
+    if direct:
+        return _observability._mask_text(direct)
+    nested = meta.get("telemetry")
+    if isinstance(nested, Mapping):
+        nested_id = str(nested.get("trace_id") or "").strip()
+        if nested_id:
+            return _observability._mask_text(nested_id)
+    return ""
+
+
 def _render_finops_observability_panel(
     telemetry_store: Any,
     tenant_cfg: _tenant_config.TenantConfig | None,
@@ -473,6 +489,28 @@ def _render_finops_observability_panel(
             border=True,
             height="stretch",
         )
+
+        col_tokens, col_cost = st.columns(2)
+        col_tokens.metric(
+            "24h Input / Output Tokens",
+            f"{summary.total_input_tokens:,} / {summary.total_output_tokens:,}",
+            help="過去24時間の累計入力 / 出力トークン数",
+            border=True,
+            height="stretch",
+        )
+        col_cost.metric(
+            "24h 推定 LLM コスト (USD)",
+            f"${summary.estimated_llm_cost_usd:.6f}",
+            help="モデル単価に基づく過去24時間の推定 LLM 利用コスト（参考値）",
+            border=True,
+            height="stretch",
+        )
+
+        latest_trace_id = _extract_trace_id(latest_meta)
+        if not latest_trace_id and recent_entries:
+            latest_trace_id = _observability._mask_text(recent_entries[0].trace_id)
+        if latest_trace_id:
+            st.caption(f"直近 Trace ID: `{latest_trace_id}`")
 
         if load_error:
             st.caption(f"テレメトリの読み込みを安全にスキップしました：{load_error}")
@@ -795,6 +833,18 @@ def _render_assistant_details(meta: dict[str, Any]) -> None:
                 )
             elif sql:
                 st.info("クエリは正常に実行されましたが、該当行は 0 件でした。")
+
+    trace_id = _extract_trace_id(meta)
+    if trace_id:
+        footer_parts = [f"Trace ID: `{trace_id}`"]
+        llm_steps_val = int(meta.get("llm_steps") or 0)
+        in_tokens_val = int(meta.get("input_tokens") or 0)
+        out_tokens_val = int(meta.get("output_tokens") or 0)
+        if llm_steps_val > 0:
+            footer_parts.append(f"LLM Steps: `{llm_steps_val}`")
+        if in_tokens_val > 0 or out_tokens_val > 0:
+            footer_parts.append(f"Tokens: `{in_tokens_val:,} / {out_tokens_val:,}`")
+        st.caption(" | ".join(footer_parts))
 
 
 def _render_chat_history(messages: list[dict[str, Any]]) -> None:
@@ -1168,10 +1218,40 @@ def _execute_fast_turn(
 ) -> dict[str, Any] | None:
     """Execute single-step Text-to-SQL turn and return an assistant message dict."""
     started_at = time.monotonic()
+    trace_id = uuid.uuid4().hex[:12]
     active_game_id = _resolve_active_game_id(game_id)
     effective_question, total_masked_pii = _format_fast_mode_question_with_count(
         question, attachments
     )
+
+    def _record_fast_telemetry(
+        *,
+        model_used: str,
+        fallback_triggered: bool,
+        tool_calls_count: int,
+        bytes_billed_total: int,
+        security_violations: int,
+        llm_steps: int,
+        failure_category: str,
+    ) -> dict[str, Any]:
+        return _record_telemetry_safely(
+            telemetry_store,
+            _observability.AgentRunTelemetry(
+                timestamp_utc=datetime.datetime.now(datetime.UTC).isoformat(),
+                game_id=active_game_id,
+                tool_backend="fast_mode",
+                model_used=model_used,
+                fallback_triggered=fallback_triggered,
+                tool_calls_count=tool_calls_count,
+                bytes_billed_total=bytes_billed_total,
+                elapsed_seconds=round(time.monotonic() - started_at, 2),
+                security_violations=security_violations,
+                masked_pii_count=total_masked_pii,
+                trace_id=trace_id,
+                llm_steps=llm_steps,
+                failure_category=failure_category,
+            ),
+        )
 
     try:
         schema_yml = get_dbt_metadata()
@@ -1188,27 +1268,29 @@ def _execute_fast_turn(
                 provider=selected_provider,
             )
         except Exception as exc:
+            _record_fast_telemetry(
+                model_used=selected_provider,
+                fallback_triggered=False,
+                tool_calls_count=0,
+                bytes_billed_total=0,
+                security_violations=0,
+                llm_steps=1,
+                failure_category="provider_error",
+            )
             st.error(f"SQL 生成エラー：{exc}")
             return None
 
         try:
             safe_sql = validate_read_only_sql(sql_result.text, project_id)
         except ValueError as exc:
-            elapsed_on_block = round(time.monotonic() - started_at, 2)
-            _record_telemetry_safely(
-                telemetry_store,
-                _observability.AgentRunTelemetry(
-                    timestamp_utc=datetime.datetime.now(datetime.UTC).isoformat(),
-                    game_id=active_game_id,
-                    tool_backend="fast_mode",
-                    model_used=f"{sql_result.provider}/{sql_result.model}",
-                    fallback_triggered=bool(sql_result.used_fallback),
-                    tool_calls_count=0,
-                    bytes_billed_total=0,
-                    elapsed_seconds=elapsed_on_block,
-                    security_violations=1,
-                    masked_pii_count=total_masked_pii,
-                ),
+            _record_fast_telemetry(
+                model_used=f"{sql_result.provider}/{sql_result.model}",
+                fallback_triggered=bool(sql_result.used_fallback),
+                tool_calls_count=0,
+                bytes_billed_total=0,
+                security_violations=1,
+                llm_steps=1,
+                failure_category="security_violation",
             )
             st.error(f"読み取り専用ガードレールによりブロックされました：{exc}")
             raw_preview = extract_sql(sql_result.text)
@@ -1223,6 +1305,15 @@ def _execute_fast_turn(
             bq_client = get_bq_client(project_id, bq_location)
             rows, bytes_processed, bytes_billed = run_safe_query(bq_client, safe_sql)
         except Exception as exc:
+            _record_fast_telemetry(
+                model_used=f"{sql_result.provider}/{sql_result.model}",
+                fallback_triggered=bool(sql_result.used_fallback),
+                tool_calls_count=1,
+                bytes_billed_total=0,
+                security_violations=0,
+                llm_steps=1,
+                failure_category="provider_error",
+            )
             st.error(f"BigQuery 実行／コストガードレールエラー：{exc}")
             with st.expander("エージェント思考・ツール実行ログ", expanded=False):
                 st.code(safe_sql, language="sql")
@@ -1237,32 +1328,36 @@ def _execute_fast_turn(
                 provider=selected_provider,
             )
         except Exception as exc:
+            _record_fast_telemetry(
+                model_used=f"{sql_result.provider}/{sql_result.model}",
+                fallback_triggered=bool(sql_result.used_fallback),
+                tool_calls_count=1,
+                bytes_billed_total=int(bytes_billed or 0),
+                security_violations=0,
+                llm_steps=2,
+                failure_category="provider_error",
+            )
             st.error(f"回答サマリー生成エラー：{exc}")
             return None
 
     _, answer_masked = mask_pii_data(str(summary_result.text or "").strip())
     total_masked_pii += answer_masked
     elapsed = round(time.monotonic() - started_at, 2)
-    telemetry_payload = _record_telemetry_safely(
-        telemetry_store,
-        _observability.AgentRunTelemetry(
-            timestamp_utc=datetime.datetime.now(datetime.UTC).isoformat(),
-            game_id=active_game_id,
-            tool_backend="fast_mode",
-            model_used=f"{summary_result.provider}/{summary_result.model}",
-            fallback_triggered=bool(sql_result.used_fallback or summary_result.used_fallback),
-            tool_calls_count=1,
-            bytes_billed_total=int(bytes_billed or 0),
-            elapsed_seconds=elapsed,
-            security_violations=0,
-            masked_pii_count=total_masked_pii,
-        ),
+    telemetry_payload = _record_fast_telemetry(
+        model_used=f"{summary_result.provider}/{summary_result.model}",
+        fallback_triggered=bool(sql_result.used_fallback or summary_result.used_fallback),
+        tool_calls_count=1,
+        bytes_billed_total=int(bytes_billed or 0),
+        security_violations=0,
+        llm_steps=2,
+        failure_category="",
     )
 
     return _build_assistant_message(
         summary_result.text,
         meta={
             "mode": MODE_FAST,
+            "trace_id": trace_id,
             "model_used": f"{summary_result.provider}/{summary_result.model}",
             "fallback_triggered": bool(sql_result.used_fallback or summary_result.used_fallback),
             "sql": safe_sql,
@@ -1271,6 +1366,8 @@ def _execute_fast_turn(
             "bytes_processed": bytes_processed,
             "bytes_billed_total": bytes_billed,
             "elapsed_seconds": elapsed,
+            "llm_steps": 2,
+            "failure_category": "",
             "telemetry": telemetry_payload,
         },
     )
@@ -1320,6 +1417,13 @@ def _execute_react_turn(
         "bytes_billed_total": int(result.get("bytes_billed_total") or 0),
         "elapsed_seconds": result.get("elapsed_seconds", 0),
     }
+    if result.get("trace_id"):
+        meta_payload["trace_id"] = str(result["trace_id"])
+    for numeric_key in ("input_tokens", "output_tokens", "llm_steps"):
+        if numeric_key in result and result.get(numeric_key) is not None:
+            meta_payload[numeric_key] = int(result[numeric_key])
+    if "failure_category" in result and result.get("failure_category") is not None:
+        meta_payload["failure_category"] = str(result["failure_category"])
     if isinstance(result.get("telemetry"), dict):
         meta_payload["telemetry"] = result["telemetry"]
 

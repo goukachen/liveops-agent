@@ -16,6 +16,14 @@ on:
         required: false
         default: "0.85"
         type: string
+      tier:
+        description: "Evaluation dataset tier ('smoke' = 15 core cases, 'full' = all cases)"
+        required: false
+        default: "smoke"
+        type: choice
+        options:
+          - smoke
+          - full
 
 permissions:
   contents: read
@@ -46,9 +54,11 @@ jobs:
           GCP_PROJECT_ID: ci-dummy-project
           EVAL_PROVIDER: ${{ inputs.provider || 'gemini' }}
           EVAL_MIN_PASS_RATE: ${{ inputs.min_pass_rate || '0.85' }}
+          EVAL_TIER: ${{ inputs.tier || 'smoke' }}
         run: |
           uv run --no-sync python evals/run_eval.py \
             --mode live \
+            --tier "$EVAL_TIER" \
             --provider "$EVAL_PROVIDER" \
             --min-pass-rate "$EVAL_MIN_PASS_RATE" \
             --output-dir reports
