@@ -10,6 +10,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1337,6 +1338,7 @@ def run_react_agent(
         started_at=time.monotonic(),
         deadline_seconds=TOTAL_REQUEST_TIMEOUT_SECONDS,
     )
+    trace_id = uuid.uuid4().hex[:12]
     active_executor: Any
     owns_executor = False
     if tool_executor is not None:
@@ -1436,6 +1438,8 @@ def run_react_agent(
     )
     tool_trace: list[dict[str, Any]] = []
     fallback_triggered = False
+    llm_steps = 0
+    failure_category = ""
 
     allow_external_fallback = _tenant_config.resolve_allow_external_llm_fallback(tenant_config)
 
@@ -1444,7 +1448,7 @@ def run_react_agent(
         step_idx: int,
         force_final_instruction: str | None = None,
     ) -> _ModelTurnOutput:
-        nonlocal active_provider, fallback_triggered
+        nonlocal active_provider, fallback_triggered, llm_steps
         remaining_wall = budget.remaining_seconds
         if remaining_wall <= 1.0:
             raise _DeadlineExceededError(
@@ -1453,6 +1457,7 @@ def run_react_agent(
         step_timeout = min(LLM_TIMEOUT_SECONDS, remaining_wall)
 
         if active_provider == "deepseek":
+            llm_steps += 1
             turn_result = _step_deepseek(
                 system_prompt=system_prompt,
                 question=deepseek_user_prompt,
@@ -1471,6 +1476,7 @@ def run_react_agent(
                             parts=[genai.types.Part.from_text(text=force_final_instruction)],
                         )
                     ]
+                llm_steps += 1
                 turn_result = _step_gemini(
                     system_prompt=system_prompt,
                     gemini_contents=call_contents,
@@ -1502,6 +1508,7 @@ def run_react_agent(
                         active_provider = "deepseek"
                         fallback_triggered = True
                         ds_timeout = min(LLM_TIMEOUT_SECONDS, remaining_after)
+                        llm_steps += 1
                         turn_result = _step_deepseek(
                             system_prompt=system_prompt,
                             question=deepseek_user_prompt,
@@ -1530,6 +1537,80 @@ def run_react_agent(
         resolved_max_steps = min(resolved_max_steps, 3)
     final_answer = ""
     used_synthesis_model = False
+
+    def _build_runtime_metrics() -> tuple[str, int, int]:
+        model_label = _resolve_model_label(
+            active_provider,
+            used_synthesis_model=used_synthesis_model,
+        )
+        bytes_billed_total = _compute_bytes_billed_total(
+            budget,
+            executor_budget,
+            initial_executor_billed,
+        )
+        executor_masked_delta = max(
+            0,
+            int(getattr(active_executor, "masked_pii_count", 0) or 0) - initial_executor_masked,
+        )
+        return model_label, bytes_billed_total, prompt_masked_count + executor_masked_delta
+
+    def _record_run_telemetry(
+        *,
+        payload: Mapping[str, Any],
+        security_violations: int,
+        masked_pii_count: int,
+        warning_label: str = "run telemetry",
+    ) -> dict[str, Any]:
+        telemetry_entry = _observability.build_telemetry_from_react_result(
+            payload,
+            game_id=tenant_config.game_id,
+            security_violations=security_violations,
+            masked_pii_count=masked_pii_count,
+        )
+        if telemetry_store is None:
+            return telemetry_entry.to_sanitized_dict()
+        try:
+            recorded = telemetry_store.record(telemetry_entry)
+            return recorded if isinstance(recorded, dict) else telemetry_entry.to_sanitized_dict()
+        except Exception as telemetry_exc:
+            print(
+                f"[Observability Warning] Failed to record {warning_label}: {telemetry_exc}",
+                file=sys.stderr,
+            )
+            return telemetry_entry.to_sanitized_dict()
+
+    error_telemetry_recorded = False
+
+    def _record_error_once(
+        *,
+        error_category: str,
+        security_violations: int,
+        warning_label: str,
+    ) -> None:
+        nonlocal error_telemetry_recorded
+        if telemetry_store is None or error_telemetry_recorded:
+            return
+        model_label, bytes_billed_total, total_masked_pii = _build_runtime_metrics()
+        error_payload = {
+            "trace_id": trace_id,
+            "model_used": model_label,
+            "fallback_triggered": fallback_triggered,
+            "tool_trace": tool_trace,
+            "bytes_billed_total": bytes_billed_total,
+            "elapsed_seconds": round(budget.elapsed_seconds, 2),
+            "tool_backend": active_backend,
+            "input_tokens": budget.input_tokens_used,
+            "output_tokens": budget.output_tokens_used,
+            "llm_steps": llm_steps,
+            "failure_category": error_category,
+        }
+        _record_run_telemetry(
+            payload=error_payload,
+            security_violations=security_violations,
+            masked_pii_count=total_masked_pii,
+            warning_label=warning_label,
+        )
+        error_telemetry_recorded = True
 
     try:
         try:
@@ -1594,6 +1675,7 @@ def run_react_agent(
 
             if not final_answer:
                 if budget.remaining_seconds <= 1.0:
+                    failure_category = "timeout"
                     final_answer = _build_deadline_degraded_answer(
                         tool_trace=tool_trace,
                         canonical_turns=canonical_turns,
@@ -1614,46 +1696,28 @@ def run_react_agent(
                     final_answer = final_turn.text
         except _DeadlineExceededError:
             used_synthesis_model = False
+            failure_category = "timeout"
             final_answer = _build_deadline_degraded_answer(
                 tool_trace=tool_trace,
                 canonical_turns=canonical_turns,
                 budget=budget,
             )
+
+        if not final_answer:
+            raise RuntimeError("ReAct agent completed without generating a final answer.")
     except SecurityViolationError:
-        if telemetry_store is not None:
-            executor_masked_delta = max(
-                0,
-                int(getattr(active_executor, "masked_pii_count", 0) or 0) - initial_executor_masked,
-            )
-            violation_payload = {
-                "model_used": _resolve_model_label(
-                    active_provider,
-                    used_synthesis_model=used_synthesis_model,
-                ),
-                "fallback_triggered": fallback_triggered,
-                "tool_trace": tool_trace,
-                "bytes_billed_total": _compute_bytes_billed_total(
-                    budget,
-                    executor_budget,
-                    initial_executor_billed,
-                ),
-                "elapsed_seconds": round(budget.elapsed_seconds, 2),
-                "tool_backend": active_backend,
-            }
-            violation_entry = _observability.build_telemetry_from_react_result(
-                violation_payload,
-                game_id=tenant_config.game_id,
-                security_violations=1,
-                masked_pii_count=prompt_masked_count + executor_masked_delta,
-            )
-            try:
-                telemetry_store.record(violation_entry)
-            except Exception as telemetry_exc:
-                print(
-                    "[Observability Warning] Failed to record security violation telemetry: "
-                    f"{telemetry_exc}",
-                    file=sys.stderr,
-                )
+        _record_error_once(
+            error_category="security_violation",
+            security_violations=1,
+            warning_label="security violation telemetry",
+        )
+        raise
+    except Exception:
+        _record_error_once(
+            error_category="provider_error",
+            security_violations=0,
+            warning_label="provider error telemetry",
+        )
         raise
     finally:
         if owns_executor:
@@ -1661,25 +1725,10 @@ def run_react_agent(
             if callable(close_fn):
                 close_fn()
 
-    if not final_answer:
-        raise RuntimeError("ReAct agent completed without generating a final answer.")
-
-    model_label = _resolve_model_label(
-        active_provider,
-        used_synthesis_model=used_synthesis_model,
-    )
-    bytes_billed_total = _compute_bytes_billed_total(
-        budget,
-        executor_budget,
-        initial_executor_billed,
-    )
-    executor_masked_delta = max(
-        0,
-        int(getattr(active_executor, "masked_pii_count", 0) or 0) - initial_executor_masked,
-    )
-    total_masked_pii = prompt_masked_count + executor_masked_delta
+    model_label, bytes_billed_total, total_masked_pii = _build_runtime_metrics()
 
     result_payload: dict[str, Any] = {
+        "trace_id": trace_id,
         "answer": final_answer,
         "model_used": model_label,
         "fallback_triggered": fallback_triggered,
@@ -1689,26 +1738,17 @@ def run_react_agent(
         "tool_backend": active_backend,
         "input_tokens": budget.input_tokens_used,
         "output_tokens": budget.output_tokens_used,
+        "llm_steps": llm_steps,
+        "failure_category": failure_category,
         "routing": routing_mode,
         "routed_metric": routed_metric_name,
     }
-    telemetry_entry = _observability.build_telemetry_from_react_result(
-        result_payload,
-        game_id=tenant_config.game_id,
+    telemetry_payload = _record_run_telemetry(
+        payload=result_payload,
         security_violations=0,
         masked_pii_count=total_masked_pii,
+        warning_label="run telemetry",
     )
-    if telemetry_store is not None:
-        try:
-            telemetry_payload = telemetry_store.record(telemetry_entry)
-        except Exception as telemetry_exc:
-            print(
-                f"[Observability Warning] Failed to record run telemetry: {telemetry_exc}",
-                file=sys.stderr,
-            )
-            telemetry_payload = telemetry_entry.to_sanitized_dict()
-    else:
-        telemetry_payload = telemetry_entry.to_sanitized_dict()
 
     result_payload["telemetry"] = telemetry_payload
     return result_payload

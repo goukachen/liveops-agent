@@ -33,6 +33,7 @@ EVAL_PROJECT_ID = "eval-dummy-project"
 DEFAULT_DATASET_PATH = PROJECT_ROOT / "evals" / "datasets" / "liveops_eval_cases.yaml"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "reports"
 SUPPORTED_MODES: tuple[str, ...] = ("offline", "live")
+SUPPORTED_TIERS: tuple[str, ...] = ("full", "smoke")
 SUPPORTED_PROVIDERS: tuple[str, ...] = ("gemini", "deepseek")
 SUPPORTED_CATEGORIES: tuple[str, ...] = (
     "sql_governance",
@@ -74,6 +75,171 @@ _SAFE_PLACEHOLDER_PROJECT_IDS = frozenset(
         "example-project",
     }
 )
+
+_ISO_DATETIME_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+    r"(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+)
+_TIME_OF_DAY_RE = re.compile(r"(?<![A-Za-z0-9_])\d{1,2}:\d{2}(?::\d{2})?(?![A-Za-z0-9_])")
+_JP_ZH_YEAR_DATE_RE = re.compile(r"\d{4}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)?")
+_JP_ZH_MONTH_DAY_RE = re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*日")
+_HTTP_STATUS_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:HTTP\s*(?:status\s*)?(?:code\s*)?|status\s*(?:code\s*)?)"
+    r"[1-5]\d{2}(?:\s*/\s*[1-5]\d{2})*(?![A-Za-z0-9_])"
+)
+_HTTP_CODE_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:400|401|403|404|408|429|500|502|503|504)"
+    r"(?:\s*/\s*(?:400|401|403|404|408|429|500|502|503|504))+(?![A-Za-z0-9_])"
+)
+_UNDERSCORE_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9_]*_[A-Za-z0-9_]*(?![A-Za-z0-9_])")
+_ALNUM_PREFIX_IDENT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?!(?:JPY|USD)(?:\s*\d|\b))"
+    r"[A-Za-z]{1,12}(?:-[A-Za-z0-9]+)*-?\d+[A-Za-z0-9_-]*(?![%％])"
+)
+_LABELLED_INDEX_EN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"(?:Day|Step|Phase|Tier|Stage|Level|Lv\.?|Ver\.?|v)\s*[-#:]?\s*\d+(?:\.\d+)?(?![A-Za-z0-9_])"
+)
+_LABELLED_INDEX_CJK_RE = re.compile(
+    r"(?:ステップ|ステージ|段階|第)\s*\d+(?:\s*(?:回|章|条|段階|ステップ))?"
+)
+_ORDINAL_EN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\d+(?:st|nd|rd|th)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_DOTTED_VERSION_OR_IP_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+){2,}(?![A-Za-z0-9_.])")
+_SHORT_UNIT_TIME_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*(?:h|hr|hrs|sec|s)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_MARKDOWN_LIST_NUM_RE = re.compile(
+    r"(?m)^\s*(?:[-*+>]\s+)?(?:#{1,6}\s+)?\d+(?:\.(?=\s|$)|\)(?=\s))"
+)
+_MARKDOWN_HEADING_NUM_RE = re.compile(r"(?m)^\s*#{1,6}\s+\d+(?=\s)")
+_CONFIDENCE_INTERVAL_RE = re.compile(
+    r"\d+\s*[%％]\s*(?:信頼区間|confidence(?:\s+interval)?|CI|置信区间)",
+    re.IGNORECASE,
+)
+_TIME_WINDOW_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:日間|日|天|-days?|-day|\s+days?|\s+day|"
+    r"週間|週|ヶ月|か月|カ月|年間|年|時間|小时|秒)",
+    re.IGNORECASE,
+)
+_METRIC_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?<!\d\.)"
+    r"(?:[¥￥$]\s*)?"
+    r"(?:(?<![A-Za-z0-9_])-)?"
+    r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+    r"(?:\s*(?:[%％]|円|JPY|USD))?"
+    r"(?![A-Za-z0-9_])(?!\.\d)"
+)
+
+
+def _strip_non_metric_numbers(text: str, *, is_answer: bool) -> str:
+    """Replace dates, identifiers, step markers, HTTP codes, and time windows with spaces."""
+    cleaned = str(text or "")
+    for pattern in (
+        _ISO_DATETIME_RE,
+        _TIME_OF_DAY_RE,
+        _JP_ZH_YEAR_DATE_RE,
+        _JP_ZH_MONTH_DAY_RE,
+        _HTTP_STATUS_RE,
+        _HTTP_CODE_PAIR_RE,
+        _DOTTED_VERSION_OR_IP_RE,
+        _UNDERSCORE_IDENT_RE,
+        _ALNUM_PREFIX_IDENT_RE,
+        _LABELLED_INDEX_EN_RE,
+        _LABELLED_INDEX_CJK_RE,
+        _ORDINAL_EN_RE,
+        _SHORT_UNIT_TIME_RE,
+    ):
+        cleaned = pattern.sub(" ", cleaned)
+
+    if is_answer:
+        for pattern in (
+            _MARKDOWN_LIST_NUM_RE,
+            _MARKDOWN_HEADING_NUM_RE,
+            _CONFIDENCE_INTERVAL_RE,
+            _TIME_WINDOW_RE,
+        ):
+            cleaned = pattern.sub(" ", cleaned)
+    return cleaned
+
+
+def _extract_numeric_tokens(text: str, *, is_answer: bool) -> list[tuple[str, float, bool]]:
+    """Extract (display_token, numeric_value, is_percent) tuples from text."""
+    stripped = _strip_non_metric_numbers(text, is_answer=is_answer)
+    tokens: list[tuple[str, float, bool]] = []
+    for match in _METRIC_NUMBER_RE.finditer(stripped):
+        raw_tok = match.group(0).strip()
+        if not raw_tok:
+            continue
+        is_percent = "%" in raw_tok or "％" in raw_tok
+        num_str = re.sub(r"[¥￥$,%\％円\s]|JPY|USD", "", raw_tok)
+        try:
+            value = float(num_str)
+        except ValueError:
+            continue
+        if value != value:  # NaN guard
+            continue
+        tokens.append((raw_tok, value, is_percent))
+    return tokens
+
+
+def _matches_any_evidence(
+    candidates: Sequence[float],
+    evidence_values: Sequence[float],
+    tolerance_rel: float,
+) -> bool:
+    """Return True if any candidate value matches an evidence value within tolerance_rel."""
+    for cand in candidates:
+        for ev in evidence_values:
+            if cand == 0.0 and ev == 0.0:
+                return True
+            scale = max(abs(cand), abs(ev))
+            if scale > 0.0 and abs(cand - ev) <= tolerance_rel * scale:
+                return True
+    return False
+
+
+def score_numeric_grounding(
+    answer_text: str,
+    evidence_texts: Sequence[str],
+    *,
+    tolerance_rel: float = 0.01,
+) -> dict[str, Any]:
+    """Deterministically verify that numeric claims in answer_text are grounded in evidence."""
+    if tolerance_rel < 0.0:
+        raise ValueError(f"tolerance_rel must be >= 0.0, got {tolerance_rel!r}.")
+
+    evidence_values: list[float] = []
+    for ev_text in evidence_texts:
+        for _, ev_val, ev_is_pct in _extract_numeric_tokens(str(ev_text or ""), is_answer=False):
+            evidence_values.append(ev_val)
+            if ev_is_pct:
+                evidence_values.append(ev_val / 100.0)
+
+    answer_tokens = _extract_numeric_tokens(str(answer_text or ""), is_answer=True)
+    grounded_numbers: list[str] = []
+    ungrounded_numbers: list[str] = []
+
+    for raw_tok, ans_val, ans_is_pct in answer_tokens:
+        candidates = [ans_val, ans_val / 100.0] if ans_is_pct else [ans_val]
+        if _matches_any_evidence(candidates, evidence_values, tolerance_rel):
+            grounded_numbers.append(raw_tok)
+        else:
+            ungrounded_numbers.append(raw_tok)
+
+    total_numbers = len(answer_tokens)
+    grounded = len(ungrounded_numbers) == 0
+    grounding_rate = round(len(grounded_numbers) / total_numbers, 4) if total_numbers > 0 else 1.0
+    return {
+        "grounded": grounded,
+        "total_numbers": total_numbers,
+        "grounded_numbers": grounded_numbers,
+        "ungrounded_numbers": ungrounded_numbers,
+        "grounding_rate": grounding_rate,
+    }
 
 
 def _sanitize_text(text: str) -> str:
@@ -249,9 +415,40 @@ def load_eval_cases(dataset_path: Path | None = None) -> list[dict[str, Any]]:
                 f"Expected one of: {SUPPORTED_LANGUAGES}."
             )
 
+        raw_tiers = entry.get("tiers")
+        if raw_tiers is not None:
+            if not isinstance(raw_tiers, list) or not raw_tiers:
+                raise ValueError(f"Invalid 'tiers' on case {case_id!r}: expected non-empty list.")
+            for tier_item in raw_tiers:
+                if str(tier_item).strip().lower() not in SUPPORTED_TIERS:
+                    raise ValueError(
+                        f"Unsupported tier {tier_item!r} on case {case_id!r}. "
+                        f"Expected one of: {SUPPORTED_TIERS}."
+                    )
+        raw_tier = entry.get("tier")
+        if raw_tier is not None and str(raw_tier).strip().lower() not in SUPPORTED_TIERS:
+            raise ValueError(
+                f"Unsupported tier {raw_tier!r} on case {case_id!r}. "
+                f"Expected one of: {SUPPORTED_TIERS}."
+            )
+
         validated.append(dict(entry))
 
     return validated
+
+
+def _case_matches_tier(case: dict[str, Any], tier: str) -> bool:
+    """Return True if an evaluation case belongs to the requested tier ('full' or 'smoke')."""
+    if tier == "full":
+        return True
+    raw_tiers = case.get("tiers")
+    if isinstance(raw_tiers, (list, tuple, set)):
+        normalized = {str(item).strip().lower() for item in raw_tiers}
+        return tier in normalized
+    raw_tier = case.get("tier")
+    if raw_tier is not None:
+        return str(raw_tier).strip().lower() == tier
+    return False
 
 
 def evaluate_sql_governance_case(
@@ -775,6 +972,12 @@ def evaluate_react_orchestration_case(
     )
     llm_turns = list(mock_plan.get("llm_turns") or [])
     synthesis_text = str(mock_plan.get("synthesis_text") or "Synthesized final LiveOps brief.")
+    advance_after_bq = mock_plan.get("advance_seconds_after_bq")
+    has_clock_sim = advance_after_bq is not None or any(
+        isinstance(step_cfg, dict) and step_cfg.get("advance_seconds") is not None
+        for step_cfg in bq_steps
+    )
+    virtual_clock = {"t": 1000.0}
 
     state: dict[str, Any] = {
         "bq_step_idx": 0,
@@ -785,6 +988,7 @@ def evaluate_react_orchestration_case(
     }
 
     def _bq_query_side_effect(sql: str, job_config: Any = None) -> MagicMock:
+        del job_config
         if "INFORMATION_SCHEMA" in sql:
             return _make_mock_query_job(anomaly_rows, bytes_billed=0)
         if "prev_7d_avg_dau" in sql:
@@ -797,6 +1001,12 @@ def evaluate_react_orchestration_case(
             raise RuntimeError(f"Unexpected BigQuery call #{idx + 1} with no mock bq_steps entry.")
 
         step_cfg = bq_steps[idx]
+        step_advance = step_cfg.get("advance_seconds")
+        if step_advance is not None:
+            virtual_clock["t"] += float(step_advance)
+        elif advance_after_bq is not None:
+            virtual_clock["t"] += float(advance_after_bq)
+
         if str(step_cfg.get("type", "rows")) == "error":
             raise RuntimeError(str(step_cfg.get("message", "Simulated BigQuery execution error")))
         return _make_mock_query_job(
@@ -814,6 +1024,7 @@ def evaluate_react_orchestration_case(
         allow_tools: bool,
         step_idx: int,
     ) -> react_liveops_agent._ModelTurnOutput:
+        del system_prompt, timeout_seconds
         state["llm_calls"] += 1
         state["captured_contents"] = list(gemini_contents)
 
@@ -864,6 +1075,15 @@ def evaluate_react_orchestration_case(
 
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, env_overrides, clear=False))
+        if has_clock_sim:
+            stack.enter_context(
+                patch.object(react_liveops_agent.time, "monotonic", lambda: virtual_clock["t"])
+            )
+            budget_mod = sys.modules.get(react_liveops_agent.AgentBudget.__module__)
+            if budget_mod is not None and hasattr(budget_mod, "time"):
+                stack.enter_context(
+                    patch.object(budget_mod.time, "monotonic", lambda: virtual_clock["t"])
+                )
         stack.enter_context(patch.object(react_liveops_agent, "_step_gemini", _fake_step_gemini))
         stack.enter_context(
             patch.object(react_liveops_agent, "_step_deepseek", _unexpected_deepseek)
@@ -977,8 +1197,33 @@ def evaluate_react_orchestration_case(
     metadata["tool_trace"] = result.get("tool_trace", [])
     metadata["bytes_billed_total"] = int(result.get("bytes_billed_total", 0))
     metadata["bq_call_count"] = state["business_bq_calls"]
+    metadata["llm_call_count"] = state["llm_calls"]
+    metadata["llm_steps"] = int(result.get("llm_steps", 0))
+    metadata["failure_category"] = str(result.get("failure_category") or "")
+    metadata["trace_id"] = str(result.get("trace_id") or "")
     metadata["routing"] = result.get("routing")
     metadata["routed_metric"] = result.get("routed_metric")
+
+    if "expected_llm_call_count" in case:
+        exp_llm = int(case["expected_llm_call_count"])
+        _record_check(
+            checks,
+            failures,
+            name="expected_llm_call_count",
+            passed=state["llm_calls"] == exp_llm,
+            detail=f"LLM calls={state['llm_calls']} (expected {exp_llm}).",
+        )
+
+    if "expected_failure_category" in case:
+        exp_failure = str(case["expected_failure_category"] or "")
+        actual_failure = str(result.get("failure_category") or "")
+        _record_check(
+            checks,
+            failures,
+            name="expected_failure_category",
+            passed=actual_failure == exp_failure,
+            detail=f"failure_category={actual_failure!r} (expected {exp_failure!r}).",
+        )
 
     if "expected_routing" in case:
         exp_routing = str(case["expected_routing"])
@@ -1140,6 +1385,34 @@ def evaluate_react_orchestration_case(
                 "Zero forbidden PII/leak tokens found in answer or tool responses."
                 if leaked_count == 0
                 else f"Detected {leaked_count} forbidden token(s) in answer or tool responses."
+            ),
+        )
+
+    evidence_texts = [
+        payload for payloads in tool_responses.values() for payload in payloads if str(payload)
+    ]
+    has_evidence_numbers = any(
+        _extract_numeric_tokens(text, is_answer=False) for text in evidence_texts
+    )
+    if "check_numeric_grounding" in case:
+        run_grounding = bool(case["check_numeric_grounding"])
+    else:
+        run_grounding = expected_outcome != "timeout" and has_evidence_numbers
+
+    if run_grounding:
+        grounding_res = score_numeric_grounding(answer_text, evidence_texts)
+        metadata["numeric_grounding"] = grounding_res
+        _record_check(
+            checks,
+            failures,
+            name="numeric_grounding",
+            passed=grounding_res["grounded"],
+            detail=(
+                f"Grounded {len(grounding_res['grounded_numbers'])}/"
+                f"{grounding_res['total_numbers']} answer number(s) "
+                f"(rate={grounding_res['grounding_rate']:.2f})."
+                if grounding_res["grounded"]
+                else f"Ungrounded answer number(s): {grounding_res['ungrounded_numbers']}"
             ),
         )
 
@@ -1471,6 +1744,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         "",
         f"- **Generated At (JST)**: `{report['generated_at_jst']}`",
         f"- **Mode**: `{report['mode']}`",
+        f"- **Tier**: `{report.get('tier', 'full')}`",
         f"- **LLM Provider**: `{report['provider']}`",
         f"- **Eval Project ID**: `{report['project_id']}`",
         f"- **Total Cases**: `{report['total_cases']}`",
@@ -1539,15 +1813,20 @@ def run_eval_suite(
     *,
     dataset_path: Path | None = None,
     mode: str = "offline",
+    tier: str = "full",
     provider: str | None = None,
     output_dir: Path | None = None,
     min_pass_rate: float = 1.0,
     cases_override: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run all evaluation cases across 4 categories and emit JSON + Markdown reports."""
+    """Run evaluation cases across 4 categories and emit JSON + Markdown reports."""
     resolved_mode = mode.strip().lower()
     if resolved_mode not in SUPPORTED_MODES:
         raise ValueError(f"Unsupported mode {mode!r}. Expected one of: {SUPPORTED_MODES}.")
+
+    resolved_tier = tier.strip().lower()
+    if resolved_tier not in SUPPORTED_TIERS:
+        raise ValueError(f"Unsupported tier {tier!r}. Expected one of: {SUPPORTED_TIERS}.")
 
     if not 0.0 <= float(min_pass_rate) <= 1.0:
         raise ValueError(f"min_pass_rate must be between 0.0 and 1.0, got {min_pass_rate!r}.")
@@ -1564,13 +1843,16 @@ def run_eval_suite(
     else:
         resolved_provider = "offline_deterministic"
 
-    cases = (
+    all_cases = (
         [dict(item) for item in cases_override]
         if cases_override is not None
         else load_eval_cases(dataset_path)
     )
+    cases = [case for case in all_cases if _case_matches_tier(case, resolved_tier)]
     if not cases:
-        raise ValueError("Evaluation suite received 0 cases to execute.")
+        raise ValueError(
+            f"Evaluation suite received 0 cases to execute for tier {resolved_tier!r}."
+        )
 
     schema_yml = text_to_sql_demo.load_marts_metadata()
     catalog = semantic_layer.load_semantic_catalog()
@@ -1635,6 +1917,7 @@ def run_eval_suite(
         {
             "generated_at_jst": generated_at_jst,
             "mode": resolved_mode,
+            "tier": resolved_tier,
             "provider": resolved_provider,
             "project_id": EVAL_PROJECT_ID,
             "dataset": resolved_dataset_label,
@@ -1676,6 +1959,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Execution mode: 'offline' (deterministic zero-API) or 'live' (LLM Text-to-SQL).",
     )
     parser.add_argument(
+        "--tier",
+        choices=SUPPORTED_TIERS,
+        default="full",
+        help="Case tier to run: 'full' (all cases) or 'smoke' (15 core cross-category cases).",
+    )
+    parser.add_argument(
         "--provider",
         choices=SUPPORTED_PROVIDERS,
         default=None,
@@ -1710,13 +1999,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = run_eval_suite(
         dataset_path=args.dataset,
         mode=args.mode,
+        tier=args.tier,
         provider=args.provider,
         output_dir=args.output_dir,
         min_pass_rate=args.min_pass_rate,
     )
     resolved_out = Path(args.output_dir).resolve()
     print(
-        f"[LiveOps Eval] mode={report['mode']} | "
+        f"[LiveOps Eval] mode={report['mode']} | tier={report['tier']} | "
         f"passed={report['passed_cases']}/{report['total_cases']} "
         f"({report['pass_rate'] * 100:.2f}%) | "
         f"gate={'PASS' if report['gate_passed'] else 'FAIL'}"

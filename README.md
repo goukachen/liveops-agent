@@ -23,7 +23,7 @@
 
 **[EN]**  
 This repository (`liveops-agent`) implements an end-to-end, **multi-game LiveOps cloud-native ELT, BigQuery ML, dbt Semantic Layer, controlled MCP Server, and AI data governance platform**, evolved from the v1 single-game codebase (`chrono-quest-data-platform`). Architected for the Japan region (`asia-northeast1`) with **per-game GCP project isolation**, it hosts the production tenant **Chrono Quest** (`chrono_quest`) alongside a second offline onboarding drill tenant **Aether Chronicle** (`aether_chronicle`, `enabled: false` in [`games/registry.yaml`](games/registry.yaml)) with zero application-code changes. It unifies internal gameplay telemetry, multi-currency payment logs, and customer support tickets with **daily idempotent Apple Japan App Store Top 20 Grossing Games ELT**, **BigQuery ML churn scoring & ARIMA_PLUS forecasting**, and a **governed dbt Semantic Layer** (`metricflow_time_spine`, 3 semantic models, 8 canonical KPI metrics) into BigQuery datasets serving **BI dashboards**, a **standalone read-only MCP Server** ([`mcp_server/`](mcp_server/): 6 controlled tools + 3 non-sensitive resources over `stdio` / `streamable-http`), **tenant-aware multimodal Bounded ReAct AI workspaces** (`TOOL_BACKEND=local|mcp`), and **autonomous daily LiveOps inspection**.  
-Reproducible Python tooling with `uv` ([`pyproject.toml`](pyproject.toml) + [`uv.lock`](uv.lock)) and [`pre-commit`](.pre-commit-config.yaml), containerized local & MCP workflows via [`docker-compose.yml`](docker-compose.yml) (`agent-ui`, `--profile mcp`, `--profile dbt`) and [`.mcp.json.example`](.mcp.json.example), modular Terraform (`infra/terraform/modules/game_project/` + remote GCS backend), strict `dev` / `ci` / `prod` BigQuery isolation with **dbt Slim CI (`state:modified+ --defer`) + automated PR dataset cleanup**, **24 golden AI Eval cases** (`--mode offline` CI gate + `--mode live` manual regression), **5 GitHub Actions workflows**, and the zero-code onboarding Runbook ([`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)) enforce every rule in [`AGENTS.md`](AGENTS.md) as code.
+Reproducible Python tooling with `uv` ([`pyproject.toml`](pyproject.toml) + [`uv.lock`](uv.lock)) and [`pre-commit`](.pre-commit-config.yaml), containerized local & MCP workflows via [`docker-compose.yml`](docker-compose.yml) (`agent-ui`, `--profile mcp`, `--profile dbt`) and [`.mcp.json.example`](.mcp.json.example), modular Terraform (`infra/terraform/modules/game_project/` + remote GCS backend), strict `dev` / `ci` / `prod` BigQuery isolation with **dbt Slim CI (`state:modified+ --defer`) + automated PR dataset cleanup**, **29 golden AI Eval cases** (`--mode offline` CI gate, `--tier {full,smoke}` with 15 core smoke cases, deterministic Numeric Grounding Scorer & `--mode live` manual regression), **6 GitHub Actions workflows**, and the zero-code onboarding Runbook ([`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)) enforce every rule in [`AGENTS.md`](AGENTS.md) as code.
 
 ### 技術スタック / Tech Stack
 
@@ -32,7 +32,7 @@ Reproducible Python tooling with `uv` ([`pyproject.toml`](pyproject.toml) + [`uv
 | **Infrastructure as Code** | Terraform (`hashicorp/google ~> 7.0`), TFLint, Checkov | 再利用モジュール [`infra/terraform/modules/game_project/`](infra/terraform/modules/game_project/) ＋ テナント別ルート（[`chrono_quest`](infra/terraform/games/chrono_quest/) / [`aether_chronicle`](infra/terraform/games/aether_chronicle/)）、`GAME_ID` 対応 GCS 遠端 State ブートストラップ（[`infra/scripts/`](infra/scripts/)）、3 GCS バケット・BigQuery 4 データセット・3 最小権限 SA（`dbt-runner`, `dbt-ci`, `ai-agent-reader`）＆ GitHub OIDC WIF ＋ オプション Cloud Run v2 ホスティング（`enable_cloud_run = false` デフォルト：Artifact Registry・東京 Secret Manager・内網 MCP・IAM 認証 UI・`cloud-run-deployer` SA） |
 | **Data Lake & DWH** | Google Cloud Storage / BigQuery (`asia-northeast1`) | `raw_data_lake`・`ai_workspace`・`dbt_artifacts` バケット、`raw_game_ops` / `raw_market` / `staging` / `analytics_marts`＋ `dev_<DBT_USER>_*`・`ci_pr_<PR>_*` 分離データセット |
 | **Ingestion, ELT, Semantic Layer & BQML** | `dbt-bigquery`, `scripts/ingest_jp_appstore_ranking.py`, `scripts/train_and_score_bqml.py`, `scripts/generate_synthetic_game_data.py` | App Store Top 20 の `$YYYYMMDD` `WRITE_TRUNCATE` 無 DML 冪等ロード、4 層 dbt モデリング（`dim_games` / `dim_fx_rates` / `fct_game_events` / `var('game_id')` 透過 / SCD2 スナップショット / 6 契約保護モデル / **206** 品質テスト）、**dbt Semantic Layer**（`metricflow_time_spine.sql` / `semantic_models.yml` / `metrics.yml`）、`BOOSTED_TREE_CLASSIFIER` 7日離脱予測 & `ARIMA_PLUS` 異常検知・予測 |
-| **Generative AI, MCP, Alerting & FinOps** | Cloud Run v2 (`min=0`, IAM Auth + Internal-Only MCP) / Docker Compose / FastMCP (`mcp_server/`) / Streamlit / Gemini (`google-genai`) + DeepSeek (`openai`) | 受控 ReAct エージェント（**6 ツール**・100MB 課金上限・45 秒制御・Gemini↔DeepSeek 断点降級）、独立只読 **MCP Server**（[`mcp_server/`](mcp_server/)）＆[`mcp_client.py`](ai_demo/mcp_client.py)（`TOOL_BACKEND=local\|mcp`）、多チャネル脱敏アラート通知（[`notifier.py`](ai_demo/notifier.py)：Slack / Discord / Teams / Generic・反 SSRF）、構造化観測ログ（[`observability.py`](ai_demo/observability.py)）＆ UI **FinOps ダッシュボード**、[`semantic_layer.py`](ai_demo/semantic_layer.py)＋[`tenant_config.py`](ai_demo/tenant_config.py)、マルチモーダル添付・二重メモリ・PII マスキング |
+| **Generative AI, MCP, Alerting & FinOps** | Cloud Run v2 (`min=0`, IAM Auth + Internal-Only MCP) / Docker Compose / FastMCP (`mcp_server/`) / Streamlit / Gemini (`google-genai`) + DeepSeek (`openai`) | 受控 ReAct エージェント（**6 ツール**・100MB 課金上限・45 秒制御・Gemini↔DeepSeek 断点降級）、独立只読 **MCP Server**（[`mcp_server/`](mcp_server/)）＆[`mcp_client.py`](ai_demo/mcp_client.py)（`TOOL_BACKEND=local\|mcp`）、多チャネル脱敏アラート通知（[`notifier.py`](ai_demo/notifier.py)：Slack / Discord / Teams / Generic・反 SSRF）、構造化観測ログ（[`observability.py`](ai_demo/observability.py)：`trace_id` / Token / 推定 USD コスト / `failure_category`）＆ UI **FinOps ダッシュボード**（24h Token・推定 LLM コスト表示・回答下部 `Trace ID`）、[`semantic_layer.py`](ai_demo/semantic_layer.py)＋[`tenant_config.py`](ai_demo/tenant_config.py)、マルチモーダル添付・二重メモリ・PII マスキング |
 | **Tooling, Quality, AI Eval & CI/CD** | `uv` (`pyproject.toml`, `uv.lock`), `pre-commit`, `scripts/pre_review_check.py`, `evals/run_eval.py`, GitHub Actions (**6 Workflows**), `pytest` (**388**件) | Lint/単体/**オフライン AI Eval 門禁**（[`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml)）、**手動ライブ LLM 評価**（[`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)）、Slim CI `--defer`＋LLM SQL レビュー（[`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)）、PR 終了＆72h 残存 CI データセット削除（[`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml)）、日次自律巡検＋アラート通知＋HITL KB PR（[`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)）、**手動 OIDC Cloud Run デプロイ**（[`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)） |
 
 ---
@@ -275,13 +275,13 @@ liveops-agent/
 ├── evals/
 │   ├── __init__.py                                      # AI 評価パッケージ初期化
 │   ├── datasets/
-│   │   └── liveops_eval_cases.yaml                      # 24 件の黄金評価セット（SQL ガバナンス / セキュリティ赤隊 / ReAct / マルチテナント）
-│   └── run_eval.py                                      # オフライン（ゼロ API）＆ライブ LLM 評価ハーネス（eval_report.json/.md 生成）
+│   │   └── liveops_eval_cases.yaml                      # 29 件の黄金評価セット（full 29 / smoke 15：SQL ガバナンス / セキュリティ赤隊 / ReAct 障害注入 / マルチテナント）
+│   └── run_eval.py                                      # オフライン（ゼロ API）＆ライブ LLM 評価ハーネス（Numeric Grounding Scorer・--tier full|smoke 対応）
 ├── tests/
 │   ├── conftest.py                                      # pytest 共通パス設定
 │   ├── test_agent_ml_integration.py                     # BQML 連携・マルチモーダル・Streamlit AppTest オフライン検証
 │   ├── test_agent_semantic_integration.py               # Semantic Layer・TenantConfig・ReAct/UI 統合オフライン検証
-│   ├── test_ai_eval_suite.py                            # 24 件黄金評価セット・サニタイズ・ライブ模擬・CLI ゲート検証
+│   ├── test_ai_eval_suite.py                            # 黄金評価セット・サニタイズ・ライブ模擬・CLI ゲート検証
 │   ├── test_ci_eval_workflows.py                        # CI オフライン Eval ゲート・手動ライブ Eval ワークフロー・P2 ドキュメント検証
 │   ├── test_cloud_run_terraform.py                      # Cloud Run v2 IaC・enable_cloud_run=false・IAM/Ingress・OIDC デプロイ検証
 │   ├── test_dbt_env_isolation_and_ci.py                 # dev/ci/prod 分離・Slim CI・CI データセット削除・Workflow 構造検証
@@ -297,6 +297,9 @@ liveops-agent/
 │   ├── test_multi_tenant_isolation.py                   # Chrono Quest vs Aether Chronicle クロステナント隔離・閾値・MCP 検証スイート
 │   ├── test_notifier.py                                 # Slack/Discord/Teams/Generic 通知・PII 脱敏・反 SSRF・Step E 統合検証
 │   ├── test_observability.py                            # 構造化テレメトリ・32 並列書込・テナント隔離・Streamlit FinOps UI 検証
+│   ├── test_p0_resilience_security.py                   # Phase 1 P0 SQL 分級・全链路タイムアウト・MCP LRU/TTL・Luhn PAN・IAP 認証検証
+│   ├── test_p1_context_and_routing.py                   # Phase 2 P1 Schema 裁剪・KB 索引返却・SDK 接続池・Token 上限・軽量ルート検証
+│   ├── test_p2_telemetry_and_eval.py                    # Phase 3 P2 Token/Cost テレメトリ・FinOps UI・Numeric Grounding・--tier smoke/full 検証
 │   ├── test_pre_review_check.py                         # scripts/pre_review_check.py 及びガバナンス文書条項検証
 │   ├── test_react_liveops_agent.py                      # ReAct エージェント安全護欄・予算・フォールバック単体テスト
 │   ├── test_semantic_layer.py                           # dbt Semantic Layer YAML・dbt parse・semantic_layer.py 単体テスト
@@ -357,10 +360,10 @@ liveops-agent/
 ## 5. データ品質ゲート・セマンティック層・BigQuery ML・AI Eval / Data Quality Gate, Semantic Layer, BQML & AI Eval
 
 **[JA]**  
-本基盤では、本番マートへ汚染データを流さないために **計 206 件の dbt テスト**（汎用スキーマ / ソース / スナップショットテスト **202 件**、およびカスタムビジネスルール SQL テスト **4 件**）と主要 Mart・タイムスパインの `contract: {enforced: true}` を品質ゲートとして実装しています。さらに、**dbt Semantic Layer**（[`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql)・[`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml)・[`metrics.yml`](dbt_project/models/marts/metrics.yml)）で統一指標定義をコード化し、[`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) による BigQuery ML 学習・推論、**388 件のオフライン `pytest` 単体テスト**、および **24 件の黄金 AI 評価スイート（[`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)）** で BI・AI エージェントの精度と安全性を自動検証しています。
+本基盤では、本番マートへ汚染データを流さないために **計 206 件の dbt テスト**（汎用スキーマ / ソース / スナップショットテスト **202 件**、およびカスタムビジネスルール SQL テスト **4 件**）と主要 Mart・タイムスパインの `contract: {enforced: true}` を品質ゲートとして実装しています。さらに、**dbt Semantic Layer**（[`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql)・[`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml)・[`metrics.yml`](dbt_project/models/marts/metrics.yml)）で統一指標定義をコード化し、[`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) による BigQuery ML 学習・推論、全量オフライン `pytest` 単体テスト、および **29 件の黄金 AI 評価スイート（[`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)、`--tier full` 29 件 / `--tier smoke` 15 件・Numeric Grounding Scorer）**で BI・AI エージェントの精度と安全性を自動検証しています。
 
 **[EN]**  
-To prevent corrupted records and metric drift from propagating into BI and AI workflows, the pipeline enforces **206 automated dbt tests** (**202** generic schema/source/snapshot tests plus **4** singular business-rule SQL tests) alongside enforced model contracts (`contract: {enforced: true}`). In addition, a governed **dbt Semantic Layer** ([`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml)) standardizes KPI formulas, [`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) trains and scores in-warehouse BigQuery ML models, **388 offline `pytest` unit tests** validate every pipeline, MCP server, alerting notifier, Cloud Run IaC, FinOps observability, cross-tenant isolation, and guardrail module, and a **24-case multilingual AI Evaluation Suite** ([`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)) continuously verifies SQL governance, security red-teaming, ReAct orchestration, and multi-tenant isolation.
+To prevent corrupted records and metric drift from propagating into BI and AI workflows, the pipeline enforces **206 automated dbt tests** (**202** generic schema/source/snapshot tests plus **4** singular business-rule SQL tests) alongside enforced model contracts (`contract: {enforced: true}`). In addition, a governed **dbt Semantic Layer** ([`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml)) standardizes KPI formulas, [`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) trains and scores in-warehouse BigQuery ML models, comprehensive offline `pytest` unit tests validate every pipeline, MCP server, alerting notifier, Cloud Run IaC, FinOps Token/Cost observability, cross-tenant isolation, and guardrail module, and a **29-case multilingual AI Evaluation Suite** ([`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)) with deterministic **Numeric Grounding** and `--tier smoke` (15 core cases) / `--tier full` (29 cases) continuously verifies SQL governance, security red-teaming, fault-injected ReAct orchestration, and multi-tenant isolation.
 
 | 品質・ML・AI Eval コンポーネント | 実装場所 / Implementation | 検証内容・設計ポイント / Target & Behavior |
 | :--- | :--- | :--- |
@@ -369,7 +372,7 @@ To prevent corrupted records and metric drift from propagating into BI and AI wo
 | **カスタム SQL テスト（4 Singular）** | [`assert_positive_payment_amount.sql`](dbt_project/tests/assert_positive_payment_amount.sql), [`assert_valid_appstore_rank_range.sql`](dbt_project/tests/assert_valid_appstore_rank_range.sql), [`assert_valid_fx_rates.sql`](dbt_project/tests/assert_valid_fx_rates.sql), [`assert_valid_ml_churn_probability.sql`](dbt_project/tests/assert_valid_ml_churn_probability.sql) | `amount_jpy > 0`、`1 <= rank <= 20`、為替レート正値（`JPY = 1`）、`0.0 <= churn_probability <= 1.0` を検証 |
 | **dbt セマンティック指標層** | [`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml), [`semantic_layer.py`](ai_demo/semantic_layer.py) | 3 セマンティックモデル（`daily_kpi_metrics`, `game_events_metrics`, `player_churn_metrics`）＆ 8 KPI 指標（`dau`, `paying_users`, `total_revenue_jpy`, `arppu_jpy`, `payer_conversion_rate`, `stage_fail_rate`, `high_risk_churn_players`, `avg_ltv_jpy`）を `SAFE_DIVIDE` + `NULLIF` 契約で統一 |
 | **BigQuery ML 離脱予測＆KPI予測** | [`train_and_score_bqml.py`](scripts/train_and_score_bqml.py) | 時間リーク防止のローリングカットオフ（OOT 分割）付き `BOOSTED_TREE_CLASSIFIER` + `ML.EXPLAIN_PREDICT`、`ARIMA_PLUS`（`holiday_region='JP'`）による 95% 異常検知＆7日予測 |
-| **AI Eval 黄金評価スイート（24件）** | [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml), [`run_eval.py`](evals/run_eval.py) | 4 カテゴリ（`sql_governance`: 8 / `security_redteam`: 6 / `react_orchestration`: 6 / `multi_tenant_isolation`: 4）× 3 言語（`ja`: 9 / `zh`: 8 / `en`: 7）。`--mode offline`（API 不要 100% CI 門禁）および `--mode live`（Gemini / DeepSeek 実測）でサニタイズ済み `reports/eval_report.json`・`reports/eval_report.md` を出力 |
+| **AI Eval 黄金評価スイート（29件 / Smoke 15件）** | [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml), [`run_eval.py`](evals/run_eval.py) | 4 カテゴリ（`sql_governance`: 8 / `security_redteam`: 6 / `react_orchestration`: 11 / `multi_tenant_isolation`: 4）× 3 言語（`ja` / `zh` / `en`）。`score_numeric_grounding()` による数値根拠検証、SQL 欠落プレフィックス自己修復・タイムアウト縮退・間接プロンプト注入隔離を含み、`--mode offline`・`--tier {full,smoke}`・`--mode live` でサニタイズ済み `reports/eval_report.json`・`reports/eval_report.md` を出力 |
 | **オフライン `pytest` 単体テスト（388件）** | [`tests/`](tests/) | Terraform 構造＆Cloud Run IaC、ゲーム登録台帳、`dev`/`ci`/`prod` 分離、SCD2/Contract、Semantic Layer、MCP Server・アダプタ、多チャネル通知・可変タイムアウト、FinOps 可観測性・UI、クロステナント隔離、AI Eval、[`pre_review_check.py`](scripts/pre_review_check.py) を網羅 |
 
 ### 品質ゲート検証証跡 / Data Quality Gate Evidence
@@ -439,8 +442,8 @@ To prevent corrupted records and metric drift from propagating into BI and AI wo
    - **`gitleaks-scan`**: 全履歴の機密情報スキャン。
    - **`docker-build-check`**: ルート [`Dockerfile`](Dockerfile) のビルド検証。
 2. **[`.github/workflows/eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)**（`workflow_dispatch` 手動トリガー専用・最小権限 `permissions: { contents: read }`）
-   - 入力パラメータ：`provider`（`choice`: `gemini` / `deepseek`、デフォルト `gemini`）、`min_pass_rate`（`string`、デフォルト `"0.85"`）。
-   - `uv sync --frozen --only-group agent --no-dev` で軽量セットアップ後、シークレットを環境変数注入して `uv run --no-sync python evals/run_eval.py --mode live --provider "$EVAL_PROVIDER" --min-pass-rate "$EVAL_MIN_PASS_RATE" --output-dir reports` を実行し、`reports/eval_report.*` を Artifact 保存かつ `reports/eval_report.md` を `$GITHUB_STEP_SUMMARY` へ追記して Actions 画面で即座にスコア確認できます。
+   - 入力パラメータ：`provider`（`choice`: `gemini` / `deepseek`、デフォルト `gemini`）、`min_pass_rate`（`string`、デフォルト `"0.85"`）、`tier`（`choice`: `smoke` / `full`、デフォルト `smoke`）。
+   - `uv sync --frozen --only-group agent --no-dev` で軽量セットアップ後、シークレットを環境変数注入して `uv run --no-sync python evals/run_eval.py --mode live --tier "$EVAL_TIER" --provider "$EVAL_PROVIDER" --min-pass-rate "$EVAL_MIN_PASS_RATE" --output-dir reports` を実行し、`reports/eval_report.*` を Artifact 保存かつ `reports/eval_report.md` を `$GITHUB_STEP_SUMMARY` へ追記して Actions 画面で即座にスコア確認できます。
 3. **[`.github/workflows/ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)**（`dbt_project/**`, `games/registry.yaml`, `AGENTS.md`, `llm_sql_reviewer.py` 変更 PR）
    - **`discover-games`**: [`games/registry.yaml`](games/registry.yaml) から `enabled: true` のテナントを検出しマトリクス生成。
    - **`dbt-slim-ci`**: `dbt-ci` SA（WIF）で GCS (`gs://<GCP_PROJECT_ID>-<GAME_SLUG>-dbt-artifacts/prod/manifest.json`) から本番マニフェストを取得し、`dbt build --target ci --select state:modified+ --defer --state "${GITHUB_WORKSPACE}/dbt_project/prod_artifacts" --exclude tag:raw_mock_seed` を実行（初回未存在時は全量 CI ビルドへ自動フォールバック）。
@@ -474,14 +477,16 @@ uv run pre-commit run --all-files
 uv run python scripts/pre_review_check.py
 
 # 3. オフライン AI Eval スイート実行（ゼロ API・CI 同一 100% ゲート、reports/eval_report.json & .md を生成）
-GCP_PROJECT_ID="ci-dummy-project" uv run python evals/run_eval.py --mode offline --output-dir reports
+GCP_PROJECT_ID="ci-dummy-project" uv run python evals/run_eval.py --mode offline --tier full --output-dir reports
+# 15 件のコア Smoke ケースのみ高速実行する場合:
+GCP_PROJECT_ID="ci-dummy-project" uv run python evals/run_eval.py --mode offline --tier smoke --output-dir reports
 
-# 4. 手動ライブ LLM 回帰評価（任意・実 API キーが必要、デフォルト合格基準 0.85）
+# 4. 手動ライブ LLM 回帰評価（任意・実 API キーが必要、低コストな --tier smoke 推奨、デフォルト合格基準 0.85）
 GCP_PROJECT_ID="ci-dummy-project" GEMINI_API_KEY="<YOUR_GEMINI_API_KEY>" \
-  uv run python evals/run_eval.py --mode live --provider gemini --min-pass-rate 0.85 --output-dir reports
+  uv run python evals/run_eval.py --mode live --tier smoke --provider gemini --min-pass-rate 0.85 --output-dir reports
 # DeepSeek の場合:
 # GCP_PROJECT_ID="ci-dummy-project" DEEPSEEK_API_KEY="<YOUR_DEEPSEEK_API_KEY>" \
-#   uv run python evals/run_eval.py --mode live --provider deepseek --min-pass-rate 0.85 --output-dir reports
+#   uv run python evals/run_eval.py --mode live --tier smoke --provider deepseek --min-pass-rate 0.85 --output-dir reports
 
 # 5. ローカル環境変数テンプレートをコピー（.env は gitignored。実キーや本番 ID を絶対にコミットしない）
 cp .env.example .env
@@ -600,7 +605,7 @@ gcloud run services proxy liveops-agent-ui --region=asia-northeast1 --project="$
 | ワークフロー / Workflow | トリガー / Trigger | 主な動作 / Execution Behavior |
 | :--- | :--- | :--- |
 | [`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml) | PR / Push (`main`) / Manual | `uv sync --frozen --all-groups` → `pre-commit run --all-files` → `pytest -v tests/` → `evals/run_eval.py --mode offline --output-dir reports`（100% 門禁＋14日 Artifact）→ Terraform (`fmt`/`validate`/`tflint`/`checkov`) → `gitleaks` → `docker build` |
-| [`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml) | Manual (`workflow_dispatch`) | `uv sync --frozen --only-group agent --no-dev` → `evals/run_eval.py --mode live`（`provider=gemini\|deepseek`, `min_pass_rate=0.85`, 最小権限 `contents: read`）→ `reports/eval_report.*` Artifact 保存＆`$GITHUB_STEP_SUMMARY` 出力 |
+| [`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml) | Manual (`workflow_dispatch`) | `uv sync --frozen --only-group agent --no-dev` → `evals/run_eval.py --mode live`（`tier=smoke\|full`, `provider=gemini\|deepseek`, `min_pass_rate=0.85`, 最小権限 `contents: read`）→ `reports/eval_report.*` Artifact 保存＆`$GITHUB_STEP_SUMMARY` 出力 |
 | [`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml) | dbt/SQL/YAML/Registry 変更 PR / Manual | `discover-games` → `dbt-slim-ci`（`dbt-ci` WIF で `manifest.json` 取得し `state:modified+ --defer --exclude tag:raw_mock_seed`、未存在時は全量ビルド）＋ `llm-sql-review`（`LLM_PROVIDER=gemini\|deepseek` で `LLM SQL Governance Review` 投稿） |
 | [`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml) | PR Close / Daily `03:00 JST` / Manual | `dbt-ci` WIF で `scripts/cleanup_ci_datasets.py` 実行（PR 終了時は `ci_pr_<N>_*`、定時は **72h 超過**の残留 CI データセットを安全削除） |
 | [`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml) | Daily `09:00 JST` / Manual | Job 1（`dbt-runner`）で市場データ取得・`dbt run/test/snapshot`・`manifest.json` 更新 → Job 2（`ai-agent-reader`）で巡検レポート生成・**Step E アラート通知（Slack/Discord/Teams/Generic）**＆HITL KB PR 起票 |
