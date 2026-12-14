@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import inspect
 import json
@@ -9,7 +10,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,7 @@ from text_to_sql_demo import (  # noqa: E402
 
 try:
     from ai_demo import auth as _auth  # noqa: E402
+    from ai_demo import background_jobs as _background_jobs  # noqa: E402
     from ai_demo import dashboard_view as _dashboard_view  # noqa: E402
     from ai_demo import observability as _observability  # noqa: E402
     from ai_demo import onboarding_view as _onboarding_view  # noqa: E402
@@ -67,6 +69,7 @@ try:
     )
 except ImportError:
     import auth as _auth  # noqa: E402
+    import background_jobs as _background_jobs  # noqa: E402
     import dashboard_view as _dashboard_view  # noqa: E402
     import observability as _observability  # noqa: E402
     import onboarding_view as _onboarding_view  # noqa: E402
@@ -467,6 +470,7 @@ def _switch_active_tenant(
     st.session_state["active_game_id"] = cleaned_gid
     st.session_state["current_session"] = _create_empty_session(actor_id)
     st.session_state.pop("copilot_retry_pending_turn", None)
+    st.session_state.pop("copilot_failed_job_notice", None)
     _clear_distill_state()
     _dashboard_view.clear_dashboard_cache()
     st.rerun()
@@ -938,6 +942,7 @@ def _queue_copilot_drilldown(prompt_text: str) -> None:
 
 def _queue_retry_pending_turn() -> None:
     """Flag the latest unanswered user message for re-execution on the next rerun."""
+    st.session_state.pop("copilot_failed_job_notice", None)
     st.session_state["copilot_retry_pending_turn"] = True
 
 
@@ -945,6 +950,7 @@ def _start_new_chat(actor_id: str) -> None:
     """Reset the active chat session, clear pending distillation state, and open Copilot."""
     st.session_state["current_session"] = _create_empty_session(actor_id)
     st.session_state.pop("copilot_retry_pending_turn", None)
+    st.session_state.pop("copilot_failed_job_notice", None)
     _clear_distill_state()
     st.session_state["active_view"] = VIEW_COPILOT
 
@@ -955,6 +961,7 @@ def _open_saved_session(store: WorkspaceStore, actor_id: str, session_id: str) -
     if loaded is not None:
         st.session_state["current_session"] = loaded
         st.session_state.pop("copilot_retry_pending_turn", None)
+        st.session_state.pop("copilot_failed_job_notice", None)
         _clear_distill_state()
         st.session_state["active_view"] = VIEW_COPILOT
 
@@ -1292,6 +1299,7 @@ def _render_sidebar(
                     st.session_state.pop("active_game_id", None)
                     st.session_state.pop("current_session", None)
                     st.session_state.pop("copilot_retry_pending_turn", None)
+                    st.session_state.pop("copilot_failed_job_notice", None)
                     st.session_state.pop("ops_active_section", None)
                     st.session_state.pop("ops_subtab", None)
                     st.session_state.pop("onboarding_panel_expanded", None)
@@ -1319,6 +1327,7 @@ def _render_sidebar(
             st.session_state["active_actor_id"] = selected_actor
             st.session_state["current_session"] = _create_empty_session(selected_actor)
             st.session_state.pop("copilot_retry_pending_turn", None)
+            st.session_state.pop("copilot_failed_job_notice", None)
             _clear_distill_state()
 
         selected_mode = st.segmented_control(
@@ -1417,6 +1426,7 @@ def _render_sidebar(
                                 st.session_state["current_session"] = _create_empty_session(
                                     selected_actor
                                 )
+                                st.session_state.pop("copilot_failed_job_notice", None)
                                 _clear_distill_state()
                             st.rerun()
         else:
@@ -1499,7 +1509,16 @@ def _format_fast_mode_question(
     return formatted
 
 
-def _execute_fast_turn(
+class _FastTurnError(RuntimeError):
+    """UI-free fast-mode failure carrying an optional blocked SQL snippet."""
+
+    def __init__(self, user_message: str, *, blocked_sql: str = "") -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.blocked_sql = blocked_sql
+
+
+def _run_fast_turn_worker(
     question: str,
     selected_provider: str,
     project_id: str,
@@ -1509,15 +1528,24 @@ def _execute_fast_turn(
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
     *,
+    schema_yml: str | None = None,
+    bq_client: Any | None = None,
+    bq_client_factory: Callable[[str, str], Any] | None = None,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
-) -> dict[str, Any] | None:
-    """Execute single-step Text-to-SQL turn and return an assistant message dict."""
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute single-step Text-to-SQL turn without any Streamlit API calls."""
     _assert_tenant_allowed(
         tenant_config,
         allowed_game_ids,
         enforce_ownership=enforce_ownership,
     )
+
+    def _emit_progress(step_text: str) -> None:
+        if on_progress is not None:
+            on_progress(step_text)
+
     started_at = time.monotonic()
     trace_id = uuid.uuid4().hex[:12]
     active_game_id = (
@@ -1557,111 +1585,113 @@ def _execute_fast_turn(
             ),
         )
 
+    _emit_progress("dbt marts メタデータを読み込み中…")
     try:
-        schema_yml = get_dbt_metadata()
+        resolved_schema_yml = schema_yml if schema_yml is not None else load_dbt_metadata()
     except OSError as exc:
-        st.error(f"dbt marts メタデータの読み込みに失敗しました：{exc}")
-        return None
+        raise _FastTurnError(f"dbt marts メタデータの読み込みに失敗しました：{exc}") from exc
 
-    with st.spinner("読み取り専用 BigQuery SQL を生成・検証中..."):
-        try:
-            optional_sql_kwargs = (
-                {"game_id": active_game_id, "tenant_config": tenant_config}
-                if tenant_config is not None
-                else {}
-            )
-            sql_result = _call_with_supported_kwargs(
-                generate_sql_with_meta,
-                optional_kwargs=optional_sql_kwargs,
-                project_id=project_id,
-                schema_yml=schema_yml,
-                question=effective_question,
-                provider=selected_provider,
-            )
-        except Exception as exc:
-            _record_fast_telemetry(
-                model_used=selected_provider,
-                fallback_triggered=False,
-                tool_calls_count=0,
-                bytes_billed_total=0,
-                security_violations=0,
-                llm_steps=1,
-                failure_category="provider_error",
-            )
-            st.error(f"SQL 生成エラー：{exc}")
-            return None
+    _emit_progress("読み取り専用 BigQuery SQL を生成・検証中…")
+    try:
+        optional_sql_kwargs = (
+            {"game_id": active_game_id, "tenant_config": tenant_config}
+            if tenant_config is not None
+            else {}
+        )
+        sql_result = _call_with_supported_kwargs(
+            generate_sql_with_meta,
+            optional_kwargs=optional_sql_kwargs,
+            project_id=project_id,
+            schema_yml=resolved_schema_yml,
+            question=effective_question,
+            provider=selected_provider,
+        )
+    except Exception as exc:
+        _record_fast_telemetry(
+            model_used=selected_provider,
+            fallback_triggered=False,
+            tool_calls_count=0,
+            bytes_billed_total=0,
+            security_violations=0,
+            llm_steps=1,
+            failure_category="provider_error",
+        )
+        raise _FastTurnError(f"SQL 生成エラー：{exc}") from exc
 
-        try:
-            safe_sql = validate_read_only_sql(sql_result.text, project_id)
-        except ValueError as exc:
-            _record_fast_telemetry(
-                model_used=f"{sql_result.provider}/{sql_result.model}",
-                fallback_triggered=bool(sql_result.used_fallback),
-                tool_calls_count=0,
-                bytes_billed_total=0,
-                security_violations=1,
-                llm_steps=1,
-                failure_category="security_violation",
-            )
-            st.error(f"読み取り専用ガードレールによりブロックされました：{exc}")
-            raw_preview = extract_sql(sql_result.text)
-            if raw_preview:
-                with st.expander("エージェント思考・ツール実行ログ", expanded=False):
-                    st.markdown("**ブロックされた出力（未実行）**")
-                    st.code(raw_preview, language="sql")
-            return None
+    try:
+        safe_sql = validate_read_only_sql(sql_result.text, project_id)
+    except ValueError as exc:
+        _record_fast_telemetry(
+            model_used=f"{sql_result.provider}/{sql_result.model}",
+            fallback_triggered=bool(sql_result.used_fallback),
+            tool_calls_count=0,
+            bytes_billed_total=0,
+            security_violations=1,
+            llm_steps=1,
+            failure_category="security_violation",
+        )
+        raw_preview = extract_sql(sql_result.text)
+        raise _FastTurnError(
+            f"読み取り専用ガードレールによりブロックされました：{exc}",
+            blocked_sql=raw_preview,
+        ) from exc
 
-    with st.spinner("BigQuery クエリを実行中（課金上限 100 MB）..."):
-        try:
-            bq_client = get_bq_client(project_id, bq_location)
-            rows, bytes_processed, bytes_billed = run_safe_query(bq_client, safe_sql)
-        except Exception as exc:
-            _record_fast_telemetry(
-                model_used=f"{sql_result.provider}/{sql_result.model}",
-                fallback_triggered=bool(sql_result.used_fallback),
-                tool_calls_count=1,
-                bytes_billed_total=0,
-                security_violations=0,
-                llm_steps=1,
-                failure_category="provider_error",
-            )
-            st.error(f"BigQuery 実行／コストガードレールエラー：{exc}")
-            with st.expander("エージェント思考・ツール実行ログ", expanded=False):
-                st.code(safe_sql, language="sql")
-            return None
+    _emit_progress("BigQuery クエリを実行中（課金上限 100 MB）…")
+    try:
+        if bq_client is not None:
+            resolved_bq_client = bq_client
+        elif bq_client_factory is not None:
+            resolved_bq_client = bq_client_factory(project_id, bq_location)
+        else:
+            resolved_bq_client = bigquery.Client(project=project_id, location=bq_location)
+        rows, bytes_processed, bytes_billed = run_safe_query(resolved_bq_client, safe_sql)
+    except Exception as exc:
+        _record_fast_telemetry(
+            model_used=f"{sql_result.provider}/{sql_result.model}",
+            fallback_triggered=bool(sql_result.used_fallback),
+            tool_calls_count=1,
+            bytes_billed_total=0,
+            security_violations=0,
+            llm_steps=1,
+            failure_category="provider_error",
+        )
+        raise _FastTurnError(
+            f"BigQuery 実行／コストガードレールエラー：{exc}",
+            blocked_sql=safe_sql,
+        ) from exc
 
-    with st.spinner("運営インサイトを要約中..."):
-        try:
-            optional_summary_kwargs = (
-                {
-                    "game_id": active_game_id,
-                    "tenant_config": tenant_config,
-                    "dynamic_kb_docs": dynamic_kb_docs,
-                }
-                if tenant_config is not None
-                else {}
-            )
-            summary_result = _call_with_supported_kwargs(
-                summarize_answer_with_meta,
-                optional_kwargs=optional_summary_kwargs,
-                question=effective_question,
-                sql=safe_sql,
-                rows=rows,
-                provider=selected_provider,
-            )
-        except Exception as exc:
-            _record_fast_telemetry(
-                model_used=f"{sql_result.provider}/{sql_result.model}",
-                fallback_triggered=bool(sql_result.used_fallback),
-                tool_calls_count=1,
-                bytes_billed_total=int(bytes_billed or 0),
-                security_violations=0,
-                llm_steps=2,
-                failure_category="provider_error",
-            )
-            st.error(f"回答サマリー生成エラー：{exc}")
-            return None
+    _emit_progress("運営インサイトを要約中…")
+    try:
+        optional_summary_kwargs = (
+            {
+                "game_id": active_game_id,
+                "tenant_config": tenant_config,
+                "dynamic_kb_docs": dynamic_kb_docs,
+            }
+            if tenant_config is not None
+            else {}
+        )
+        summary_result = _call_with_supported_kwargs(
+            summarize_answer_with_meta,
+            optional_kwargs=optional_summary_kwargs,
+            question=effective_question,
+            sql=safe_sql,
+            rows=rows,
+            provider=selected_provider,
+        )
+    except Exception as exc:
+        _record_fast_telemetry(
+            model_used=f"{sql_result.provider}/{sql_result.model}",
+            fallback_triggered=bool(sql_result.used_fallback),
+            tool_calls_count=1,
+            bytes_billed_total=int(bytes_billed or 0),
+            security_violations=0,
+            llm_steps=2,
+            failure_category="provider_error",
+        )
+        raise _FastTurnError(f"回答サマリー生成エラー：{exc}") from exc
 
+    _emit_progress("回答メタデータを整理中…")
     _, answer_masked = mask_pii_data(str(summary_result.text or "").strip())
     total_masked_pii += answer_masked
     elapsed = round(time.monotonic() - started_at, 2)
@@ -1695,7 +1725,58 @@ def _execute_fast_turn(
     )
 
 
-def _execute_react_turn(
+def _execute_fast_turn(
+    question: str,
+    selected_provider: str,
+    project_id: str,
+    bq_location: str,
+    attachments: list[ParsedAttachment],
+    telemetry_store: Any | None = None,
+    game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    enforce_ownership: bool = False,
+) -> dict[str, Any] | None:
+    """Execute single-step Text-to-SQL turn synchronously in UI and return an assistant message."""
+    _assert_tenant_allowed(
+        tenant_config,
+        allowed_game_ids,
+        enforce_ownership=enforce_ownership,
+    )
+    try:
+        schema_yml = get_dbt_metadata()
+    except OSError as exc:
+        st.error(f"dbt marts メタデータの読み込みに失敗しました：{exc}")
+        return None
+
+    with st.spinner("読み取り専用 BigQuery SQL を生成・検証・実行中..."):
+        try:
+            return _run_fast_turn_worker(
+                question=question,
+                selected_provider=selected_provider,
+                project_id=project_id,
+                bq_location=bq_location,
+                attachments=attachments,
+                telemetry_store=telemetry_store,
+                game_id=game_id,
+                tenant_config=tenant_config,
+                schema_yml=schema_yml,
+                bq_client_factory=get_bq_client,
+                allowed_game_ids=allowed_game_ids,
+                enforce_ownership=enforce_ownership,
+            )
+        except _FastTurnError as exc:
+            st.error(exc.user_message)
+            if exc.blocked_sql:
+                with st.expander("エージェント思考・ツール実行ログ", expanded=False):
+                    if "ガードレール" in exc.user_message:
+                        st.markdown("**ブロックされた出力（未実行）**")
+                    st.code(exc.blocked_sql, language="sql")
+            return None
+
+
+def _run_react_turn_worker(
     question: str,
     selected_provider: str,
     project_id: str,
@@ -1709,41 +1790,48 @@ def _execute_react_turn(
     tenant_config: _tenant_config.TenantConfig | None = None,
     tool_backend: str | None = None,
     *,
+    bq_client: Any | None = None,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
-) -> dict[str, Any] | None:
-    """Execute bounded ReAct turn with history, attachments, tenant KB, and durable memory."""
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute bounded ReAct turn without any Streamlit API calls."""
     _assert_tenant_allowed(
         tenant_config,
         allowed_game_ids,
         enforce_ownership=enforce_ownership,
     )
-    with st.spinner("自律型 ReAct エージェントが推論・データ検証を実行中..."):
-        try:
-            bq_client = get_bq_client(project_id, bq_location)
-            dynamic_kb_docs = tenant_config.kb_docs_override if tenant_config is not None else None
-            result = run_react_agent(
-                question=question,
-                provider=selected_provider,
-                bq_client=bq_client,
-                project_id=project_id,
-                bq_location=bq_location,
-                chat_history=chat_history,
-                attachments=attachments or None,
-                memory_store=store,
-                actor_id=actor_id,
-                game_id=game_id,
-                telemetry_store=telemetry_store,
-                tool_backend=tool_backend,
-                tenant_config=tenant_config,
-                dynamic_kb_docs=dynamic_kb_docs,
-            )
-        except SecurityViolationError as exc:
-            st.error(f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}")
-            return None
-        except Exception as exc:
-            st.error(f"ReAct エージェント実行エラー：{exc}")
-            return None
+    if on_progress is not None:
+        on_progress("自律型 ReAct エージェントの推論を開始しています…")
+
+    resolved_bq_client = (
+        bq_client
+        if bq_client is not None
+        else bigquery.Client(project=project_id, location=bq_location)
+    )
+    dynamic_kb_docs = tenant_config.kb_docs_override if tenant_config is not None else None
+    optional_react_kwargs: dict[str, Any] = {}
+    if on_progress is not None:
+        optional_react_kwargs["on_progress"] = on_progress
+
+    result = _call_with_supported_kwargs(
+        run_react_agent,
+        optional_kwargs=optional_react_kwargs,
+        question=question,
+        provider=selected_provider,
+        bq_client=resolved_bq_client,
+        project_id=project_id,
+        bq_location=bq_location,
+        chat_history=chat_history,
+        attachments=attachments or None,
+        memory_store=store,
+        actor_id=actor_id,
+        game_id=game_id,
+        telemetry_store=telemetry_store,
+        tool_backend=tool_backend,
+        tenant_config=tenant_config,
+        dynamic_kb_docs=dynamic_kb_docs,
+    )
 
     meta_payload: dict[str, Any] = {
         "mode": MODE_REACT,
@@ -1763,10 +1851,64 @@ def _execute_react_turn(
     if isinstance(result.get("telemetry"), dict):
         meta_payload["telemetry"] = result["telemetry"]
 
+    if on_progress is not None:
+        on_progress("最終回答を保存中…")
+
     return _build_assistant_message(
         str(result.get("answer") or ""),
         meta=meta_payload,
     )
+
+
+def _execute_react_turn(
+    question: str,
+    selected_provider: str,
+    project_id: str,
+    bq_location: str,
+    chat_history: list[dict[str, Any]],
+    attachments: list[ParsedAttachment],
+    store: WorkspaceStore,
+    actor_id: str,
+    telemetry_store: Any | None = None,
+    game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    tool_backend: str | None = None,
+    *,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    enforce_ownership: bool = False,
+) -> dict[str, Any] | None:
+    """Execute bounded ReAct turn synchronously in UI with spinner and error alerts."""
+    _assert_tenant_allowed(
+        tenant_config,
+        allowed_game_ids,
+        enforce_ownership=enforce_ownership,
+    )
+    with st.spinner("自律型 ReAct エージェントが推論・データ検証を実行中..."):
+        try:
+            bq_client = get_bq_client(project_id, bq_location)
+            return _run_react_turn_worker(
+                question=question,
+                selected_provider=selected_provider,
+                project_id=project_id,
+                bq_location=bq_location,
+                chat_history=chat_history,
+                attachments=attachments,
+                store=store,
+                actor_id=actor_id,
+                telemetry_store=telemetry_store,
+                game_id=game_id,
+                tenant_config=tenant_config,
+                tool_backend=tool_backend,
+                bq_client=bq_client,
+                allowed_game_ids=allowed_game_ids,
+                enforce_ownership=enforce_ownership,
+            )
+        except SecurityViolationError as exc:
+            st.error(f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}")
+            return None
+        except Exception as exc:
+            st.error(f"ReAct エージェント実行エラー：{exc}")
+            return None
 
 
 def _render_hitl_distillation_panel(
@@ -1930,6 +2072,465 @@ def _render_hitl_distillation_panel(
     if cancel_clicked:
         _clear_distill_state()
         st.rerun()
+
+
+def _sync_session_from_job(
+    store: WorkspaceStore,
+    actor_id: str,
+    job: _background_jobs.CopilotJob,
+    current_session: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the newest persisted session snapshot from job/store and update session state."""
+    loaded = store.load_session(actor_id, job.session_id)
+    saved = job.saved_session
+
+    candidate: dict[str, Any] | None = None
+    if isinstance(saved, dict) and isinstance(loaded, dict):
+        saved_len = len(saved.get("messages") or [])
+        loaded_len = len(loaded.get("messages") or [])
+        candidate = loaded if loaded_len > saved_len else copy.deepcopy(saved)
+    elif isinstance(saved, dict):
+        candidate = copy.deepcopy(saved)
+    elif isinstance(loaded, dict):
+        candidate = loaded
+    elif isinstance(current_session, dict):
+        candidate = current_session
+
+    if candidate is not None:
+        st.session_state["current_session"] = candidate
+    return candidate
+
+
+def _sync_copilot_session_jobs(
+    *,
+    store: WorkspaceStore,
+    actor_id: str,
+    game_id: str,
+    current_session: dict[str, Any],
+) -> dict[str, Any]:
+    """Consume finished unacknowledged background jobs matching current_session."""
+    if not _background_jobs.is_background_copilot_enabled():
+        return current_session
+    session_id = str(current_session.get("session_id") or "").strip()
+    if not session_id:
+        return current_session
+
+    manager = _background_jobs.get_copilot_job_manager()
+    pending_jobs = manager.list_jobs_for_actor(
+        actor_id=actor_id,
+        game_id=game_id,
+        include_acknowledged=False,
+    )
+    updated_session = current_session
+    for job in pending_jobs:
+        if job.session_id != session_id:
+            continue
+        if job.status == "completed":
+            synced = _sync_session_from_job(store, actor_id, job, updated_session)
+            if synced is not None:
+                updated_session = synced
+            st.session_state.pop("copilot_failed_job_notice", None)
+            manager.acknowledge_job(job.job_id, actor_id=actor_id)
+        elif job.status == "failed":
+            loaded = store.load_session(actor_id, session_id)
+            if isinstance(loaded, dict) and len(loaded.get("messages") or []) >= len(
+                updated_session.get("messages") or []
+            ):
+                st.session_state["current_session"] = loaded
+                updated_session = loaded
+            st.session_state["copilot_failed_job_notice"] = {
+                "session_id": session_id,
+                "error_message": job.error_message,
+            }
+            manager.acknowledge_job(job.job_id, actor_id=actor_id)
+    return updated_session
+
+
+def _navigate_to_copilot_job(
+    store: WorkspaceStore,
+    actor_id: str,
+    session_id: str,
+    *,
+    job_id: str | None = None,
+    sync_job: _background_jobs.CopilotJob | None = None,
+    failed_error: str | None = None,
+) -> None:
+    """Button callback to open a background job's session in the AI Copilot view."""
+    manager = _background_jobs.get_copilot_job_manager()
+    if sync_job is not None:
+        _sync_session_from_job(
+            store,
+            actor_id,
+            sync_job,
+            st.session_state.get("current_session"),
+        )
+        st.session_state.pop("copilot_failed_job_notice", None)
+        manager.acknowledge_job(sync_job.job_id, actor_id=actor_id)
+    else:
+        loaded = store.load_session(actor_id, session_id)
+        if loaded is not None:
+            st.session_state["current_session"] = loaded
+        if failed_error is not None and job_id:
+            st.session_state["copilot_failed_job_notice"] = {
+                "session_id": session_id,
+                "error_message": failed_error,
+            }
+            manager.acknowledge_job(job_id, actor_id=actor_id)
+        else:
+            st.session_state.pop("copilot_failed_job_notice", None)
+
+    st.session_state.pop("copilot_retry_pending_turn", None)
+    _clear_distill_state()
+    st.session_state["active_view"] = VIEW_COPILOT
+
+
+@st.fragment(run_every="2s")
+def _render_non_copilot_polling_banner_fragment(
+    *,
+    store: WorkspaceStore,
+    actor_id: str,
+    game_id: str,
+) -> None:
+    """Poll running background Copilot jobs every 2s outside the active session."""
+    manager = _background_jobs.get_copilot_job_manager()
+    jobs = manager.list_jobs_for_actor(actor_id=actor_id, game_id=game_id)
+    running_now = [job for job in jobs if job.status == "running"]
+    if not running_now:
+        st.rerun(scope="app")
+        return
+
+    job = running_now[0]
+    elapsed = max(0, int(time.monotonic() - job.started_at))
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            with st.container():
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    st.badge(
+                        "バックグラウンド実行中",
+                        icon=":material/sync:",
+                        color="blue",
+                    )
+                    st.markdown(
+                        f"**AI コパイロットがバックグラウンドで分析中…（経過 {elapsed} 秒）**"
+                    )
+                detail_parts: list[str] = []
+                if job.question_preview:
+                    detail_parts.append(f"質問: {job.question_preview}")
+                if job.progress_steps:
+                    detail_parts.append(f"現在: {job.progress_steps[-1]}")
+                if detail_parts:
+                    st.caption(" | ".join(detail_parts))
+            if st.button(
+                "AI コパイロットへ戻る",
+                key="bg_banner_back_to_copilot_btn",
+                icon=":material/smart_toy:",
+                width="content",
+                on_click=_navigate_to_copilot_job,
+                args=(store, actor_id, job.session_id),
+            ):
+                st.rerun(scope="app")
+
+
+def _render_background_status_banner(
+    *,
+    store: WorkspaceStore,
+    actor_id: str,
+    game_id: str,
+) -> None:
+    """Render top background status bar on non-Copilot views (polling only when running)."""
+    manager = _background_jobs.get_copilot_job_manager()
+    jobs = manager.list_jobs_for_actor(actor_id=actor_id, game_id=game_id)
+    running_jobs = [job for job in jobs if job.status == "running"]
+    if running_jobs:
+        _render_non_copilot_polling_banner_fragment(
+            store=store,
+            actor_id=actor_id,
+            game_id=game_id,
+        )
+        return
+
+    unack_completed = [job for job in jobs if job.status == "completed" and not job.acknowledged]
+    if unack_completed:
+        job = unack_completed[0]
+        with st.container(border=True):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                with st.container():
+                    with st.container(horizontal=True, vertical_alignment="center"):
+                        st.badge(
+                            "完了",
+                            icon=":material/check_circle:",
+                            color="green",
+                        )
+                        st.markdown("**バックグラウンド分析が完了しました**")
+                    if job.question_preview:
+                        st.caption(f"質問: {job.question_preview}")
+                st.button(
+                    "結果を見る",
+                    key=f"bg_view_result_btn_{job.job_id}",
+                    icon=":material/visibility:",
+                    type="primary",
+                    width="content",
+                    on_click=_navigate_to_copilot_job,
+                    args=(store, actor_id, job.session_id),
+                    kwargs={"sync_job": job},
+                )
+        return
+
+    unack_failed = [job for job in jobs if job.status == "failed" and not job.acknowledged]
+    if unack_failed:
+        job = unack_failed[0]
+        with st.container(border=True):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                with st.container():
+                    with st.container(horizontal=True, vertical_alignment="center"):
+                        st.badge(
+                            "エラー",
+                            icon=":material/error:",
+                            color="red",
+                        )
+                        st.markdown("**バックグラウンド分析がエラーで停止しました**")
+                    if job.question_preview:
+                        st.caption(f"質問: {job.question_preview}")
+                st.button(
+                    "AI コパイロットへ戻る",
+                    key=f"bg_view_failed_btn_{job.job_id}",
+                    icon=":material/smart_toy:",
+                    width="content",
+                    on_click=_navigate_to_copilot_job,
+                    args=(store, actor_id, job.session_id),
+                    kwargs={"job_id": job.job_id, "failed_error": job.error_message},
+                )
+
+
+@st.fragment(run_every="2s")
+def _render_copilot_session_polling_fragment(
+    *,
+    manager: _background_jobs.CopilotJobManager,
+    store: WorkspaceStore,
+    actor_id: str,
+    job_id: str,
+) -> None:
+    """Poll active Copilot session job every 2s and trigger app rerun on completion."""
+    latest_job = manager.get_job(job_id, actor_id=actor_id)
+    if latest_job is None:
+        st.rerun(scope="app")
+        return
+
+    if latest_job.status == "running":
+        elapsed = max(0, int(time.monotonic() - latest_job.started_at))
+        with st.chat_message("assistant"):
+            status_box = st.status(
+                f":shimmer[バックグラウンドで分析中…]（経過 {elapsed} 秒）",
+                expanded=True,
+                state="running",
+            )
+            status_box.caption("バックグラウンドで分析中…（他のタブに移動しても処理は継続します）")
+            if latest_job.progress_steps:
+                for step in latest_job.progress_steps[-5:]:
+                    status_box.markdown(f"- {step}")
+            else:
+                status_box.caption("処理を開始しています…")
+        return
+
+    if latest_job.status == "completed":
+        _sync_session_from_job(
+            store,
+            actor_id,
+            latest_job,
+            st.session_state.get("current_session"),
+        )
+        st.session_state.pop("copilot_failed_job_notice", None)
+        manager.acknowledge_job(latest_job.job_id, actor_id=actor_id)
+        st.rerun(scope="app")
+        return
+
+    st.session_state["copilot_failed_job_notice"] = {
+        "session_id": latest_job.session_id,
+        "error_message": latest_job.error_message,
+    }
+    manager.acknowledge_job(latest_job.job_id, actor_id=actor_id)
+    st.rerun(scope="app")
+
+
+def _submit_background_turn(
+    question_text: str,
+    raw_files: list[tuple[str, bytes, str]],
+    selected_provider: str,
+    selected_mode: str,
+    store: WorkspaceStore,
+    actor_id: str,
+    current_session: dict[str, Any],
+    history_messages: list[dict[str, Any]],
+    telemetry_store: Any | None = None,
+    game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    enforce_ownership: bool = False,
+    retry_existing: bool = False,
+) -> bool:
+    """Validate inputs/env on UI thread, persist user turn, and enqueue background job."""
+    _assert_tenant_allowed(
+        tenant_config,
+        allowed_game_ids,
+        enforce_ownership=enforce_ownership,
+    )
+    parsed_attachments: list[ParsedAttachment] = []
+    if not retry_existing and raw_files:
+        try:
+            parsed_attachments = parse_attachments(raw_files)
+        except Exception as exc:
+            st.error(f"添付ファイルの解析に失敗しました：{exc}")
+            return False
+
+    if not question_text:
+        st.warning("質問を入力するか、有効なファイルを添付してください。")
+        return False
+
+    project_id_override = (
+        (getattr(tenant_config, "gcp_project_id", "") or "").strip()
+        if tenant_config is not None
+        else ""
+    )
+    bq_location_override = (
+        (getattr(tenant_config, "bq_location", "") or "").strip()
+        if tenant_config is not None
+        else ""
+    )
+    env_config = _validate_runtime_env(
+        selected_provider,
+        project_id_override=project_id_override,
+        bq_location_override=bq_location_override,
+    )
+    if env_config is None:
+        return False
+    project_id, bq_location = env_config
+
+    active_game_id = (
+        tenant_config.game_id if tenant_config is not None else _resolve_active_game_id(game_id)
+    )
+    manager = _background_jobs.get_copilot_job_manager()
+    existing_session_id = str(current_session.get("session_id") or "").strip()
+    if existing_session_id and (
+        manager.get_active_job_for_session(
+            actor_id=actor_id,
+            game_id=active_game_id,
+            session_id=existing_session_id,
+        )
+        is not None
+    ):
+        st.warning("現在このセッションでは別の分析が実行中です。完了までお待ちください。")
+        return False
+
+    schema_yml: str | None = None
+    if selected_mode != MODE_REACT:
+        try:
+            schema_yml = get_dbt_metadata()
+        except OSError as exc:
+            st.error(f"dbt marts メタデータの読み込みに失敗しました：{exc}")
+            return False
+
+    bq_client = get_bq_client(project_id, bq_location)
+    active_telemetry_store = (
+        telemetry_store if telemetry_store is not None else _create_telemetry_store(store)
+    )
+    effective_tool_backend: str | None = None
+    if tenant_config is not None:
+        effective_tool_backend, _ = _resolve_effective_tool_backend(tenant_config)
+
+    if retry_existing:
+        persisted_session = (
+            dict(current_session)
+            if isinstance(current_session, dict)
+            else _create_empty_session(actor_id)
+        )
+        existing_msgs = list(persisted_session.get("messages") or [])
+        if existing_msgs and str(existing_msgs[-1].get("role") or "").strip().lower() == "user":
+            user_msg = dict(existing_msgs[-1])
+            if not persisted_session.get("session_id"):
+                persisted_session["actor_id"] = actor_id
+                persisted_session = store.save_session(actor_id, persisted_session)
+        else:
+            user_msg = _build_user_message(question_text, [])
+            persisted_session = _append_message_and_save_session(
+                store=store,
+                actor_id=actor_id,
+                session_data=persisted_session,
+                message=user_msg,
+            )
+    else:
+        user_msg = _build_user_message(question_text, parsed_attachments)
+        persisted_session = _append_message_and_save_session(
+            store=store,
+            actor_id=actor_id,
+            session_data=current_session,
+            message=user_msg,
+        )
+
+    st.session_state["current_session"] = persisted_session
+    st.session_state.pop("copilot_failed_job_notice", None)
+    persisted_session_id = str(persisted_session.get("session_id") or "").strip()
+    history_snapshot = copy.deepcopy(list(history_messages))
+
+    def _worker_fn(on_progress: Callable[[str], None]) -> dict[str, Any]:
+        if selected_mode == MODE_REACT:
+            try:
+                return _run_react_turn_worker(
+                    question=question_text,
+                    selected_provider=selected_provider,
+                    project_id=project_id,
+                    bq_location=bq_location,
+                    chat_history=history_snapshot,
+                    attachments=parsed_attachments,
+                    store=store,
+                    actor_id=actor_id,
+                    telemetry_store=active_telemetry_store,
+                    game_id=active_game_id,
+                    tenant_config=tenant_config,
+                    tool_backend=effective_tool_backend,
+                    bq_client=bq_client,
+                    allowed_game_ids=allowed_game_ids,
+                    enforce_ownership=enforce_ownership,
+                    on_progress=on_progress,
+                )
+            except SecurityViolationError as exc:
+                raise RuntimeError(
+                    f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}"
+                ) from exc
+            except Exception as exc:
+                raise RuntimeError(f"ReAct エージェント実行エラー：{exc}") from exc
+
+        return _run_fast_turn_worker(
+            question=user_msg["content"],
+            selected_provider=selected_provider,
+            project_id=project_id,
+            bq_location=bq_location,
+            attachments=parsed_attachments,
+            telemetry_store=active_telemetry_store,
+            game_id=active_game_id,
+            tenant_config=tenant_config,
+            schema_yml=schema_yml,
+            bq_client=bq_client,
+            allowed_game_ids=allowed_game_ids,
+            enforce_ownership=enforce_ownership,
+            on_progress=on_progress,
+        )
+
+    try:
+        manager.submit_job(
+            actor_id=actor_id,
+            game_id=active_game_id,
+            session_id=persisted_session_id,
+            question=user_msg["content"],
+            mode=selected_mode,
+            worker_fn=_worker_fn,
+            store=store,
+            base_session=persisted_session,
+        )
+    except _background_jobs.DuplicateSessionJobError:
+        st.warning("現在このセッションでは別の分析が実行中です。完了までお待ちください。")
+        return False
+    return True
 
 
 def _run_submitted_turn(
@@ -2111,6 +2712,67 @@ def _render_copilot_view(
     if flash_success:
         st.success(str(flash_success))
 
+    bg_enabled = _background_jobs.is_background_copilot_enabled()
+    if bg_enabled:
+        current_session = _sync_copilot_session_jobs(
+            store=store,
+            actor_id=actor_id,
+            game_id=tenant_cfg.game_id,
+            current_session=current_session,
+        )
+
+    current_session_id = str(current_session.get("session_id") or "").strip()
+    manager = _background_jobs.get_copilot_job_manager() if bg_enabled else None
+    active_session_job = (
+        manager.get_active_job_for_session(
+            actor_id=actor_id,
+            game_id=tenant_cfg.game_id,
+            session_id=current_session_id,
+        )
+        if manager is not None and current_session_id
+        else None
+    )
+
+    if manager is not None and active_session_job is None:
+        other_jobs = [
+            job
+            for job in manager.list_jobs_for_actor(
+                actor_id=actor_id,
+                game_id=tenant_cfg.game_id,
+            )
+            if job.session_id != current_session_id
+        ]
+        other_running = [job for job in other_jobs if job.status == "running"]
+        other_completed = [
+            job for job in other_jobs if job.status == "completed" and not job.acknowledged
+        ]
+        if other_running:
+            _render_non_copilot_polling_banner_fragment(
+                store=store,
+                actor_id=actor_id,
+                game_id=tenant_cfg.game_id,
+            )
+        elif other_completed:
+            other_job = other_completed[0]
+            with st.container(border=True):
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    with st.container():
+                        with st.container(horizontal=True, vertical_alignment="center"):
+                            st.badge("完了", icon=":material/check_circle:", color="green")
+                            st.markdown("**別の会話でバックグラウンド分析が完了しました**")
+                        if other_job.question_preview:
+                            st.caption(f"質問: {other_job.question_preview}")
+                    st.button(
+                        "結果を見る",
+                        key=f"copilot_other_result_btn_{other_job.job_id}",
+                        icon=":material/visibility:",
+                        type="primary",
+                        width="content",
+                        on_click=_navigate_to_copilot_job,
+                        args=(store, actor_id, other_job.session_id),
+                        kwargs={"sync_job": other_job},
+                    )
+
     history_messages = list(current_session.get("messages") or [])
     has_pending_user_turn = (
         bool(history_messages)
@@ -2125,7 +2787,7 @@ def _render_copilot_view(
     suggestions_slot = st.empty()
     quick_prompts = _build_copilot_quick_prompts(tenant_cfg)
     selected_pill: str | None = None
-    if not history_messages:
+    if not history_messages and active_session_job is None:
         with suggestions_slot.container():
             st.caption(f"{tenant_cfg.display_name} のデータ分析・離脱要因調査を開始できます。")
             selected_pill = st.pills(
@@ -2139,6 +2801,7 @@ def _render_copilot_view(
         "運営に関する質問を入力、または画像 / PDF / CSV / TXT を添付してください...",
         accept_file="multiple",
         file_type=list(ALLOWED_UPLOAD_TYPES),
+        disabled=active_session_job is not None,
         key="chat_input",
     )
     pending_preset = st.session_state.pop("pending_preset_question", None)
@@ -2166,8 +2829,25 @@ def _render_copilot_view(
     else:
         question_text, raw_files = "", []
 
-    if not (question_text or raw_files) and has_pending_user_turn:
+    if active_session_job is not None and manager is not None:
+        _render_copilot_session_polling_fragment(
+            manager=manager,
+            store=store,
+            actor_id=actor_id,
+            job_id=active_session_job.job_id,
+        )
+
+    if not (question_text or raw_files) and has_pending_user_turn and active_session_job is None:
+        failed_notice = st.session_state.get("copilot_failed_job_notice")
+        failed_error_text = ""
+        if (
+            isinstance(failed_notice, dict)
+            and str(failed_notice.get("session_id") or "") == current_session_id
+        ):
+            failed_error_text = str(failed_notice.get("error_message") or "").strip()
         with st.chat_message("assistant"):
+            if failed_error_text:
+                st.error(failed_error_text)
             with st.container(border=True):
                 st.caption(
                     "直前の質問は保持されています（回答生成が途中で中断されたか、"
@@ -2183,33 +2863,57 @@ def _render_copilot_view(
                 )
 
     if question_text or raw_files:
-        suggestions_slot.empty()
-        _clear_distill_state()
-        turn_saved = _run_submitted_turn(
-            question_text=question_text,
-            raw_files=raw_files,
-            selected_provider=selected_provider,
-            selected_mode=selected_mode,
-            store=store,
-            actor_id=actor_id,
-            current_session=current_session,
-            history_messages=execution_history,
-            telemetry_store=telemetry_store,
-            game_id=tenant_cfg.game_id,
-            tenant_config=tenant_cfg,
-            allowed_game_ids=allowed_game_ids,
-            enforce_ownership=enforce_ownership,
-            retry_existing=retry_existing,
-        )
-        if turn_saved:
-            st.rerun()
+        if active_session_job is not None:
+            st.warning("現在このセッションでは別の分析が実行中です。完了までお待ちください。")
+        else:
+            suggestions_slot.empty()
+            _clear_distill_state()
+            if bg_enabled:
+                turn_submitted = _submit_background_turn(
+                    question_text=question_text,
+                    raw_files=raw_files,
+                    selected_provider=selected_provider,
+                    selected_mode=selected_mode,
+                    store=store,
+                    actor_id=actor_id,
+                    current_session=current_session,
+                    history_messages=execution_history,
+                    telemetry_store=telemetry_store,
+                    game_id=tenant_cfg.game_id,
+                    tenant_config=tenant_cfg,
+                    allowed_game_ids=allowed_game_ids,
+                    enforce_ownership=enforce_ownership,
+                    retry_existing=retry_existing,
+                )
+                if turn_submitted:
+                    st.rerun()
+            else:
+                turn_saved = _run_submitted_turn(
+                    question_text=question_text,
+                    raw_files=raw_files,
+                    selected_provider=selected_provider,
+                    selected_mode=selected_mode,
+                    store=store,
+                    actor_id=actor_id,
+                    current_session=current_session,
+                    history_messages=execution_history,
+                    telemetry_store=telemetry_store,
+                    game_id=tenant_cfg.game_id,
+                    tenant_config=tenant_cfg,
+                    allowed_game_ids=allowed_game_ids,
+                    enforce_ownership=enforce_ownership,
+                    retry_existing=retry_existing,
+                )
+                if turn_saved:
+                    st.rerun()
 
-    _render_hitl_distillation_panel(
-        store,
-        actor_id,
-        current_session,
-        selected_provider,
-    )
+    if active_session_job is None:
+        _render_hitl_distillation_panel(
+            store,
+            actor_id,
+            current_session,
+            selected_provider,
+        )
 
 
 def _render_ops_view(
@@ -2565,6 +3269,7 @@ def main() -> None:
             st.session_state["active_game_id"] = ""
             st.session_state["current_session"] = _create_empty_session(principal.principal_id)
             st.session_state.pop("copilot_retry_pending_turn", None)
+            st.session_state.pop("copilot_failed_job_notice", None)
             st.session_state.pop("ops_active_section", None)
             st.session_state.pop("ops_subtab", None)
             st.session_state.pop("onboarding_panel_expanded", None)
@@ -2627,6 +3332,17 @@ def main() -> None:
             "current_session",
             _create_empty_session(principal.principal_id),
         )
+        if (
+            tenant_cfg is not None
+            and st.session_state.get("active_view") == VIEW_COPILOT
+            and _background_jobs.is_background_copilot_enabled()
+        ):
+            _sync_copilot_session_jobs(
+                store=store,
+                actor_id=principal.principal_id,
+                game_id=tenant_cfg.game_id,
+                current_session=st.session_state["current_session"],
+            )
         tool_backend, mcp_fallback = (
             _resolve_effective_tool_backend(tenant_cfg)
             if tenant_cfg is not None
@@ -2703,11 +3419,23 @@ def main() -> None:
         if auth_actor.locked and st.session_state.get("active_actor_id") != auth_actor.actor_id:
             st.session_state["active_actor_id"] = auth_actor.actor_id
             st.session_state["current_session"] = _create_empty_session(auth_actor.actor_id)
+            st.session_state.pop("copilot_retry_pending_turn", None)
+            st.session_state.pop("copilot_failed_job_notice", None)
             _clear_distill_state()
         st.session_state.setdefault(
             "current_session",
             _create_empty_session(st.session_state["active_actor_id"]),
         )
+        if (
+            st.session_state.get("active_view") == VIEW_COPILOT
+            and _background_jobs.is_background_copilot_enabled()
+        ):
+            _sync_copilot_session_jobs(
+                store=store,
+                actor_id=str(st.session_state.get("active_actor_id") or DEFAULT_ACTOR_ID),
+                game_id=tenant_cfg.game_id,
+                current_session=st.session_state["current_session"],
+            )
 
         available_tenants = _tenant_config.list_available_tenants(
             registry_store=registry_store,
@@ -2780,6 +3508,13 @@ def main() -> None:
 
     telemetry_store = _create_telemetry_store(store)
     current_session = st.session_state.get("current_session") or _create_empty_session(actor_id)
+
+    if selected_view != VIEW_COPILOT and _background_jobs.is_background_copilot_enabled():
+        _render_background_status_banner(
+            store=store,
+            actor_id=actor_id,
+            game_id=tenant_cfg.game_id,
+        )
 
     if selected_view == VIEW_DASHBOARD:
         _assert_tenant_allowed(

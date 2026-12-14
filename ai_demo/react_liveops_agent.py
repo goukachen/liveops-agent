@@ -1345,8 +1345,27 @@ def run_react_agent(
     telemetry_store: Any | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
     dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
+
+    def _emit_progress(step_text: str) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(step_text)
+        except Exception:
+            pass
+
+    _TOOL_PROGRESS_LABELS: dict[str, str] = {
+        "get_dbt_schema": "スキーマ定義を取得中",
+        "get_semantic_metrics": "セマンティック指標定義を確認中",
+        "execute_readonly_bigquery": "BigQuery を読み取り専用で照会中",
+        "search_internal_knowledge": "社内ナレッジ・長期メモリを検索中",
+        "get_jp_appstore_ranking": "App Store ランキングを取得中",
+        "check_platform_health": "データ鮮度・異常検知を確認中",
+    }
+
     clean_question = question.strip()
     if not clean_question:
         raise ValueError("Question cannot be empty.")
@@ -1669,6 +1688,7 @@ def run_react_agent(
 
     try:
         try:
+            _emit_progress("分析計画とツール選定を開始しています…")
             for step_idx in range(1, resolved_max_steps + 1):
                 if (
                     budget.elapsed_seconds >= TOOL_STOP_ELAPSED_SECONDS
@@ -1677,6 +1697,7 @@ def run_react_agent(
                 ):
                     break
 
+                _emit_progress(f"推論ステップ {step_idx}/{resolved_max_steps} を実行中…")
                 turn_out = _call_model_step(allow_tools=True, step_idx=step_idx)
                 if not turn_out.tool_calls:
                     final_answer = turn_out.text
@@ -1691,6 +1712,8 @@ def run_react_agent(
                 for call in turn_out.tool_calls:
                     tool_name = call["name"]
                     tool_args = call["arguments"]
+                    tool_desc = _TOOL_PROGRESS_LABELS.get(tool_name, tool_name)
+                    _emit_progress(f"ツール実行中 ({step_idx}): {tool_desc} (`{tool_name}`)")
                     # SecurityViolationError intentionally propagates untouched to halt the loop.
                     raw_result_str = active_executor.dispatch(tool_name, tool_args)
 
@@ -1737,6 +1760,7 @@ def run_react_agent(
                         budget=budget,
                     )
                 else:
+                    _emit_progress("収集データを統合して最終回答を生成中…")
                     force_instruction = (
                         "Tool budget or time limit reached. Do NOT request any more tools. "
                         "Synthesize your final LiveOps answer now based strictly on the tool "

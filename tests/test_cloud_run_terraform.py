@@ -383,6 +383,10 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     assert 'ingress             = "INGRESS_TRAFFIC_ALL"' in ui_block
     assert "deletion_protection = false" in ui_block
     assert "service_account = google_service_account.ai_agent_reader.email" in ui_block
+    ui_template_block = _extract_hcl_block(ui_block, r"template\s*\{")
+    assert re.search(r"^\s*session_affinity\s*=\s*true\s*$", ui_template_block, re.MULTILINE), (
+        "agent_ui template must enable session_affinity = true for background Copilot polling"
+    )
     assert "min_instance_count = var.cloud_run_min_instances" in ui_block
     assert "max_instance_count = var.cloud_run_max_instances" in ui_block
     assert "container_port = 8080" in ui_block

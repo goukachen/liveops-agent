@@ -659,6 +659,8 @@ resource "google_cloud_run_v2_service" "agent_ui" {
   template {
     service_account = google_service_account.ai_agent_reader.email
 
+    session_affinity = true
+
     scaling {
       min_instance_count = var.cloud_run_min_instances
       max_instance_count = var.cloud_run_max_instances
