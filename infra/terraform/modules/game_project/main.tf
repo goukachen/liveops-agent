@@ -755,6 +755,14 @@ resource "google_cloud_run_v2_service" "agent_ui" {
         }
       }
 
+      dynamic "env" {
+        for_each = var.enable_oidc_login ? [1] : []
+        content {
+          name  = "STREAMLIT_SECRETS_FILES"
+          value = "/etc/liveops/secrets.toml"
+        }
+      }
+
       env {
         name = "GEMINI_API_KEY"
         value_source {
@@ -775,12 +783,13 @@ resource "google_cloud_run_v2_service" "agent_ui" {
         }
       }
 
-      # Mount only to /root/.streamlit ($HOME/.streamlit) so baked config.toml stays intact.
+      # Mount OIDC secrets outside $HOME/.streamlit so Streamlit can still write
+      # /root/.streamlit/machine_id_v4 on a writable layer while keeping /app/.streamlit/config.toml intact.
       dynamic "volume_mounts" {
         for_each = var.enable_oidc_login ? [1] : []
         content {
           name       = "streamlit-secrets"
-          mount_path = "/root/.streamlit"
+          mount_path = "/etc/liveops"
         }
       }
     }

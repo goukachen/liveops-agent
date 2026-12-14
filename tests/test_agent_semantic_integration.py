@@ -604,8 +604,11 @@ def test_streamlit_app_semantic_panel_presets_tenant_switching_and_dockerfile(
         assert "RAID_99" in sidebar_text
         assert "Chrono Quest" not in sidebar_text
 
-        # All 8 governed semantic metrics appear in the 運用・FinOps view
+        # All 8 governed semantic metrics appear in the 運用・FinOps -> セキュリティ・指標辞書 view
         at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        assert not at.error
+        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_SECURITY).run()
         assert not at.exception
         assert not at.error
 

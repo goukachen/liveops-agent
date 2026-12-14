@@ -910,7 +910,10 @@ def test_streamlit_apptest_e2e_byoc_onboarding_switch_edit_delete(
         assert "`astral_knights`" in sidebar_caps
         assert "**Tool Backend:** `local`" in sidebar_caps
         assert "eval-dummy-project" in sidebar_caps
+        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_SECURITY).run()
+        assert not at.exception
         assert any("eval-dummy-project" in str(tbl.value) for tbl in at.table)
+        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_BYOC).run()
 
         # Switch to Dashboard -> uses BYOC project eval-dummy-project
         captured_bq_projects.clear()

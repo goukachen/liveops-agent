@@ -205,8 +205,8 @@ client_secret = "<YOUR_GOOGLE_OAUTH_CLIENT_SECRET>"
 server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
 ```
 
-> **为什么挂载到 `/root/.streamlit/secrets.toml`？**
-> [`Dockerfile`](../Dockerfile) 运行用户为 `root`（`$HOME=/root`），且镜像内已通过 `COPY .streamlit/ ./.streamlit/` 写入 `/app/.streamlit/config.toml`。若将 Secret Manager 卷直接挂载到 `/app/.streamlit`，会覆盖镜像自带的主题配置 `config.toml`。因此 Terraform 将 `<game-slug>-streamlit-secrets-toml` 挂载到 **`/root/.streamlit`**（即 `$HOME/.streamlit/secrets.toml`），Streamlit 会优先读取该路径且完整保留 `/app/.streamlit/config.toml`。
+> **为什么挂载到 `/etc/liveops/secrets.toml` 并配置 `STREAMLIT_SECRETS_FILES`？**
+> [`Dockerfile`](../Dockerfile) 运行用户为 `root`（`$HOME=/root`），且镜像内已通过 `COPY .streamlit/ ./.streamlit/` 写入 `/app/.streamlit/config.toml`。若将只读 Secret Manager 卷直接挂载到 `/app/.streamlit`，会覆盖镜像自带的主题配置 `config.toml`；若挂载到 `/root/.streamlit`，由于 Secret 卷为只读文件系统，Streamlit 每次 rerun 写入 `/root/.streamlit/machine_id_v4` 时会触发 `OSError: [Errno 30] Read-only file system`。因此 Terraform 将 `<game-slug>-streamlit-secrets-toml` 挂载到 **`/etc/liveops`**（即 `/etc/liveops/secrets.toml`），并设置 `STREAMLIT_SECRETS_FILES=/etc/liveops/secrets.toml`，使 Streamlit 精确读取 OIDC 密钥的同时保持 `/root/.streamlit` 可写并完整保留 `/app/.streamlit/config.toml`。
 
 通过 CLI 将密钥版本写入 Secret Manager（先在 `terraform.tfvars` 设置 `enable_cloud_run = true`、`enable_oidc_login = true`、`admin_emails = "<ADMIN_EMAIL>"` 并执行 `terraform apply` 创建密钥槽位）：
 
@@ -244,6 +244,7 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | **`ENABLE_OIDC_LOGIN`** | `agent-ui` | `false`（Terraform `enable_oidc_login=true` 时设为 `true`） | 开启后在 UI 顶部强制执行 Google OIDC 登录门禁并启用账号级租户隔离与 `actor_id = uid_<sha256[:16]>` 锁定。 |
 | **`ADMIN_EMAILS`** | `agent-ui` | 空 | 逗号分隔的管理员邮箱白名单（仅在内存中与登录邮箱比对以判定 `is_admin`，绝不持久化至磁盘/GCS）。 |
 | **`STATIC_TENANT_ACCESS_MODE`** | `agent-ui` | `admin_only` | 控制开启 OIDC 后内置静态租户（`games/registry.yaml`）的可见性：`admin_only`（仅管理员可见）或 `all_readonly`（所有登录用户只读）。 |
+| **`STREAMLIT_SECRETS_FILES`** | `agent-ui` | 空（开启 OIDC 时 Terraform 自动设为 `/etc/liveops/secrets.toml`） | 指定 Streamlit 读取只读 Secret 挂载路径 `/etc/liveops/secrets.toml`，避免挂载 `/root/.streamlit` 触发 `machine_id_v4` 只读报错并保留 `/app/.streamlit/config.toml`。 |
 | **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
 | **`TRUST_IAP_HEADERS`** | `agent-ui` | 当 `REQUIRE_AUTH_HEADER=true` 时默认 `true`，否则 `false` | 显式控制是否采信 `X-Goog-Authenticated-User-Email`；为 `false` 时完全忽略该请求头（保留下拉框），防止非 IAP 反代场景伪造头锁定身份。`X-Goog-IAP-JWT-Assertion` 签名校验作为后续可选项保留。 |
 | **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | JSON 映射 `{"<EMAIL>": "<actor_id>"}`，仅支持白名单 `ACTOR_ROLES`；未命中则回退 `default_operator`。 |
