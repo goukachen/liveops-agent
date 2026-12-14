@@ -38,6 +38,8 @@ TABLE_HEIGHT = 330
 _CURRENCY_SYMBOLS: dict[str, str] = {
     "JPY": "¥",
     "USD": "$",
+    "EUR": "€",
+    "GBP": "£",
     "TWD": "NT$",
     "KRW": "₩",
 }
@@ -575,8 +577,14 @@ def render_dashboard(
                 clear_dashboard_cache()
                 st.rerun()
 
-    project_id = os.environ.get("GCP_PROJECT_ID", "").strip()
-    bq_location = os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip() or DEFAULT_BQ_LOCATION
+    project_id = (getattr(tenant_cfg, "gcp_project_id", "") or "").strip() or os.environ.get(
+        "GCP_PROJECT_ID", ""
+    ).strip()
+    bq_location = (
+        (getattr(tenant_cfg, "bq_location", "") or "").strip()
+        or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip()
+        or DEFAULT_BQ_LOCATION
+    )
 
     bundle = load_dashboard_bundle_with_cache(
         project_id=project_id,
@@ -801,6 +809,12 @@ def render_dashboard(
                 if tenant_cfg.base_currency == "JPY"
                 else "dollar"
                 if tenant_cfg.base_currency == "USD"
+                else "euro"
+                if tenant_cfg.base_currency == "EUR"
+                else "£%,d"
+                if tenant_cfg.base_currency == "GBP"
+                else "₩%,d"
+                if tenant_cfg.base_currency == "KRW"
                 else "%,d"
             )
             col_cfg: dict[str, Any] = {

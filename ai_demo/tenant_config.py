@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import yaml
 DEFAULT_GAME_ID = "chrono_quest"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _SNAKE_CASE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+_DYNAMIC_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,10 @@ class TenantConfig:
     auto_insights_log_relpath: str
     allow_external_llm_fallback: bool = True
     raw_config: dict[str, Any] = field(default_factory=dict, repr=False)
+    gcp_project_id: str = ""
+    bq_location: str = "asia-northeast1"
+    is_dynamic: bool = False
+    kb_docs_override: tuple[tuple[str, str], ...] | None = None
 
 
 def resolve_game_id(game_id: str | None = None) -> str:
@@ -287,15 +293,255 @@ def get_tenant_auto_insights_log_relpath(
     return load_tenant_config(game_id, project_root=project_root).auto_insights_log_relpath
 
 
+def _normalize_kb_docs_override(
+    kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None,
+) -> tuple[tuple[str, str], ...]:
+    """Normalize dynamic KB docs sequence into an immutable tuple of (filename, content)."""
+    if not kb_docs:
+        return ()
+    normalized: list[tuple[str, str]] = []
+    for item in kb_docs:
+        if isinstance(item, Mapping):
+            fname = str(item.get("filename") or "").strip()
+            content = str(item.get("content") or "").strip()
+        elif isinstance(item, tuple) and len(item) == 2:
+            fname = str(item[0] or "").strip()
+            content = str(item[1] or "").strip()
+        else:
+            continue
+        if fname and content:
+            normalized.append((fname, content))
+    return tuple(normalized)
+
+
+def build_dynamic_tenant_config(
+    record: Any,
+    *,
+    kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
+    project_root: Path | None = None,
+) -> TenantConfig:
+    """Build an isolated TenantConfig from a DynamicTenantRecord or mapping."""
+    if isinstance(record, Mapping):
+        raw_dict = dict(record)
+    else:
+        to_dict_fn = getattr(record, "to_dict", None)
+        if callable(to_dict_fn):
+            raw_dict = dict(to_dict_fn())
+        else:
+            raw_dict = {
+                "game_id": getattr(record, "game_id", ""),
+                "display_name": getattr(record, "display_name", ""),
+                "gcp_project_id": getattr(record, "gcp_project_id", ""),
+                "bq_location": getattr(record, "bq_location", "asia-northeast1"),
+                "base_currency": getattr(record, "base_currency", "JPY"),
+                "timezone": getattr(record, "timezone", "Asia/Tokyo"),
+                "focus_stages": list(getattr(record, "focus_stages", ()) or ()),
+                "alert_thresholds": dict(getattr(record, "alert_thresholds", {}) or {}),
+                "appstore_watchlist_keywords": list(
+                    getattr(record, "appstore_watchlist_keywords", ()) or ()
+                ),
+                "allow_external_llm_fallback": getattr(record, "allow_external_llm_fallback", True),
+                "enabled": getattr(record, "enabled", True),
+            }
+
+    gid = str(raw_dict.get("game_id") or "").strip().lower()
+    if not _DYNAMIC_GAME_ID_RE.fullmatch(gid):
+        raise ValueError(f"Invalid dynamic game_id {gid!r}.")
+
+    resolved_root = (project_root or PROJECT_ROOT).resolve()
+    virtual_tenant_dir = (resolved_root / "local_ai_workspace" / "tenants" / gid).resolve()
+    kb_dir = virtual_tenant_dir / "knowledge_base"
+    internal_dir = kb_dir / "internal_docs"
+    auto_log = internal_dir / "auto_insights_log.md"
+    rel_auto_log = (
+        f"local_ai_workspace/tenants/{gid}/knowledge_base/internal_docs/auto_insights_log.md"
+    )
+
+    bq_location = str(raw_dict.get("bq_location") or "asia-northeast1").strip() or "asia-northeast1"
+    focus_stages = tuple(
+        str(s).strip() for s in (raw_dict.get("focus_stages") or ()) if str(s).strip()
+    )
+    watchlist = tuple(
+        str(s).strip()
+        for s in (raw_dict.get("appstore_watchlist_keywords") or ())
+        if str(s).strip()
+    )
+    thresholds: dict[str, int | float] = {}
+    for k, v in (raw_dict.get("alert_thresholds") or {}).items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            thresholds[str(k).strip()] = v
+
+    return TenantConfig(
+        game_id=gid,
+        display_name=str(raw_dict.get("display_name") or gid).strip() or gid,
+        region=bq_location,
+        enabled=bool(raw_dict.get("enabled", True)),
+        github_environment=gid,
+        base_currency=str(raw_dict.get("base_currency") or "JPY").strip().upper() or "JPY",
+        timezone=str(raw_dict.get("timezone") or "Asia/Tokyo").strip() or "Asia/Tokyo",
+        focus_stages=focus_stages,
+        alert_thresholds=thresholds,
+        appstore_watchlist_keywords=watchlist,
+        tenant_dir=virtual_tenant_dir,
+        config_path=virtual_tenant_dir / "config.json",
+        knowledge_base_dir=kb_dir,
+        game_ops_benchmarks_path=kb_dir / "game_ops_benchmarks.md",
+        internal_docs_dir=internal_dir,
+        auto_insights_log_path=auto_log,
+        auto_insights_log_relpath=rel_auto_log,
+        allow_external_llm_fallback=bool(raw_dict.get("allow_external_llm_fallback", True)),
+        raw_config=raw_dict,
+        gcp_project_id=str(raw_dict.get("gcp_project_id") or "").strip(),
+        bq_location=bq_location,
+        is_dynamic=True,
+        kb_docs_override=_normalize_kb_docs_override(kb_docs),
+    )
+
+
+def list_available_tenants(
+    registry_store: Any | None = None,
+    *,
+    project_root: Path | None = None,
+    include_disabled_static: bool = False,
+    ensure_game_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Merge static games/registry.yaml and dynamic TenantRegistryStore into a unified list."""
+    resolved_root = (project_root or PROJECT_ROOT).resolve()
+    registry_path = resolved_root / "games" / "registry.yaml"
+    static_registry = load_registry(registry_path) if registry_path.is_file() else {}
+    normalized_ensure = (ensure_game_id or "").strip().lower()
+
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for gid, reg_entry in static_registry.items():
+        is_enabled = bool(reg_entry.get("enabled", False))
+        if not include_disabled_static and not is_enabled and gid != normalized_ensure:
+            continue
+        base_currency = "JPY"
+        timezone = "Asia/Tokyo"
+        display_name = str(reg_entry.get("display_name") or gid).strip()
+        region = str(reg_entry.get("region") or "asia-northeast1").strip()
+        try:
+            static_cfg = load_tenant_config(gid, project_root=resolved_root)
+            base_currency = static_cfg.base_currency
+            timezone = static_cfg.timezone
+            display_name = static_cfg.display_name
+        except (FileNotFoundError, ValueError):
+            pass
+        seen_ids.add(gid)
+        entries.append(
+            {
+                "game_id": gid,
+                "display_name": display_name,
+                "region": region,
+                "bq_location": region or "asia-northeast1",
+                "base_currency": base_currency,
+                "timezone": timezone,
+                "gcp_project_id": "",
+                "enabled": is_enabled,
+                "is_dynamic": False,
+            }
+        )
+
+    if registry_store is not None:
+        for dyn in registry_store.list_tenants():
+            gid = str(getattr(dyn, "game_id", "") or "").strip().lower()
+            if not gid or gid in static_registry or gid in seen_ids:
+                continue
+            seen_ids.add(gid)
+            dyn_loc = str(getattr(dyn, "bq_location", "asia-northeast1") or "asia-northeast1")
+            entries.append(
+                {
+                    "game_id": gid,
+                    "display_name": str(getattr(dyn, "display_name", gid) or gid).strip(),
+                    "region": dyn_loc,
+                    "bq_location": dyn_loc,
+                    "base_currency": str(getattr(dyn, "base_currency", "JPY") or "JPY").upper(),
+                    "timezone": str(getattr(dyn, "timezone", "Asia/Tokyo") or "Asia/Tokyo"),
+                    "gcp_project_id": str(getattr(dyn, "gcp_project_id", "") or "").strip(),
+                    "enabled": bool(getattr(dyn, "enabled", True)),
+                    "is_dynamic": True,
+                }
+            )
+
+    return entries
+
+
+def load_unified_tenant_config(
+    game_id: str | None = None,
+    *,
+    registry_store: Any | None = None,
+    project_root: Path | None = None,
+) -> TenantConfig:
+    """Resolve static or dynamic tenant config while preserving strict cross-tenant isolation."""
+    raw_arg = (game_id or "").strip() if game_id is not None else ""
+    raw_env = os.environ.get("GAME_ID", "").strip()
+    candidate = (raw_arg or raw_env or DEFAULT_GAME_ID).lower()
+    if not (
+        _SNAKE_CASE_GAME_ID_RE.fullmatch(candidate) or _DYNAMIC_GAME_ID_RE.fullmatch(candidate)
+    ):
+        raise ValueError(
+            f"Invalid game_id {candidate!r}: must be a lowercase snake_case identifier."
+        )
+
+    resolved_root = (project_root or PROJECT_ROOT).resolve()
+    registry_path = resolved_root / "games" / "registry.yaml"
+    static_registry = load_registry(registry_path) if registry_path.is_file() else {}
+
+    if candidate in static_registry:
+        return load_tenant_config(candidate, project_root=resolved_root)
+
+    if registry_store is not None:
+        dynamic_record = registry_store.get_tenant(candidate)
+        if dynamic_record is not None:
+            docs = registry_store.read_all_kb_docs(candidate)
+            return build_dynamic_tenant_config(
+                dynamic_record,
+                kb_docs=docs,
+                project_root=resolved_root,
+            )
+
+    raise ValueError(
+        f"Unregistered game_id {candidate!r}: not found in {registry_path} or dynamic store."
+    )
+
+
+def resolve_effective_project_id(tenant_config: TenantConfig | None = None) -> str:
+    """Return tenant BYOC gcp_project_id if configured, else GCP_PROJECT_ID env var."""
+    if tenant_config is not None:
+        custom_proj = str(getattr(tenant_config, "gcp_project_id", "") or "").strip()
+        if custom_proj:
+            return custom_proj
+    return os.environ.get("GCP_PROJECT_ID", "").strip()
+
+
+def resolve_effective_bq_location(
+    tenant_config: TenantConfig | None = None,
+    default_location: str = "asia-northeast1",
+) -> str:
+    """Return tenant bq_location if configured, else BQ_LOCATION env var or default."""
+    if tenant_config is not None:
+        custom_loc = str(getattr(tenant_config, "bq_location", "") or "").strip()
+        if custom_loc:
+            return custom_loc
+    return os.environ.get("BQ_LOCATION", "").strip() or default_location
+
+
 __all__ = [
     "DEFAULT_GAME_ID",
     "PROJECT_ROOT",
     "TenantConfig",
+    "build_dynamic_tenant_config",
     "get_tenant_auto_insights_log_path",
     "get_tenant_auto_insights_log_relpath",
     "get_tenant_knowledge_base_dir",
+    "list_available_tenants",
     "load_registry",
     "load_tenant_config",
+    "load_unified_tenant_config",
     "resolve_allow_external_llm_fallback",
+    "resolve_effective_bq_location",
+    "resolve_effective_project_id",
     "resolve_game_id",
 ]

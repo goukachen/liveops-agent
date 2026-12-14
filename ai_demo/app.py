@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import json
 import os
 import sys
@@ -55,8 +56,10 @@ from text_to_sql_demo import (  # noqa: E402
 try:
     from ai_demo import dashboard_view as _dashboard_view  # noqa: E402
     from ai_demo import observability as _observability  # noqa: E402
+    from ai_demo import onboarding_view as _onboarding_view  # noqa: E402
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
+    from ai_demo import tenant_registry_store as _tenant_registry_store  # noqa: E402
     from ai_demo.mcp_client import (  # noqa: E402
         MAX_TOTAL_BYTES_BILLED,
         resolve_tool_backend,
@@ -64,8 +67,10 @@ try:
 except ImportError:
     import dashboard_view as _dashboard_view  # noqa: E402
     import observability as _observability  # noqa: E402
+    import onboarding_view as _onboarding_view  # noqa: E402
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
+    import tenant_registry_store as _tenant_registry_store  # noqa: E402
     from mcp_client import (  # noqa: E402
         MAX_TOTAL_BYTES_BILLED,
         resolve_tool_backend,
@@ -334,6 +339,93 @@ def _resolve_active_game_id(game_id: str | None = None) -> str:
         return _tenant_config.resolve_game_id(game_id)
     except ValueError:
         return _tenant_config.DEFAULT_GAME_ID
+
+
+def _create_tenant_registry_store(
+    store: WorkspaceStore | None = None,
+) -> _tenant_registry_store.TenantRegistryStore:
+    """Create a TenantRegistryStore bound to the active WorkspaceStore and PROJECT_ROOT."""
+    return _tenant_registry_store.TenantRegistryStore(
+        workspace_store=store,
+        project_root=_tenant_config.PROJECT_ROOT,
+    )
+
+
+def _resolve_effective_tool_backend(
+    tenant_cfg: _tenant_config.TenantConfig | None = None,
+    *,
+    startup_game_id: str | None = None,
+    startup_project_id: str | None = None,
+) -> tuple[str, bool]:
+    """Resolve effective tool backend ('local' or 'mcp') and cross-tenant fallback flag.
+
+    When ``TOOL_BACKEND=mcp`` is configured for a single-tenant MCP server process,
+    dynamic BYOC tenants or tenants targeting a different game_id / GCP project
+    automatically fall back to the local tenant-isolated executor.
+    """
+    configured = _resolve_active_tool_backend()
+    if configured != "mcp" or tenant_cfg is None:
+        return configured, False
+
+    base_game_id = (
+        startup_game_id
+        if startup_game_id is not None
+        else os.environ.get("GAME_ID", _tenant_config.DEFAULT_GAME_ID)
+    ).strip() or _tenant_config.DEFAULT_GAME_ID
+    if tenant_cfg.is_dynamic or tenant_cfg.game_id != base_game_id:
+        return "local", True
+
+    base_project_id = (
+        startup_project_id
+        if startup_project_id is not None
+        else os.environ.get("GCP_PROJECT_ID", "")
+    ).strip()
+    tenant_project_id = (getattr(tenant_cfg, "gcp_project_id", "") or "").strip()
+    if tenant_project_id and tenant_project_id != base_project_id:
+        return "local", True
+
+    return "mcp", False
+
+
+def _call_with_supported_kwargs(
+    func: Any,
+    *,
+    optional_kwargs: dict[str, Any],
+    **required_kwargs: Any,
+) -> Any:
+    """Call func with required_kwargs plus only accepted keys from optional_kwargs."""
+    if optional_kwargs:
+        try:
+            params = inspect.signature(func).parameters.values()
+        except (TypeError, ValueError):
+            supported_optional: dict[str, Any] = {}
+        else:
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            accepted_names = {
+                p.name
+                for p in params
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+            supported_optional = {
+                k: v for k, v in optional_kwargs.items() if has_var_kw or k in accepted_names
+            }
+    else:
+        supported_optional = {}
+    return func(**required_kwargs, **supported_optional)
+
+
+def _switch_active_tenant(new_game_id: str, actor_id: str = DEFAULT_ACTOR_ID) -> None:
+    """Switch active game tenant, reset unbound chat buffer, clear caches, and rerun."""
+    cleaned_gid = (new_game_id or "").strip() or _tenant_config.DEFAULT_GAME_ID
+    st.session_state["active_game_id"] = cleaned_gid
+    st.session_state["current_session"] = _create_empty_session(actor_id)
+    _clear_distill_state()
+    _dashboard_view.clear_dashboard_cache()
+    st.rerun()
 
 
 def _compute_budget_usage(
@@ -945,18 +1037,72 @@ def _render_sidebar(
     store: WorkspaceStore,
     tenant_cfg: _tenant_config.TenantConfig | None = None,
     auth_actor: AuthenticatedActor | None = None,
+    registry_store: _tenant_registry_store.TenantRegistryStore | None = None,
+    available_tenants: list[dict[str, Any]] | None = None,
+    effective_tool_backend: str | None = None,
+    mcp_fallback: bool = False,
 ) -> tuple[str, str, str]:
-    """Render slim SaaS sidebar with tenant info, role/IAP state, mode, LLM, and chat history."""
+    """Render slim SaaS sidebar with tenant switcher, role/IAP state, mode, LLM, and history."""
     active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
     active_auth = auth_actor if auth_actor is not None else _resolve_authenticated_actor()
-    tool_backend = _resolve_active_tool_backend()
+    if effective_tool_backend is not None:
+        tool_backend = effective_tool_backend
+        fallback_active = bool(mcp_fallback)
+    else:
+        tool_backend, fallback_active = _resolve_effective_tool_backend(active_tenant)
+
     focus_stages_display = (
         ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "-"
     )
+    active_actor_for_switch = str(
+        st.session_state.get("active_actor_id")
+        or (active_auth.actor_id if active_auth.locked else DEFAULT_ACTOR_ID)
+    )
+    tenant_entries = available_tenants
+    if tenant_entries is None:
+        active_registry = registry_store or _create_tenant_registry_store(store)
+        tenant_entries = _tenant_config.list_available_tenants(
+            registry_store=active_registry,
+            project_root=_tenant_config.PROJECT_ROOT,
+            include_disabled_static=False,
+            ensure_game_id=active_tenant.game_id,
+        )
+    entry_by_id = {str(item["game_id"]): item for item in tenant_entries}
+    menu_options = [str(item["game_id"]) for item in tenant_entries]
 
     with st.sidebar:
         st.header(f"{active_tenant.display_name} LiveOps")
+
+        selected_game = st.menu_button(
+            f"ゲーム切替: {active_tenant.display_name}",
+            options=menu_options,
+            format_func=lambda gid: (
+                f"{entry_by_id[gid]['display_name']} "
+                f"({'BYOC' if entry_by_id[gid].get('is_dynamic') else '組込'})"
+                if gid in entry_by_id
+                else gid
+            ),
+            icon=":material/sports_esports:",
+            width="stretch",
+            key="sidebar_tenant_menu",
+        )
+        if selected_game and selected_game != active_tenant.game_id:
+            _switch_active_tenant(selected_game, actor_id=active_actor_for_switch)
+
         with st.container(border=True):
+            status_row = st.container(horizontal=True, vertical_alignment="center")
+            with status_row:
+                st.badge(
+                    "BYOC 接続" if active_tenant.is_dynamic else "組み込み",
+                    icon=":material/cloud_done:" if active_tenant.is_dynamic else ":material/lock:",
+                    color="blue" if active_tenant.is_dynamic else "gray",
+                )
+                if fallback_active:
+                    st.badge(
+                        "Local 自動切替",
+                        icon=":material/security:",
+                        color="orange",
+                    )
             st.caption(
                 f"**有効テナント:** `{active_tenant.game_id}` ({active_tenant.display_name})"
             )
@@ -966,6 +1112,20 @@ def _render_sidebar(
                 f"**TZ:** `{active_tenant.timezone}`"
             )
             st.caption(f"**重点ステージ:** `{focus_stages_display}`")
+            if active_tenant.gcp_project_id:
+                st.caption(f"**BYOC Project:** `{active_tenant.gcp_project_id}`")
+
+        if st.button(
+            "+ 新規ゲーム接続",
+            key="sidebar_new_game_btn",
+            icon=":material/add_business:",
+            width="stretch",
+            type="secondary",
+        ):
+            _onboarding_view.reset_onboarding_form()
+            st.session_state["active_view"] = VIEW_OPS
+            st.session_state["onboarding_panel_expanded"] = True
+            st.rerun()
 
         if active_auth.locked:
             selected_actor = active_auth.actor_id
@@ -1094,13 +1254,18 @@ def _render_sidebar(
     return selected_provider, selected_mode, selected_actor
 
 
-def _validate_runtime_env(selected_provider: str) -> tuple[str, str] | None:
-    """Verify required environment variables without exposing secret values."""
-    project_id = os.environ.get("GCP_PROJECT_ID", "").strip()
+def _validate_runtime_env(
+    selected_provider: str,
+    *,
+    project_id_override: str = "",
+    bq_location_override: str = "",
+) -> tuple[str, str] | None:
+    """Verify required runtime target project and API keys without exposing secret values."""
+    project_id = (project_id_override or "").strip() or os.environ.get("GCP_PROJECT_ID", "").strip()
     if not project_id:
         st.error(
             "環境変数 `GCP_PROJECT_ID` が設定されていません。"
-            "クエリを実行する前に環境設定で指定してください。"
+            "クエリを実行する前に環境変数または BYOC 接続設定で指定してください。"
         )
         return None
 
@@ -1114,7 +1279,11 @@ def _validate_runtime_env(selected_provider: str) -> tuple[str, str] | None:
         )
         return None
 
-    bq_location = os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip() or DEFAULT_BQ_LOCATION
+    bq_location = (
+        (bq_location_override or "").strip()
+        or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip()
+        or DEFAULT_BQ_LOCATION
+    )
     return project_id, bq_location
 
 
@@ -1167,11 +1336,15 @@ def _execute_fast_turn(
     attachments: list[ParsedAttachment],
     telemetry_store: Any | None = None,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
 ) -> dict[str, Any] | None:
     """Execute single-step Text-to-SQL turn and return an assistant message dict."""
     started_at = time.monotonic()
     trace_id = uuid.uuid4().hex[:12]
-    active_game_id = _resolve_active_game_id(game_id)
+    active_game_id = (
+        tenant_config.game_id if tenant_config is not None else _resolve_active_game_id(game_id)
+    )
+    dynamic_kb_docs = tenant_config.kb_docs_override if tenant_config is not None else None
     effective_question, total_masked_pii = _format_fast_mode_question_with_count(
         question, attachments
     )
@@ -1213,7 +1386,14 @@ def _execute_fast_turn(
 
     with st.spinner("読み取り専用 BigQuery SQL を生成・検証中..."):
         try:
-            sql_result = generate_sql_with_meta(
+            optional_sql_kwargs = (
+                {"game_id": active_game_id, "tenant_config": tenant_config}
+                if tenant_config is not None
+                else {}
+            )
+            sql_result = _call_with_supported_kwargs(
+                generate_sql_with_meta,
+                optional_kwargs=optional_sql_kwargs,
                 project_id=project_id,
                 schema_yml=schema_yml,
                 question=effective_question,
@@ -1273,7 +1453,18 @@ def _execute_fast_turn(
 
     with st.spinner("運営インサイトを要約中..."):
         try:
-            summary_result = summarize_answer_with_meta(
+            optional_summary_kwargs = (
+                {
+                    "game_id": active_game_id,
+                    "tenant_config": tenant_config,
+                    "dynamic_kb_docs": dynamic_kb_docs,
+                }
+                if tenant_config is not None
+                else {}
+            )
+            summary_result = _call_with_supported_kwargs(
+                summarize_answer_with_meta,
+                optional_kwargs=optional_summary_kwargs,
                 question=effective_question,
                 sql=safe_sql,
                 rows=rows,
@@ -1336,11 +1527,14 @@ def _execute_react_turn(
     actor_id: str,
     telemetry_store: Any | None = None,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    tool_backend: str | None = None,
 ) -> dict[str, Any] | None:
-    """Execute bounded ReAct turn with history, attachments, and durable memory."""
+    """Execute bounded ReAct turn with history, attachments, tenant KB, and durable memory."""
     with st.spinner("自律型 ReAct エージェントが推論・データ検証を実行中..."):
         try:
             bq_client = get_bq_client(project_id, bq_location)
+            dynamic_kb_docs = tenant_config.kb_docs_override if tenant_config is not None else None
             result = run_react_agent(
                 question=question,
                 provider=selected_provider,
@@ -1353,6 +1547,9 @@ def _execute_react_turn(
                 actor_id=actor_id,
                 game_id=game_id,
                 telemetry_store=telemetry_store,
+                tool_backend=tool_backend,
+                tenant_config=tenant_config,
+                dynamic_kb_docs=dynamic_kb_docs,
             )
         except SecurityViolationError as exc:
             st.error(f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}")
@@ -1559,6 +1756,7 @@ def _run_submitted_turn(
     history_messages: list[dict[str, Any]],
     telemetry_store: Any | None = None,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
 ) -> bool:
     """Validate attachments/env, execute one chat turn, and persist if successful."""
     parsed_attachments: list[ParsedAttachment] = []
@@ -1579,7 +1777,21 @@ def _run_submitted_turn(
         if user_msg["attachments"]:
             _render_attachment_summary_tags(user_msg["attachments"])
 
-    env_config = _validate_runtime_env(selected_provider)
+    project_id_override = (
+        (getattr(tenant_config, "gcp_project_id", "") or "").strip()
+        if tenant_config is not None
+        else ""
+    )
+    bq_location_override = (
+        (getattr(tenant_config, "bq_location", "") or "").strip()
+        if tenant_config is not None
+        else ""
+    )
+    env_config = _validate_runtime_env(
+        selected_provider,
+        project_id_override=project_id_override,
+        bq_location_override=bq_location_override,
+    )
     if env_config is None:
         return False
     project_id, bq_location = env_config
@@ -1587,7 +1799,12 @@ def _run_submitted_turn(
     active_telemetry_store = (
         telemetry_store if telemetry_store is not None else _create_telemetry_store(store)
     )
-    active_game_id = _resolve_active_game_id(game_id)
+    active_game_id = (
+        tenant_config.game_id if tenant_config is not None else _resolve_active_game_id(game_id)
+    )
+    effective_tool_backend: str | None = None
+    if tenant_config is not None:
+        effective_tool_backend, _ = _resolve_effective_tool_backend(tenant_config)
 
     with st.chat_message("assistant"):
         if selected_mode == MODE_REACT:
@@ -1602,6 +1819,8 @@ def _run_submitted_turn(
                 actor_id=actor_id,
                 telemetry_store=active_telemetry_store,
                 game_id=active_game_id,
+                tenant_config=tenant_config,
+                tool_backend=effective_tool_backend,
             )
         else:
             assistant_msg = _execute_fast_turn(
@@ -1612,6 +1831,7 @@ def _run_submitted_turn(
                 attachments=parsed_attachments,
                 telemetry_store=active_telemetry_store,
                 game_id=active_game_id,
+                tenant_config=tenant_config,
             )
 
         if assistant_msg is None:
@@ -1702,6 +1922,7 @@ def _render_copilot_view(
             history_messages=history_messages,
             telemetry_store=telemetry_store,
             game_id=tenant_cfg.game_id,
+            tenant_config=tenant_cfg,
         )
         if turn_saved:
             st.rerun()
@@ -1722,11 +1943,29 @@ def _render_ops_view(
     actor_id: str,
     selected_provider: str,
     current_session: dict[str, Any],
+    registry_store: _tenant_registry_store.TenantRegistryStore | None = None,
 ) -> None:
-    """Render FinOps telemetry, security guardrails, semantic metrics, and memory library."""
+    """Render BYOC tenant onboarding, FinOps telemetry, guardrails, semantic metrics, and memory."""
+    expanded_onboarding = bool(st.session_state.get("onboarding_panel_expanded", False))
+    active_registry = registry_store or _create_tenant_registry_store(store)
+    effective_default_project = os.environ.get("GCP_PROJECT_ID", "").strip()
+
+    with st.expander(
+        "ゲーム接続・テナント管理 (BYOC)",
+        expanded=expanded_onboarding,
+        icon=":material/add_business:",
+    ):
+        _onboarding_view.render_onboarding_panel(
+            active_registry,
+            active_game_id=tenant_cfg.game_id,
+            on_switch_tenant=lambda gid: _switch_active_tenant(gid, actor_id=actor_id),
+            default_project_id=effective_default_project,
+        )
+
     _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
 
-    has_project = bool(os.environ.get("GCP_PROJECT_ID", "").strip())
+    effective_project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
+    has_project = bool(effective_project_id)
     has_gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
     has_deepseek_key = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
 
@@ -1759,7 +1998,11 @@ def _render_ops_view(
                 "タイムアウト制限": "`20秒 / ステップ`・`合計 45秒`",
                 "Storage Backend": f"`{'GCS' if store.backend_name == 'gcs' else 'Local'}`",
                 "フォールバック": fallback_status,
-                "GCP_PROJECT_ID": "設定済み" if has_project else "未設定",
+                "GCP_PROJECT_ID": (
+                    f"設定済み (`{effective_project_id}`)"
+                    if tenant_cfg.gcp_project_id
+                    else ("設定済み" if has_project else "未設定")
+                ),
                 "GEMINI_API_KEY": "設定済み" if has_gemini_key else "未設定",
                 "DEEPSEEK_API_KEY": "設定済み" if has_deepseek_key else "未設定",
             },
@@ -1829,7 +2072,37 @@ def _render_ops_view(
 
 def main() -> None:
     """Render the Streamlit multi-tenant LiveOps SaaS workspace."""
-    tenant_cfg = _tenant_config.load_tenant_config()
+    bucket_name = _resolve_workspace_bucket()
+    store: WorkspaceStore | None = None
+    store_error: Exception | None = None
+    try:
+        store = get_workspace_store(bucket_name)
+    except Exception as exc:
+        store_error = exc
+
+    env_default_game_id = _resolve_active_game_id()
+    st.session_state.setdefault("active_game_id", env_default_game_id)
+    requested_game_id = str(st.session_state.get("active_game_id") or env_default_game_id)
+
+    registry_store: _tenant_registry_store.TenantRegistryStore | None = None
+    if store is not None:
+        registry_store = _create_tenant_registry_store(store)
+        try:
+            tenant_cfg = _tenant_config.load_unified_tenant_config(
+                requested_game_id,
+                registry_store=registry_store,
+                project_root=_tenant_config.PROJECT_ROOT,
+            )
+        except ValueError:
+            st.session_state["active_game_id"] = env_default_game_id
+            tenant_cfg = _tenant_config.load_unified_tenant_config(
+                env_default_game_id,
+                registry_store=registry_store,
+                project_root=_tenant_config.PROJECT_ROOT,
+            )
+    else:
+        tenant_cfg = _tenant_config.load_tenant_config(requested_game_id)
+
     st.set_page_config(
         page_title=f"{tenant_cfg.display_name} — LiveOps AI",
         page_icon=":material/analytics:",
@@ -1845,11 +2118,8 @@ def main() -> None:
         )
         st.stop()
 
-    bucket_name = _resolve_workspace_bucket()
-    try:
-        store = get_workspace_store(bucket_name)
-    except Exception as exc:
-        st.error(f"WorkspaceStore の初期化に失敗しました：{exc}")
+    if store is None:
+        st.error(f"WorkspaceStore の初期化に失敗しました：{store_error}")
         return
 
     initial_actor = auth_actor.actor_id if auth_actor.locked else DEFAULT_ACTOR_ID
@@ -1863,13 +2133,24 @@ def main() -> None:
         _create_empty_session(st.session_state["active_actor_id"]),
     )
 
+    available_tenants = _tenant_config.list_available_tenants(
+        registry_store=registry_store,
+        project_root=_tenant_config.PROJECT_ROOT,
+        include_disabled_static=False,
+        ensure_game_id=tenant_cfg.game_id,
+    )
+    tool_backend, mcp_fallback = _resolve_effective_tool_backend(tenant_cfg)
+
     selected_provider, selected_mode, actor_id = _render_sidebar(
         store,
         tenant_cfg=tenant_cfg,
         auth_actor=auth_actor,
+        registry_store=registry_store,
+        available_tenants=available_tenants,
+        effective_tool_backend=tool_backend,
+        mcp_fallback=mcp_fallback,
     )
 
-    tool_backend = _resolve_active_tool_backend()
     with st.container(horizontal=True, vertical_alignment="center"):
         st.title(f"{tenant_cfg.display_name}", anchor=False)
         with st.container(
@@ -1883,21 +2164,33 @@ def main() -> None:
                 icon=":material/sports_esports:",
                 color="blue",
             )
+            if tenant_cfg.is_dynamic:
+                st.badge(
+                    "BYOC",
+                    icon=":material/cloud_done:",
+                    color="blue",
+                )
             st.badge(
                 f"Backend: {tool_backend.upper()}",
                 icon=":material/hub:",
                 color="green" if tool_backend == "mcp" else "gray",
             )
+            if mcp_fallback:
+                st.badge(
+                    "MCP→Local 安全切替",
+                    icon=":material/security:",
+                    color="orange",
+                )
             st.badge(
                 f"{tenant_cfg.base_currency} · {tenant_cfg.timezone}",
                 icon=":material/schedule:",
                 color="gray",
             )
 
+    st.session_state.setdefault("active_view", VIEW_DASHBOARD)
     selected_view = st.segmented_control(
         "ビュー切替",
         options=list(APP_VIEWS),
-        default=VIEW_DASHBOARD,
         required=True,
         format_func=_format_view_label,
         key="active_view",
@@ -1932,6 +2225,7 @@ def main() -> None:
             actor_id=actor_id,
             selected_provider=selected_provider,
             current_session=current_session,
+            registry_store=registry_store,
         )
 
 
