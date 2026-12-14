@@ -541,6 +541,7 @@ def test_apptest_dashboard_rendering_cache_refresh_and_view_isolation(
     tmp_path: Path,
 ) -> None:
     """Verify 3-view switching, Dashboard charts/tables, cache clear, and zero hidden BQ calls."""
+    import google.cloud.bigquery as bigquery_mod
     import memory_store
     import react_liveops_agent as plain_react_liveops_agent
 
@@ -550,8 +551,19 @@ def test_apptest_dashboard_rendering_cache_refresh_and_view_isolation(
     monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
     monkeypatch.setenv("GCP_PROJECT_ID", DUMMY_PROJECT_ID)
     monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-gemini-key")
+    monkeypatch.delenv("BQ_LOCATION", raising=False)
+    # Force ADC failure if any unmocked BigQuery/GCS client is ever constructed offline.
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "nonexistent-adc.json"))
     monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(pkg_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
+
+    bq_client_calls: list[dict[str, Any]] = []
+
+    def _fake_bq_client(*args: Any, **kwargs: Any) -> MagicMock:
+        bq_client_calls.append({"args": args, "kwargs": kwargs})
+        return MagicMock()
+
+    monkeypatch.setattr(bigquery_mod, "Client", _fake_bq_client)
 
     load_calls: list[tuple[str, str, int]] = []
 
@@ -633,6 +645,7 @@ def test_apptest_dashboard_rendering_cache_refresh_and_view_isolation(
         assert not at.exception
         assert not at.error
         assert len(load_calls) == calls_before_ops
+        assert bq_client_calls == []
 
         # 6. Switch back to Dashboard and click 'AI で深掘り' -> switches to Copilot
         at.segmented_control(key="active_view").set_value(app.VIEW_DASHBOARD).run()
@@ -640,6 +653,11 @@ def test_apptest_dashboard_rendering_cache_refresh_and_view_isolation(
         at.button(key="dashboard_drill_kpi_btn").click().run()
         assert not at.exception
         assert not at.error
+        assert len(bq_client_calls) == 1
+        assert bq_client_calls[0] == {
+            "args": (),
+            "kwargs": {"project": DUMMY_PROJECT_ID, "location": "asia-northeast1"},
+        }
         assert at.session_state["active_view"] == app.VIEW_COPILOT
         assert len(at.chat_message) == 2
         assert any("STG_12" in md.value for md in at.chat_message[1].markdown)

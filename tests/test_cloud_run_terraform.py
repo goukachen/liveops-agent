@@ -527,13 +527,47 @@ def test_deploy_cloud_run_workflow_structure_and_security() -> None:
     assert "gcloud run services update liveops-agent-ui" in raw_text
     assert "--region asia-northeast1" in raw_text
 
+    update_step = next(
+        s for s in steps if s.get("name") == "Update Cloud Run services (IAM-authenticated)"
+    )
+    update_env = update_step["env"]
+    assert update_env["GCP_PROJECT_ID"] == "${{ secrets.GCP_PROJECT_ID }}"
+    assert update_env["GAME_ID"] == "${{ needs.resolve-tenant.outputs.game_id }}"
+
+    update_run = update_step["run"]
+    assert 'RUNTIME_SA="ai-agent-reader@${GCP_PROJECT_ID}.iam.gserviceaccount.com"' in update_run
+    assert "--service-account" in update_run
+
+    describe_idx = update_run.index("gcloud run services describe")
+    mcp_update_idx = update_run.index("gcloud run services update liveops-mcp-server")
+    ui_update_idx = update_run.index("gcloud run services update liveops-agent-ui")
+    assert describe_idx < mcp_update_idx < ui_update_idx
+    assert "liveops-mcp-server" in update_run[:mcp_update_idx]
+    assert "liveops-agent-ui" in update_run[:mcp_update_idx]
+    assert '--project "${GCP_PROJECT_ID}" --region asia-northeast1' in update_run[:mcp_update_idx]
+    assert "enable_cloud_run = true" in update_run
+    assert "terraform apply" in update_run
+    assert "infra/terraform/games/" in update_run
+
+    for svc in ("liveops-mcp-server", "liveops-agent-ui"):
+        svc_update_match = re.search(
+            rf"gcloud run services update {re.escape(svc)}\b.*?--quiet",
+            update_run,
+            re.DOTALL,
+        )
+        assert svc_update_match is not None, f"Missing update command for {svc}"
+        assert '--service-account "${RUNTIME_SA}"' in svc_update_match.group(0)
+
     # Strict security prohibitions
+    assert "compute@developer.gserviceaccount.com" not in raw_text
     assert "--allow-unauthenticated" not in raw_text
     assert "allUsers" not in raw_text
     assert "allAuthenticatedUsers" not in raw_text
     assert "${{ inputs." not in resolve_job["steps"][-1]["run"], (
         "Workflow inputs must be passed via env, never interpolated directly into shell run scripts"
     )
+    assert "${{ inputs." not in update_run
+    assert "${{ needs." not in update_run
     for sig in CREDENTIAL_SIGNATURES:
         assert sig not in raw_text
 

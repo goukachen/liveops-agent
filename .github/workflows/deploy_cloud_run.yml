@@ -154,6 +154,7 @@ jobs:
       - name: Update Cloud Run services (IAM-authenticated)
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ needs.resolve-tenant.outputs.game_id }}
           GAME_SLUG: ${{ needs.resolve-tenant.outputs.game_slug }}
           IMAGE_TAG: ${{ needs.resolve-tenant.outputs.resolved_tag }}
         run: |
@@ -162,15 +163,25 @@ jobs:
             exit 1
           fi
           IMAGE_URI="asia-northeast1-docker.pkg.dev/${GCP_PROJECT_ID}/${GAME_SLUG}-liveops/liveops-agent:${IMAGE_TAG}"
+          RUNTIME_SA="ai-agent-reader@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
+
+          for svc in liveops-mcp-server liveops-agent-ui; do
+            if ! gcloud run services describe "${svc}" --project "${GCP_PROJECT_ID}" --region asia-northeast1 >/dev/null 2>&1; then
+              echo "Error: Cloud Run service '${svc}' was not found in project '${GCP_PROJECT_ID}' (region asia-northeast1). Enable enable_cloud_run = true in infra/terraform/games/${GAME_ID:-<game_id>} and run 'terraform apply' first." >&2
+              exit 1
+            fi
+          done
 
           gcloud run services update liveops-mcp-server \
             --project "${GCP_PROJECT_ID}" \
             --region asia-northeast1 \
             --image "${IMAGE_URI}" \
+            --service-account "${RUNTIME_SA}" \
             --quiet
 
           gcloud run services update liveops-agent-ui \
             --project "${GCP_PROJECT_ID}" \
             --region asia-northeast1 \
             --image "${IMAGE_URI}" \
+            --service-account "${RUNTIME_SA}" \
             --quiet
