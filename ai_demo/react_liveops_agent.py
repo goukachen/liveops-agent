@@ -332,6 +332,28 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+def _normalize_dynamic_kb_docs(
+    raw_docs: Sequence[Mapping[str, str] | tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Normalize dynamic tenant KB docs into (filename, PII-masked content) pairs."""
+    normalized: list[tuple[str, str]] = []
+    for item in raw_docs:
+        if isinstance(item, Mapping):
+            fname = str(item.get("filename") or "").strip()
+            raw_content = str(item.get("content") or "").strip()
+        elif isinstance(item, tuple) and len(item) == 2:
+            fname = str(item[0] or "").strip()
+            raw_content = str(item[1] or "").strip()
+        else:
+            continue
+        if not fname or not raw_content:
+            continue
+        masked_content, _ = mask_pii_data(raw_content)
+        if masked_content:
+            normalized.append((fname, masked_content))
+    return tuple(normalized)
+
+
 class LiveOpsToolkit:
     """Stateful per-request tool executor enforcing security, PII, and budget caps."""
 
@@ -345,6 +367,8 @@ class LiveOpsToolkit:
         actor_id: str = DEFAULT_ACTOR_ID,
         game_id: str | None = None,
         project_root: Path | None = None,
+        tenant_config: _tenant_config.TenantConfig | None = None,
+        dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
     ) -> None:
         self.bq_client = bq_client
         self.project_id = project_id
@@ -354,11 +378,27 @@ class LiveOpsToolkit:
         self.actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
         self._requested_game_id = game_id
         self._project_root = project_root.resolve() if project_root is not None else None
-        self.tenant_config = _tenant_config.load_tenant_config(
-            game_id=game_id,
-            project_root=self._project_root,
+        self.tenant_config = (
+            tenant_config
+            if tenant_config is not None
+            else _tenant_config.load_tenant_config(
+                game_id=game_id,
+                project_root=self._project_root,
+            )
         )
         self.game_id = self.tenant_config.game_id
+        if dynamic_kb_docs is not None:
+            self._dynamic_kb_docs: tuple[tuple[str, str], ...] | None = _normalize_dynamic_kb_docs(
+                dynamic_kb_docs
+            )
+        elif getattr(self.tenant_config, "kb_docs_override", None) is not None:
+            self._dynamic_kb_docs = _normalize_dynamic_kb_docs(
+                self.tenant_config.kb_docs_override or ()
+            )
+        elif getattr(self.tenant_config, "is_dynamic", False):
+            self._dynamic_kb_docs = ()
+        else:
+            self._dynamic_kb_docs = None
         self.masked_pii_count = 0
         self._tool_dispatch: dict[str, Callable[[dict[str, Any]], str]] = {
             "get_dbt_schema": self._dispatch_get_dbt_schema,
@@ -578,7 +618,12 @@ class LiveOpsToolkit:
 
     def _search_internal_knowledge_raw(self, query: str = "") -> str:
         """Retrieve Top-N capped KB sections (or title catalog) and capped workspace memories."""
-        if self._requested_game_id is None and self._project_root is None:
+        if self._dynamic_kb_docs is not None:
+            kb_text = "\n\n".join(
+                f"--- [Internal Doc: {fname}] ---\n{content}"
+                for fname, content in self._dynamic_kb_docs
+            )
+        elif self._requested_game_id is None and self._project_root is None:
             kb_text = load_knowledge_base()
         elif self._project_root is None:
             kb_text = load_knowledge_base(game_id=self._requested_game_id)
@@ -1298,6 +1343,8 @@ def run_react_agent(
     mcp_transport: str | None = None,
     tool_executor: Any | None = None,
     telemetry_store: Any | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
     clean_question = question.strip()
@@ -1348,21 +1395,25 @@ def run_react_agent(
                 "dispatch(name: str, arguments: dict[str, Any]) -> str."
             )
         active_executor = tool_executor
-        tenant_config = getattr(
-            tool_executor, "tenant_config", None
-        ) or _tenant_config.load_tenant_config(game_id=game_id)
-    elif active_backend == "mcp":
-        tenant_config = _tenant_config.load_tenant_config(game_id=game_id)
+        resolved_tenant_config = (
+            getattr(tool_executor, "tenant_config", None)
+            or tenant_config
+            or _tenant_config.load_tenant_config(game_id=game_id)
+        )
+    elif active_backend == "mcp" and not (tenant_config is not None and tenant_config.is_dynamic):
+        resolved_tenant_config = tenant_config or _tenant_config.load_tenant_config(game_id=game_id)
         active_executor = McpToolAdapter(
             server_url=mcp_server_url,
             transport=mcp_transport,
-            game_id=tenant_config.game_id,
+            game_id=resolved_tenant_config.game_id,
             project_id=resolved_project_id,
             bq_location=resolved_location,
             budget=budget,
         )
         owns_executor = True
     else:
+        if active_backend == "mcp":
+            active_backend = "local"
         client = bq_client or bigquery.Client(
             project=resolved_project_id,
             location=resolved_location,
@@ -1375,9 +1426,13 @@ def run_react_agent(
             memory_store=memory_store,
             actor_id=resolved_actor_id,
             game_id=game_id,
+            tenant_config=tenant_config,
+            dynamic_kb_docs=dynamic_kb_docs,
         )
         active_executor = toolkit
-        tenant_config = toolkit.tenant_config
+        resolved_tenant_config = toolkit.tenant_config
+
+    tenant_config = resolved_tenant_config
 
     executor_budget = getattr(active_executor, "budget", None)
     initial_executor_billed = (

@@ -12,7 +12,7 @@ import re
 import sys
 import time
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -508,8 +508,8 @@ def resolve_llm_timeout_seconds(timeout_seconds: float | None = None) -> float:
     return LLM_TIMEOUT_SECONDS
 
 
-def _accepts_timeout_kwarg(func: Any) -> bool:
-    """Return True if func accepts a `timeout_seconds` keyword argument or **kwargs."""
+def _accepts_kwarg(func: Any, kwarg_name: str) -> bool:
+    """Return True if func accepts the given keyword argument or **kwargs."""
     try:
         params = inspect.signature(func).parameters.values()
     except (TypeError, ValueError):
@@ -517,7 +517,7 @@ def _accepts_timeout_kwarg(func: Any) -> bool:
     return any(
         param.kind == inspect.Parameter.VAR_KEYWORD
         or (
-            param.name == "timeout_seconds"
+            param.name == kwarg_name
             and param.kind
             in (
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
@@ -526,6 +526,16 @@ def _accepts_timeout_kwarg(func: Any) -> bool:
         )
         for param in params
     )
+
+
+def _filter_supported_kwargs(func: Any, candidate_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return subset of candidate_kwargs accepted by func (or all if **kwargs exists)."""
+    return {key: val for key, val in candidate_kwargs.items() if _accepts_kwarg(func, key)}
+
+
+def _accepts_timeout_kwarg(func: Any) -> bool:
+    """Return True if func accepts a `timeout_seconds` keyword argument or **kwargs."""
+    return _accepts_kwarg(func, "timeout_seconds")
 
 
 def call_with_optional_timeout(
@@ -647,6 +657,7 @@ def call_llm_with_meta(
     temperature: float = 0.0,
     provider: str | None = None,
     timeout_seconds: float | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
 ) -> LLMResult:
     """Call the configured LLM provider with 503/429 fallback and return metadata."""
     if provider is not None:
@@ -688,7 +699,7 @@ def call_llm_with_meta(
         )
     except Exception as exc:
         if _is_gemini_fallback_error(exc):
-            if not _tenant_config.resolve_allow_external_llm_fallback():
+            if not _tenant_config.resolve_allow_external_llm_fallback(tenant_config):
                 print(
                     "[Fallback Disabled] Gemini API returned 503/429/timeout and external LLM "
                     "fallback to DeepSeek is disabled by tenant/environment policy.",
@@ -724,14 +735,21 @@ def call_llm(
     temperature: float = 0.0,
     provider: str | None = None,
     timeout_seconds: float | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
 ) -> str:
     """Call the configured LLM provider with automatic 503/429 fallback to DeepSeek."""
+    extra_kwargs = (
+        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_config})
+        if tenant_config is not None
+        else {}
+    )
     return call_with_optional_timeout(
         call_llm_with_meta,
         prompt,
         timeout_seconds=timeout_seconds,
         temperature=temperature,
         provider=provider,
+        **extra_kwargs,
     ).text
 
 
@@ -762,14 +780,40 @@ def format_tenant_context_for_prompt(tenant_cfg: _tenant_config.TenantConfig) ->
     )
 
 
+def _format_dynamic_knowledge_base(
+    dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None,
+) -> str:
+    """Format tenant-isolated dynamic knowledge base documents for Fast Mode prompts."""
+    if not dynamic_kb_docs:
+        return ""
+    sections: list[str] = []
+    for idx, entry in enumerate(dynamic_kb_docs):
+        if isinstance(entry, Mapping):
+            fname = str(entry.get("filename") or f"doc_{idx + 1}.md").strip()
+            content = str(entry.get("content") or "").strip()
+        elif isinstance(entry, tuple) and len(entry) >= 2:
+            fname = str(entry[0] or f"doc_{idx + 1}.md").strip()
+            content = str(entry[1] or "").strip()
+        else:
+            continue
+        if content:
+            sections.append(f"--- [Tenant KB Doc: {fname}] ---\n{content}")
+    return "\n\n".join(sections)
+
+
 def build_text_to_sql_prompt(
     project_id: str,
     schema_yml: str,
     question: str,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
 ) -> str:
     """Build the Text-to-SQL prompt enriched with active tenant config and semantic metrics."""
-    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
+    tenant_cfg = (
+        tenant_config
+        if tenant_config is not None
+        else _tenant_config.load_tenant_config(game_id=game_id)
+    )
     tenant_context = format_tenant_context_for_prompt(tenant_cfg)
     semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
 
@@ -826,15 +870,23 @@ def generate_sql_with_meta(
     question: str,
     provider: str | None = None,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
 ) -> LLMResult:
     """Translate a natural-language operations question into BigQuery SQL with metadata."""
+    resolved_game_id = tenant_config.game_id if tenant_config is not None else game_id
     prompt = build_text_to_sql_prompt(
         project_id=project_id,
         schema_yml=schema_yml,
         question=question,
-        game_id=game_id,
+        game_id=resolved_game_id,
+        tenant_config=tenant_config,
     )
-    return call_llm_with_meta(prompt, temperature=0.0, provider=provider)
+    extra_kwargs = (
+        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_config})
+        if tenant_config is not None
+        else {}
+    )
+    return call_llm_with_meta(prompt, temperature=0.0, provider=provider, **extra_kwargs)
 
 
 def generate_sql(
@@ -843,14 +895,17 @@ def generate_sql(
     question: str,
     provider: str | None = None,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
 ) -> str:
     """Translate a natural-language operations question into BigQuery SQL."""
+    extra_kwargs = {"tenant_config": tenant_config} if tenant_config is not None else {}
     return generate_sql_with_meta(
         project_id,
         schema_yml,
         question,
         provider=provider,
         game_id=game_id,
+        **extra_kwargs,
     ).text
 
 
@@ -1025,18 +1080,36 @@ def summarize_answer_with_meta(
     rows: list[dict[str, Any]],
     provider: str | None = None,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
 ) -> LLMResult:
     """Summarize BigQuery results and provide operations recommendations with metadata."""
-    tenant_cfg = _tenant_config.load_tenant_config(game_id=game_id)
+    tenant_cfg = (
+        tenant_config
+        if tenant_config is not None
+        else _tenant_config.load_tenant_config(game_id=game_id)
+    )
     tenant_context = format_tenant_context_for_prompt(tenant_cfg)
     preview_rows = rows[:MAX_PREVIEW_ROWS]
     raw_rows_json = json.dumps(preview_rows, ensure_ascii=False, indent=2)
     rows_json, masked_count = mask_pii_data(raw_rows_json)
     if masked_count > 0:
         print(f"[Security] Masked {masked_count} PII items before sending to LLM.")
-    knowledge_base_md = (
-        load_knowledge_base() if game_id is None else load_knowledge_base(game_id=game_id)
+
+    effective_dynamic_docs = (
+        dynamic_kb_docs
+        if dynamic_kb_docs is not None
+        else getattr(tenant_cfg, "kb_docs_override", None)
     )
+    if getattr(tenant_cfg, "is_dynamic", False) or effective_dynamic_docs is not None:
+        # Strict multi-tenant isolation: never load built-in static KB for dynamic tenants.
+        knowledge_base_md = _format_dynamic_knowledge_base(effective_dynamic_docs)
+    else:
+        knowledge_base_md = (
+            load_knowledge_base()
+            if game_id is None and tenant_config is None
+            else load_knowledge_base(game_id=tenant_cfg.game_id)
+        )
     appstore_ranking_md = fetch_jp_appstore_top_grossing_games()
 
     knowledge_section = (
@@ -1094,7 +1167,12 @@ Total Rows Returned: {len(rows)} (showing up to {MAX_PREVIEW_ROWS})
 Query Results (JSON):
 {rows_json}
 """.strip()
-    return call_llm_with_meta(prompt, temperature=0.2, provider=provider)
+    extra_kwargs = (
+        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_cfg})
+        if tenant_config is not None
+        else {}
+    )
+    return call_llm_with_meta(prompt, temperature=0.2, provider=provider, **extra_kwargs)
 
 
 def summarize_answer(
@@ -1103,14 +1181,22 @@ def summarize_answer(
     rows: list[dict[str, Any]],
     provider: str | None = None,
     game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
 ) -> str:
     """Summarize BigQuery results and provide operations recommendations."""
+    extra_kwargs: dict[str, Any] = {}
+    if tenant_config is not None:
+        extra_kwargs["tenant_config"] = tenant_config
+    if dynamic_kb_docs is not None:
+        extra_kwargs["dynamic_kb_docs"] = dynamic_kb_docs
     return summarize_answer_with_meta(
         question,
         sql,
         rows,
         provider=provider,
         game_id=game_id,
+        **extra_kwargs,
     ).text
 
 
