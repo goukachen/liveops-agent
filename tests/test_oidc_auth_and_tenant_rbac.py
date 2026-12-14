@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -746,6 +748,8 @@ def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protec
         assert not at_b.exception
         at_b.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
         assert not at_b.exception
+        at_b.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_BYOC).run()
+        assert not at_b.exception
 
         btn_keys_b = {b.key for b in at_b.button}
         # User B can manage game_b, CANNOT edit/delete alpha_quest (read-only member)
@@ -876,3 +880,417 @@ def test_oidc_modules_pure_japanese_secrets_hygiene_and_streamlit_168() -> None:
     env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
     for env_key in ("ENABLE_OIDC_LOGIN", "ADMIN_EMAILS", "STATIC_TENANT_ACCESS_MODE"):
         assert env_key in env_example
+
+
+# ---------------------------------------------------------------------------
+# 6. Cloud Run Container Bare-Import & Circular-Import Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_static_tenant_access_mode_matches_auth_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify tenant_config.resolve_static_tenant_access_mode mirrors auth without importing it."""
+    monkeypatch.delenv("STATIC_TENANT_ACCESS_MODE", raising=False)
+    assert tenant_config.resolve_static_tenant_access_mode() == "admin_only"
+    assert auth.get_static_tenant_access_mode() == "admin_only"
+
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "ALL_READONLY")
+    assert tenant_config.resolve_static_tenant_access_mode() == "all_readonly"
+    assert auth.get_static_tenant_access_mode() == "all_readonly"
+
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "invalid_mode")
+    assert tenant_config.resolve_static_tenant_access_mode() == "admin_only"
+    assert auth.get_static_tenant_access_mode() == "admin_only"
+
+    assert tenant_config.resolve_static_tenant_access_mode("admin_only") == "admin_only"
+    assert tenant_config.resolve_static_tenant_access_mode("all_readonly") == "all_readonly"
+    with pytest.raises(ValueError):
+        tenant_config.resolve_static_tenant_access_mode("invalid_mode")
+
+
+def test_cloud_run_bare_imports_have_no_circular_import_and_tenant_config_is_lightweight(
+    tmp_path: Path,
+) -> None:
+    """Simulate Cloud Run (`streamlit run ai_demo/app.py` with repo root absent from sys.path)."""
+    ai_demo_dir = str((PROJECT_ROOT / "ai_demo").resolve())
+    repo_root = str(PROJECT_ROOT.resolve())
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env["GCP_PROJECT_ID"] = "ci-dummy-project"
+    clean_env["STATIC_TENANT_ACCESS_MODE"] = "all_readonly"
+
+    path_setup = (
+        "import importlib.util, sys\n"
+        f"ai_demo_dir = {ai_demo_dir!r}\n"
+        f"repo_root = {repo_root!r}\n"
+        "sys.path[:] = [\n"
+        "    ai_demo_dir,\n"
+        "    *[p for p in sys.path if p not in ('', '.', repo_root, ai_demo_dir)],\n"
+        "]\n"
+        "assert importlib.util.find_spec('ai_demo') is None\n"
+    )
+
+    # 1. Importing tenant_config standalone must NOT pull streamlit, auth, or security_guardrails
+    standalone_script = (
+        path_setup
+        + "import tenant_config\n"
+        + "assert 'streamlit' not in sys.modules\n"
+        + "assert 'auth' not in sys.modules\n"
+        + "assert 'security_guardrails' not in sys.modules\n"
+        + "assert tenant_config.resolve_static_tenant_access_mode() == 'all_readonly'\n"
+    )
+    standalone_proc = subprocess.run(
+        [sys.executable, "-c", standalone_script],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert standalone_proc.returncode == 0, (
+        "tenant_config standalone import failed:\n"
+        f"{standalone_proc.stdout}\n{standalone_proc.stderr}"
+    )
+
+    # 2. Simulate exact Cloud Run import sequence:
+    #    security_guardrails -> tenant_config -> auth -> tenant_registry_store -> app
+    cloud_run_script = (
+        path_setup
+        + "from types import SimpleNamespace\n"
+        + "import security_guardrails\n"
+        + "import tenant_config\n"
+        + "import auth\n"
+        + "import tenant_registry_store\n"
+        + "import app\n"
+        + "assert callable(security_guardrails.mask_pii_data)\n"
+        + "assert callable(app.main)\n"
+        + "assert tenant_config.resolve_static_tenant_access_mode() == 'all_readonly'\n"
+        + "auth.st = SimpleNamespace(\n"
+        + "    user={\n"
+        + "        'is_logged_in': True,\n"
+        + "        'email': 'bob@example.com',\n"
+        + "        'name': 'Bob Tanaka (bob@example.com)',\n"
+        + "    }\n"
+        + ")\n"
+        + "principal = auth.resolve_oidc_principal()\n"
+        + "assert principal is not None\n"
+        + "assert 'bob@example.com' not in principal.display_name\n"
+        + "assert '[MASKED_EMAIL]' in principal.display_name\n"
+    )
+    cloud_run_proc = subprocess.run(
+        [sys.executable, "-c", cloud_run_script],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert cloud_run_proc.returncode == 0, (
+        f"Cloud Run bare import sequence failed:\n{cloud_run_proc.stdout}\n{cloud_run_proc.stderr}"
+    )
+
+    # 3. Also verify reverse import order (auth -> security_guardrails -> app)
+    reverse_script = (
+        path_setup
+        + "import auth\n"
+        + "import security_guardrails\n"
+        + "import tenant_config\n"
+        + "import tenant_registry_store\n"
+        + "import app\n"
+        + "assert callable(security_guardrails.mask_pii_data)\n"
+        + "assert callable(app.main)\n"
+    )
+    reverse_proc = subprocess.run(
+        [sys.executable, "-c", reverse_script],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert reverse_proc.returncode == 0, (
+        f"Reverse bare import sequence failed:\n{reverse_proc.stdout}\n{reverse_proc.stderr}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Copilot Mid-Turn Persistence, Retry Flow, & Ops 4-Subtab UX Tests
+# ---------------------------------------------------------------------------
+
+
+def test_run_submitted_turn_persists_user_msg_before_llm_and_retries_without_duplication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User message must persist before LLM runs; failure/retry never loses or duplicates it."""
+    import react_liveops_agent as plain_react_liveops_agent
+
+    import ai_demo.react_liveops_agent as pkg_react_liveops_agent
+
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+    monkeypatch.setattr(app, "get_bq_client", lambda project_id, location: MagicMock())
+
+    class _FakeCtx:
+        def __enter__(self) -> _FakeCtx:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+        def caption(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def empty(self) -> None:
+            return None
+
+    class _FakeSt:
+        def __init__(self) -> None:
+            self.session_state: dict[str, Any] = {}
+            self.errors: list[str] = []
+            self.warnings: list[str] = []
+            self.captions: list[str] = []
+
+        def chat_message(self, *args: Any, **kwargs: Any) -> _FakeCtx:
+            return _FakeCtx()
+
+        def spinner(self, *args: Any, **kwargs: Any) -> _FakeCtx:
+            return _FakeCtx()
+
+        def empty(self) -> _FakeCtx:
+            return _FakeCtx()
+
+        def markdown(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def caption(self, msg: Any, *args: Any, **kwargs: Any) -> None:
+            self.captions.append(str(msg))
+
+        def error(self, msg: Any, *args: Any, **kwargs: Any) -> None:
+            self.errors.append(str(msg))
+
+        def warning(self, msg: Any, *args: Any, **kwargs: Any) -> None:
+            self.warnings.append(str(msg))
+
+    fake_st = _FakeSt()
+    monkeypatch.setattr(app, "st", fake_st)
+    monkeypatch.setattr(app, "_render_assistant_details", lambda *args, **kwargs: None)
+
+    ws = memory_store.WorkspaceStore(local_dir=tmp_path / "ws")
+    actor_id = "default_operator"
+    initial_session = app._create_empty_session(actor_id)
+
+    # 1. Simulate LLM raising mid-execution -> user_msg MUST ALREADY be in session & store
+    def _boom_execute_react(**kwargs: Any) -> dict[str, Any] | None:
+        in_mem = fake_st.session_state.get("current_session") or {}
+        assert len(in_mem.get("messages") or []) == 1
+        assert in_mem["messages"][0]["role"] == "user"
+        assert in_mem["messages"][0]["content"] == "重要KPIの急減原因を調査して"
+        persisted = ws.load_session(actor_id, str(in_mem["session_id"]))
+        assert persisted is not None
+        assert len(persisted["messages"]) == 1
+        raise RuntimeError("simulated mid-turn interruption")
+
+    monkeypatch.setattr(app, "_execute_react_turn", _boom_execute_react)
+    with pytest.raises(RuntimeError, match="simulated mid-turn interruption"):
+        app._run_submitted_turn(
+            question_text="重要KPIの急減原因を調査して",
+            raw_files=[],
+            selected_provider="gemini",
+            selected_mode=app.MODE_REACT,
+            store=ws,
+            actor_id=actor_id,
+            current_session=initial_session,
+            history_messages=[],
+        )
+
+    saved_after_abort = fake_st.session_state["current_session"]
+    sid = str(saved_after_abort["session_id"])
+    assert len(saved_after_abort["messages"]) == 1
+    assert saved_after_abort["messages"][0]["content"] == "重要KPIの急減原因を調査して"
+    reloaded = ws.load_session(actor_id, sid)
+    assert reloaded is not None
+    assert len(reloaded["messages"]) == 1
+
+    # 2. Retry the pending turn (retry_existing=True) -> NO duplicate user_msg!
+    captured_histories: list[list[dict[str, Any]]] = []
+
+    def _ok_execute_react(**kwargs: Any) -> dict[str, Any]:
+        captured_histories.append(list(kwargs.get("chat_history") or []))
+        return app._build_assistant_message(
+            "原因を特定しました。STG_12 の離脱率上昇が主因です。",
+            meta={"mode": app.MODE_REACT, "model_used": "gemini/test", "bytes_billed_total": 0},
+        )
+
+    monkeypatch.setattr(app, "_execute_react_turn", _ok_execute_react)
+    ok_retry = app._run_submitted_turn(
+        question_text="重要KPIの急減原因を調査して",
+        raw_files=[],
+        selected_provider="gemini",
+        selected_mode=app.MODE_REACT,
+        store=ws,
+        actor_id=actor_id,
+        current_session=saved_after_abort,
+        history_messages=[],
+        retry_existing=True,
+    )
+    assert ok_retry is True
+    assert captured_histories == [[]]
+    final_sess = fake_st.session_state["current_session"]
+    assert final_sess["session_id"] == sid
+    assert [m["role"] for m in final_sess["messages"]] == ["user", "assistant"]
+    reloaded_after_retry = ws.load_session(actor_id, sid)
+    assert reloaded_after_retry is not None
+    assert [m["role"] for m in reloaded_after_retry["messages"]] == ["user", "assistant"]
+
+    # 3. Fresh AppTest E2E: failure keeps question + shows retry button + retry succeeds cleanly
+    monkeypatch.undo()
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "false")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_e2e")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_e2e")
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", lambda **kwargs: MagicMock())
+
+    for mod in (pkg_react_liveops_agent, plain_react_liveops_agent):
+        monkeypatch.setattr(
+            mod,
+            "run_react_agent",
+            MagicMock(side_effect=RuntimeError("transient error")),
+        )
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15).run()
+        at.segmented_control(key="active_view").set_value(app.VIEW_COPILOT).run()
+        at.chat_input(key="chat_input").set_value("昨日の離脱要因を確認して").run()
+        assert not at.exception
+        # User message persisted in session & on disk despite LLM error
+        sess_msgs = at.session_state["current_session"]["messages"]
+        assert [m["role"] for m in sess_msgs] == ["user"]
+        assert sess_msgs[0]["content"] == "昨日の離脱要因を確認して"
+
+        # Switch to Dashboard and back to Copilot -> question is still there + retry button shown
+        at.segmented_control(key="active_view").set_value(app.VIEW_DASHBOARD).run()
+        at.segmented_control(key="active_view").set_value(app.VIEW_COPILOT).run()
+        assert not at.exception
+        assert len(at.chat_message) == 2
+        assert "copilot_retry_btn" in {b.key for b in at.button}
+        retry_btn = at.button(key="copilot_retry_btn")
+        assert retry_btn.label == "直前の質問を再実行"
+        assert not (_SIMPLIFIED_ONLY_CHARS & set(retry_btn.label))
+
+        # Mock agent success and click '直前の質問を再実行'
+        ok_res = {
+            "answer": "離脱要因の調査を完了しました。",
+            "model_used": "gemini/test",
+            "fallback_triggered": False,
+            "tool_trace": [],
+            "bytes_billed_total": 0,
+            "elapsed_seconds": 0.1,
+        }
+        for mod in (pkg_react_liveops_agent, plain_react_liveops_agent):
+            monkeypatch.setattr(mod, "run_react_agent", lambda **kwargs: ok_res)
+
+        at.button(key="copilot_retry_btn").click().run()
+        assert not at.exception
+        assert not at.error
+        msgs_after_retry = at.session_state["current_session"]["messages"]
+        assert [m["role"] for m in msgs_after_retry] == ["user", "assistant"]
+        assert len(at.chat_message) == 2
+        assert "copilot_retry_btn" not in {b.key for b in at.button}
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+def test_ops_view_four_subtabs_onboarding_auto_focus_and_pure_japanese(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 4 Ops subtabs, onboarding_panel_expanded auto-focus, and pure Japanese labels."""
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "false")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_ops")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_ops")
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", lambda **kwargs: MagicMock())
+
+    expected_sections = [
+        app.OPS_SECTION_FINOPS,
+        app.OPS_SECTION_BYOC,
+        app.OPS_SECTION_SECURITY,
+        app.OPS_SECTION_MEMORY,
+    ]
+    for label in expected_sections:
+        assert not (_SIMPLIFIED_ONLY_CHARS & set(label)), f"Non-Japanese char in {label}"
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15).run()
+        assert not at.exception
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        assert not at.error
+
+        ops_ctrl = at.segmented_control(key="ops_subtab")
+        assert list(ops_ctrl.options) == [
+            ":material/monitoring: コスト・稼働監視",
+            ":material/add_business: ゲーム接続・管理 (BYOC)",
+            ":material/verified_user: セキュリティ・指標辞書",
+            ":material/psychology: 長期メモリ管理",
+        ]
+        assert ops_ctrl.value == app.OPS_SECTION_FINOPS
+        assert at.session_state["ops_active_section"] == app.OPS_SECTION_FINOPS
+
+        # Cycle through all 4 subtabs and verify pure-Japanese rendered text & expected elements
+        for section in (
+            app.OPS_SECTION_BYOC,
+            app.OPS_SECTION_SECURITY,
+            app.OPS_SECTION_MEMORY,
+            app.OPS_SECTION_FINOPS,
+        ):
+            at.segmented_control(key="ops_subtab").set_value(section).run()
+            assert not at.exception
+            assert not at.error
+            assert at.session_state["ops_active_section"] == section
+
+            rendered_text = "\n".join(
+                [el.value for el in at.main.caption]
+                + [el.value for el in at.main.markdown]
+                + [el.value for el in at.main.subheader]
+                + [el.value for el in at.main.info]
+            )
+            bad_chars = _SIMPLIFIED_ONLY_CHARS & set(rendered_text)
+            assert not bad_chars, f"Simplified Chinese chars {sorted(bad_chars)} in {section}"
+
+        # Verify onboarding_panel_expanded=True auto-switches ops_active_section to BYOC
+        assert at.segmented_control(key="ops_subtab").value == app.OPS_SECTION_FINOPS
+        at.session_state["onboarding_panel_expanded"] = True
+        at.run()
+        assert not at.exception
+        assert at.segmented_control(key="ops_subtab").value == app.OPS_SECTION_BYOC
+        assert at.session_state["ops_active_section"] == app.OPS_SECTION_BYOC
+        assert "onb_save_btn" in {b.key for b in at.button}
+
+        # Verify user can freely switch back after onboarding_panel_expanded is consumed
+        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_MEMORY).run()
+        assert not at.exception
+        assert at.segmented_control(key="ops_subtab").value == app.OPS_SECTION_MEMORY
+        assert len(at.main.info) >= 1
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()

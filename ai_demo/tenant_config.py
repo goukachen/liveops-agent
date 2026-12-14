@@ -9,23 +9,21 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-
-try:
-    from ai_demo import auth as _auth
-except ImportError:
-    _MODULE_DIR = Path(__file__).resolve().parent
-    if str(_MODULE_DIR) not in sys.path:
-        sys.path.insert(0, str(_MODULE_DIR))
-    import auth as _auth  # type: ignore[no-redef]
 
 DEFAULT_GAME_ID = "chrono_quest"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _SNAKE_CASE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 _DYNAMIC_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 _PRINCIPAL_ID_RE = re.compile(r"^uid_[0-9a-f]{16}$")
+
+StaticTenantAccessMode = Literal["admin_only", "all_readonly"]
+SUPPORTED_STATIC_TENANT_ACCESS_MODES: tuple[StaticTenantAccessMode, ...] = (
+    "admin_only",
+    "all_readonly",
+)
 
 
 @dataclass(frozen=True)
@@ -418,17 +416,31 @@ def build_dynamic_tenant_config(
     )
 
 
-def _resolve_static_access_mode(static_access_mode: str | None) -> str:
+def resolve_static_tenant_access_mode(
+    static_access_mode: str | None = None,
+) -> StaticTenantAccessMode:
     """Resolve and validate static tenant access mode ('admin_only' or 'all_readonly')."""
     if static_access_mode is None:
-        return _auth.get_static_tenant_access_mode()
-    cleaned = str(static_access_mode).strip().lower()
-    if cleaned not in {"admin_only", "all_readonly"}:
-        raise ValueError(
-            f"Unsupported static_access_mode {static_access_mode!r}: "
-            "expected 'admin_only' or 'all_readonly'."
+        raw = os.environ.get("STATIC_TENANT_ACCESS_MODE", "").strip().lower()
+        if not raw or raw == "admin_only":
+            return "admin_only"
+        if raw == "all_readonly":
+            return "all_readonly"
+        print(
+            f"[Auth Warning] Invalid STATIC_TENANT_ACCESS_MODE={raw!r}; "
+            "defaulting to 'admin_only'.",
+            file=sys.stderr,
         )
-    return cleaned
+        return "admin_only"
+    cleaned = str(static_access_mode).strip().lower()
+    if cleaned == "admin_only":
+        return "admin_only"
+    if cleaned == "all_readonly":
+        return "all_readonly"
+    raise ValueError(
+        f"Unsupported static_access_mode {static_access_mode!r}: "
+        "expected 'admin_only' or 'all_readonly'."
+    )
 
 
 def _can_access_static_tenant(
@@ -496,7 +508,7 @@ def list_available_tenants(
     registry_path = resolved_root / "games" / "registry.yaml"
     static_registry = load_registry(registry_path) if registry_path.is_file() else {}
     normalized_ensure = (ensure_game_id or "").strip().lower()
-    resolved_mode = _resolve_static_access_mode(static_access_mode)
+    resolved_mode = resolve_static_tenant_access_mode(static_access_mode)
     can_access_static = (
         True
         if not enforce_ownership
@@ -604,7 +616,7 @@ def load_unified_tenant_config(
     resolved_root = (project_root or PROJECT_ROOT).resolve()
     registry_path = resolved_root / "games" / "registry.yaml"
     static_registry = load_registry(registry_path) if registry_path.is_file() else {}
-    resolved_mode = _resolve_static_access_mode(static_access_mode)
+    resolved_mode = resolve_static_tenant_access_mode(static_access_mode)
 
     if candidate in static_registry:
         if enforce_ownership and not _can_access_static_tenant(
@@ -670,6 +682,8 @@ def resolve_effective_bq_location(
 __all__ = [
     "DEFAULT_GAME_ID",
     "PROJECT_ROOT",
+    "SUPPORTED_STATIC_TENANT_ACCESS_MODES",
+    "StaticTenantAccessMode",
     "TenantConfig",
     "build_dynamic_tenant_config",
     "get_tenant_auto_insights_log_path",
@@ -683,4 +697,5 @@ __all__ = [
     "resolve_effective_bq_location",
     "resolve_effective_project_id",
     "resolve_game_id",
+    "resolve_static_tenant_access_mode",
 ]

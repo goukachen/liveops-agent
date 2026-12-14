@@ -425,7 +425,7 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     )
     assert 'role                   = "roles/iap.httpsResourceAccessor"' in iap_accessors_block
 
-    # Verify optional OIDC secret container, IAM accessor, /root/.streamlit mount, & env vars
+    # Verify optional OIDC secret container, IAM accessor, /etc/liveops mount, & env vars
     oidc_sec = _extract_hcl_block(
         main_tf, r'resource\s+"google_secret_manager_secret"\s+"streamlit_secrets_toml"\s*\{'
     )
@@ -446,13 +446,16 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
 
     assert "var.enable_oidc_login ? [1] : []" in ui_block
     assert 'path    = "secrets.toml"' in ui_block
-    assert 'mount_path = "/root/.streamlit"' in ui_block
+    assert 'mount_path = "/etc/liveops"' in ui_block
+    assert 'mount_path = "/root/.streamlit"' not in ui_block
     assert 'mount_path = "/app/.streamlit"' not in ui_block
     assert "streamlit-secrets" not in mcp_block
     assert "secrets.toml" not in mcp_block
     assert 'name  = "ENABLE_OIDC_LOGIN"' in ui_block
     assert 'name  = "ADMIN_EMAILS"' in ui_block
     assert 'name  = "STATIC_TENANT_ACCESS_MODE"' in ui_block
+    assert 'name  = "STREAMLIT_SECRETS_FILES"' in ui_block
+    assert 'value = "/etc/liveops/secrets.toml"' in ui_block
     assert "google_secret_manager_secret_iam_member.ai_agent_streamlit_secrets_accessor" in ui_block
 
 
