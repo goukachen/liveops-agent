@@ -19,14 +19,6 @@ except ImportError:  # pragma: no cover - defensive fallback for older Streamlit
     StreamlitAuthError = RuntimeError  # type: ignore[misc,assignment]
     StreamlitMissingAuthlibError = RuntimeError  # type: ignore[misc,assignment]
 
-if __package__:
-    from .security_guardrails import mask_pii_data
-else:
-    _MODULE_DIR = Path(__file__).resolve().parent
-    if str(_MODULE_DIR) not in sys.path:
-        sys.path.insert(0, str(_MODULE_DIR))
-    from security_guardrails import mask_pii_data
-
 PRINCIPAL_ID_RE = re.compile(r"^uid_[0-9a-f]{16}$")
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
@@ -157,6 +149,20 @@ def _read_user_claim(user_obj: Any, key: str) -> Any:
         return None
 
 
+def _mask_display_name(raw_name: str) -> str:
+    """Lazily import mask_pii_data to avoid circular imports with security_guardrails."""
+    if __package__:
+        from .security_guardrails import mask_pii_data
+    else:
+        module_dir = Path(__file__).resolve().parent
+        if str(module_dir) not in sys.path:
+            sys.path.insert(0, str(module_dir))
+        from security_guardrails import mask_pii_data
+
+    masked_name, _ = mask_pii_data(raw_name)
+    return masked_name
+
+
 def resolve_oidc_principal() -> Principal | None:
     """Resolve authenticated Principal from st.user claims; return None when unauthenticated."""
     user_obj = getattr(st, "user", None)
@@ -181,7 +187,7 @@ def resolve_oidc_principal() -> Principal | None:
         if candidate_name.lower() == normalized_email:
             display_name = masked_email
         else:
-            masked_name, _ = mask_pii_data(candidate_name)
+            masked_name = _mask_display_name(candidate_name)
             display_name = masked_name.strip() or masked_email
     else:
         display_name = masked_email

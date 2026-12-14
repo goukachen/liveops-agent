@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -876,3 +878,141 @@ def test_oidc_modules_pure_japanese_secrets_hygiene_and_streamlit_168() -> None:
     env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
     for env_key in ("ENABLE_OIDC_LOGIN", "ADMIN_EMAILS", "STATIC_TENANT_ACCESS_MODE"):
         assert env_key in env_example
+
+
+# ---------------------------------------------------------------------------
+# 6. Cloud Run Container Bare-Import & Circular-Import Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_static_tenant_access_mode_matches_auth_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify tenant_config.resolve_static_tenant_access_mode mirrors auth without importing it."""
+    monkeypatch.delenv("STATIC_TENANT_ACCESS_MODE", raising=False)
+    assert tenant_config.resolve_static_tenant_access_mode() == "admin_only"
+    assert auth.get_static_tenant_access_mode() == "admin_only"
+
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "ALL_READONLY")
+    assert tenant_config.resolve_static_tenant_access_mode() == "all_readonly"
+    assert auth.get_static_tenant_access_mode() == "all_readonly"
+
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "invalid_mode")
+    assert tenant_config.resolve_static_tenant_access_mode() == "admin_only"
+    assert auth.get_static_tenant_access_mode() == "admin_only"
+
+    assert tenant_config.resolve_static_tenant_access_mode("admin_only") == "admin_only"
+    assert tenant_config.resolve_static_tenant_access_mode("all_readonly") == "all_readonly"
+    with pytest.raises(ValueError):
+        tenant_config.resolve_static_tenant_access_mode("invalid_mode")
+
+
+def test_cloud_run_bare_imports_have_no_circular_import_and_tenant_config_is_lightweight(
+    tmp_path: Path,
+) -> None:
+    """Simulate Cloud Run (`streamlit run ai_demo/app.py` with repo root absent from sys.path)."""
+    ai_demo_dir = str((PROJECT_ROOT / "ai_demo").resolve())
+    repo_root = str(PROJECT_ROOT.resolve())
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env["GCP_PROJECT_ID"] = "ci-dummy-project"
+    clean_env["STATIC_TENANT_ACCESS_MODE"] = "all_readonly"
+
+    path_setup = (
+        "import importlib.util, sys\n"
+        f"ai_demo_dir = {ai_demo_dir!r}\n"
+        f"repo_root = {repo_root!r}\n"
+        "sys.path[:] = [\n"
+        "    ai_demo_dir,\n"
+        "    *[p for p in sys.path if p not in ('', '.', repo_root, ai_demo_dir)],\n"
+        "]\n"
+        "assert importlib.util.find_spec('ai_demo') is None\n"
+    )
+
+    # 1. Importing tenant_config standalone must NOT pull streamlit, auth, or security_guardrails
+    standalone_script = (
+        path_setup
+        + "import tenant_config\n"
+        + "assert 'streamlit' not in sys.modules\n"
+        + "assert 'auth' not in sys.modules\n"
+        + "assert 'security_guardrails' not in sys.modules\n"
+        + "assert tenant_config.resolve_static_tenant_access_mode() == 'all_readonly'\n"
+    )
+    standalone_proc = subprocess.run(
+        [sys.executable, "-c", standalone_script],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert standalone_proc.returncode == 0, (
+        "tenant_config standalone import failed:\n"
+        f"{standalone_proc.stdout}\n{standalone_proc.stderr}"
+    )
+
+    # 2. Simulate exact Cloud Run import sequence:
+    #    security_guardrails -> tenant_config -> auth -> tenant_registry_store -> app
+    cloud_run_script = (
+        path_setup
+        + "from types import SimpleNamespace\n"
+        + "import security_guardrails\n"
+        + "import tenant_config\n"
+        + "import auth\n"
+        + "import tenant_registry_store\n"
+        + "import app\n"
+        + "assert callable(security_guardrails.mask_pii_data)\n"
+        + "assert callable(app.main)\n"
+        + "assert tenant_config.resolve_static_tenant_access_mode() == 'all_readonly'\n"
+        + "auth.st = SimpleNamespace(\n"
+        + "    user={\n"
+        + "        'is_logged_in': True,\n"
+        + "        'email': 'bob@example.com',\n"
+        + "        'name': 'Bob Tanaka (bob@example.com)',\n"
+        + "    }\n"
+        + ")\n"
+        + "principal = auth.resolve_oidc_principal()\n"
+        + "assert principal is not None\n"
+        + "assert 'bob@example.com' not in principal.display_name\n"
+        + "assert '[MASKED_EMAIL]' in principal.display_name\n"
+    )
+    cloud_run_proc = subprocess.run(
+        [sys.executable, "-c", cloud_run_script],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert cloud_run_proc.returncode == 0, (
+        f"Cloud Run bare import sequence failed:\n{cloud_run_proc.stdout}\n{cloud_run_proc.stderr}"
+    )
+
+    # 3. Also verify reverse import order (auth -> security_guardrails -> app)
+    reverse_script = (
+        path_setup
+        + "import auth\n"
+        + "import security_guardrails\n"
+        + "import tenant_config\n"
+        + "import tenant_registry_store\n"
+        + "import app\n"
+        + "assert callable(security_guardrails.mask_pii_data)\n"
+        + "assert callable(app.main)\n"
+    )
+    reverse_proc = subprocess.run(
+        [sys.executable, "-c", reverse_script],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert reverse_proc.returncode == 0, (
+        f"Reverse bare import sequence failed:\n{reverse_proc.stdout}\n{reverse_proc.stderr}"
+    )
