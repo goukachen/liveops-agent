@@ -26,4 +26,7 @@ module "game_project" {
   mcp_server_ingress                      = var.mcp_server_ingress
   enable_iap                              = var.enable_iap
   iap_access_members                      = var.iap_access_members
+  enable_oidc_login                       = var.enable_oidc_login
+  admin_emails                            = var.admin_emails
+  static_tenant_access_mode               = var.static_tenant_access_mode
 }

@@ -10,7 +10,7 @@
 
 | 组件 / 维度 | 默认配置 / 安全红线 | 说明 |
 | :--- | :--- | :--- |
-| **Terraform 开关** | `enable_cloud_run = false`、`enable_iap = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；按需开启 Cloud Run 与原生 IAP。 |
+| **Terraform 开关** | `enable_cloud_run = false`、`enable_iap = false`、`enable_oidc_login = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；按需开启 Cloud Run、原生 IAP 与 Google OIDC 应用内登录。 |
 | **`liveops-mcp-server`** | `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（默认）+ 严格 `ai-agent-reader` OIDC IAM / 可选 `MCP_AUTH_TOKEN` | `roles/run.invoker` **仅授予 `ai-agent-reader` SA（严禁 `allUsers`）**，客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token）；因无 Direct VPC Egress / VPC Connector 时 `INGRESS_TRAFFIC_INTERNAL_ONLY` 会导致 `agent-ui` 请求被 Cloud Run 前端直接以 HTTP 404 拦截，默认采用 `INGRESS_TRAFFIC_ALL` + 严格 OIDC IAM；仅当为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 后才开启 `INGRESS_TRAFFIC_INTERNAL_ONLY`。服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
 | **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**） | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true` 与 `TRUST_IAP_HEADERS=true`）。 |
 | **弹性缩容（Scale-to-Zero）** | `min_instance_count = 0`，`max_instance_count = 2` | 闲时自动缩容至 0 实例，避免空转计费。 |
@@ -40,6 +40,11 @@ cloud_run_max_instances = 2
 # 可选：启用 Cloud Run 原生 IAP（仅允许指定白名单成员通过浏览器直接访问 UI；个人 @gmail.com 无组织项目见第 4 节说明）
 # enable_iap         = true
 # iap_access_members = ["user:<OPERATOR_EMAIL>"]
+
+# 可选：启用应用内 Google OIDC 登录与账号级多租户隔离（默认关闭）
+# enable_oidc_login         = true
+# admin_emails              = "<ADMIN_EMAIL>"
+# static_tenant_access_mode = "admin_only"  # admin_only (仅管理员) | all_readonly (所有登录用户只读)
 ```
 
 > 若首次在项目内启用 `iap.googleapis.com` 且尚未自动生成 IAP 服务代理账号，可执行一次：
@@ -69,6 +74,8 @@ terraform -chdir=infra/terraform/games/chrono_quest output
 - `mcp_server_url`：严格受 `ai-agent-reader` OIDC IAM 保护的 `liveops-mcp-server` 服务地址
 - `agent_ui_url`：IAM / IAP 保护的 `liveops-agent-ui` 服务地址
 - `agent_ui_iap_enabled`：是否已开启 `liveops-agent-ui` 原生 IAP
+- `agent_ui_oidc_login_enabled`：是否已开启 `liveops-agent-ui` 应用内 Google OIDC 登录
+- `streamlit_secrets_secret_id`：开启 OIDC 时创建的 Secret Manager 密钥槽位（如 `chrono-quest-streamlit-secrets-toml`）
 - `cloud_run_deployer_service_account_email`：`cloud-run-deployer@<PROJECT_ID>.iam.gserviceaccount.com`
 
 ---
@@ -169,10 +176,74 @@ gcloud run services proxy liveops-agent-ui \
 
 ---
 
+## 4.2 启用 Google OIDC 登录与账号级多租户隔离（Option 1）
+
+当需要在浏览器端为不同 Google 账号提供「**先登录、后按账号隔离游戏与对话记忆**」体验（并支持无组织个人 `@gmail.com` 通过外部测试用户登录）时，可开启 `enable_oidc_login = true`：
+
+### Step 4.2.1：创建 Google OAuth 2.0 Web Client
+
+1. 打开 Google Cloud Console → **APIs & Services → Google Auth Platform（OAuth consent screen）**：
+   - 若项目未归属 Workspace 组织，User Type 选择 **External**，并将需要登录测试的个人账号加入 **Test users**。
+   - 确认包含基础 OIDC Scope：`openid`、`.../auth/userinfo.email`、`.../auth/userinfo.profile`。
+2. 进入 **Clients → Create Client → Web application**：
+   - **Authorized redirect URIs** 填入应用回调地址（**必须以 `/oauth2callback` 结尾**）：
+     - 本地开发：`http://localhost:8501/oauth2callback`（或 Docker Compose `http://localhost:8080/oauth2callback`）
+     - Cloud Run 隧道访问：`http://localhost:8080/oauth2callback`
+     - Cloud Run 生产域名（若通过 HTTPS 访问）：`https://<YOUR_AGENT_UI_URL>/oauth2callback`
+3. 记录生成的 `Client ID` 与 `Client secret`。
+
+### Step 4.2.2：准备 `secrets.toml` 并写入 Secret Manager
+
+参考仓库模板 [`.streamlit/secrets.toml.example`](../.streamlit/secrets.toml.example) 编写本地临时文件（**严禁提交至 Git**）：
+
+```toml
+[auth]
+redirect_uri = "https://<YOUR_AGENT_UI_URL>/oauth2callback"
+cookie_secret = "<RANDOM_32_PLUS_CHAR_SECRET>"
+client_id = "<YOUR_GOOGLE_OAUTH_CLIENT_ID>.apps.googleusercontent.com"
+client_secret = "<YOUR_GOOGLE_OAUTH_CLIENT_SECRET>"
+server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+```
+
+> **为什么挂载到 `/root/.streamlit/secrets.toml`？**
+> [`Dockerfile`](../Dockerfile) 运行用户为 `root`（`$HOME=/root`），且镜像内已通过 `COPY .streamlit/ ./.streamlit/` 写入 `/app/.streamlit/config.toml`。若将 Secret Manager 卷直接挂载到 `/app/.streamlit`，会覆盖镜像自带的主题配置 `config.toml`。因此 Terraform 将 `<game-slug>-streamlit-secrets-toml` 挂载到 **`/root/.streamlit`**（即 `$HOME/.streamlit/secrets.toml`），Streamlit 会优先读取该路径且完整保留 `/app/.streamlit/config.toml`。
+
+通过 CLI 将密钥版本写入 Secret Manager（先在 `terraform.tfvars` 设置 `enable_cloud_run = true`、`enable_oidc_login = true`、`admin_emails = "<ADMIN_EMAIL>"` 并执行 `terraform apply` 创建密钥槽位）：
+
+- **Bash (Linux/macOS)**:
+  ```bash
+  export GCP_PROJECT_ID="<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
+  gcloud secrets versions add chrono-quest-streamlit-secrets-toml \
+    --data-file=.streamlit/secrets.toml \
+    --project="$GCP_PROJECT_ID"
+  ```
+- **PowerShell (Windows)**:
+  ```powershell
+  $env:GCP_PROJECT_ID = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
+  gcloud secrets versions add chrono-quest-streamlit-secrets-toml `
+    --data-file=".streamlit/secrets.toml" `
+    --project="$env:GCP_PROJECT_ID"
+  ```
+
+### Step 4.2.3：账号级多租户权限矩阵说明
+
+| 角色 / 租户类型 | `STATIC_TENANT_ACCESS_MODE=admin_only`（默认） | `STATIC_TENANT_ACCESS_MODE=all_readonly` |
+| :--- | :--- | :--- |
+| **普通登录用户（自己创建的 BYOC 游戏）** | 完整权限（查看、分析、编辑、删除、管理共有メンバー） | 同左 |
+| **普通登录用户（他人加入 `member_ids` 的共有ゲーム）** | 只读查看 Dashboard / Copilot（不可编辑/删除租户或增删 KB） | 同左 |
+| **普通登录用户（内置静态租户如 `chrono_quest`）** | **不可见**（0 租户时显示纯日语「最初のゲームを接続」引导页） | 可只读切换查看与分析 |
+| **普通登录用户（历史无 `owner_id` 动态租户）** | **完全不可见、不可访问、不可修改或删除** | 同左 |
+| **`ADMIN_EMAILS` 管理员** | 全部可见，且可在「編集」界面认领（「自分が引き継ぐ」）或输入目标邮箱再分配（自动 SHA-256 哈希为 `uid_<16hex>` 存储，绝不落盘明文邮箱） | 同左 |
+
+---
+
 ## 4.5 服务端安全加固与运维环境变量参考
 
 | 环境变量 | 所属服务 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
+| **`ENABLE_OIDC_LOGIN`** | `agent-ui` | `false`（Terraform `enable_oidc_login=true` 时设为 `true`） | 开启后在 UI 顶部强制执行 Google OIDC 登录门禁并启用账号级租户隔离与 `actor_id = uid_<sha256[:16]>` 锁定。 |
+| **`ADMIN_EMAILS`** | `agent-ui` | 空 | 逗号分隔的管理员邮箱白名单（仅在内存中与登录邮箱比对以判定 `is_admin`，绝不持久化至磁盘/GCS）。 |
+| **`STATIC_TENANT_ACCESS_MODE`** | `agent-ui` | `admin_only` | 控制开启 OIDC 后内置静态租户（`games/registry.yaml`）的可见性：`admin_only`（仅管理员可见）或 `all_readonly`（所有登录用户只读）。 |
 | **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
 | **`TRUST_IAP_HEADERS`** | `agent-ui` | 当 `REQUIRE_AUTH_HEADER=true` 时默认 `true`，否则 `false` | 显式控制是否采信 `X-Goog-Authenticated-User-Email`；为 `false` 时完全忽略该请求头（保留下拉框），防止非 IAP 反代场景伪造头锁定身份。`X-Goog-IAP-JWT-Assertion` 签名校验作为后续可选项保留。 |
 | **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | JSON 映射 `{"<EMAIL>": "<actor_id>"}`，仅支持白名单 `ACTOR_ROLES`；未命中则回退 `default_operator`。 |

@@ -12,3 +12,8 @@ github_repository = "goukachen/liveops-agent"
 # mcp_server_ingress      = "INGRESS_TRAFFIC_ALL"  # Keeps strict ai-agent-reader OIDC IAM; use INGRESS_TRAFFIC_INTERNAL_ONLY only when agent_ui configures Direct VPC Egress + Private Google Access
 # enable_iap              = true
 # iap_access_members      = ["user:<OPERATOR_EMAIL>"]
+
+# Optional Google OIDC Login + Account-Level Tenant RBAC (disabled by default)
+# enable_oidc_login         = true
+# admin_emails              = "<ADMIN_EMAIL>"
+# static_tenant_access_mode = "admin_only"

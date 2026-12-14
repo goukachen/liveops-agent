@@ -31,6 +31,8 @@ else:
 
 DYNAMIC_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 GCP_PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+PRINCIPAL_ID_RE = re.compile(r"^uid_[0-9a-f]{16}$")
+MAX_MEMBER_IDS_PER_TENANT = 20
 
 SUPPORTED_CURRENCIES: tuple[str, ...] = ("JPY", "USD", "EUR", "KRW", "GBP")
 SUPPORTED_TIMEZONES: tuple[str, ...] = (
@@ -107,6 +109,57 @@ def validate_gcp_project_id(project_id: Any, *, allow_empty: bool = True) -> str
             "^[a-z][a-z0-9-]{4,28}[a-z0-9]$ (6-30 lowercase letters, digits, or hyphens)."
         )
     return cleaned
+
+
+def validate_principal_id(principal_id: Any, *, allow_empty: bool = True) -> str:
+    """Validate hashed principal ID against ^uid_[0-9a-f]{16}$ (never plaintext emails)."""
+    if principal_id is None:
+        if allow_empty:
+            return ""
+        raise ValueError("principal_id cannot be empty.")
+    if not isinstance(principal_id, str):
+        raise ValueError(
+            f"Invalid principal_id type: expected str, got {type(principal_id).__name__}."
+        )
+    cleaned = principal_id.strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError("principal_id cannot be empty.")
+    if not PRINCIPAL_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid principal_id {principal_id!r}: must match ^uid_[0-9a-f]{{16}}$.")
+    return cleaned
+
+
+def _normalize_member_ids(raw_values: Any) -> tuple[str, ...]:
+    """Validate, deduplicate, and bound tenant collaborator principal_ids."""
+    if raw_values is None:
+        return ()
+    if isinstance(raw_values, str):
+        items = [part.strip() for part in re.split(r"[,、\n]+", raw_values) if part.strip()]
+    elif isinstance(raw_values, Sequence) and not isinstance(raw_values, (bytes, bytearray)):
+        items = []
+        for elem in raw_values:
+            if not isinstance(elem, str):
+                raise ValueError("Invalid item in member_ids: expected str.")
+            cleaned = elem.strip()
+            if cleaned:
+                items.append(cleaned)
+    else:
+        raise ValueError("Invalid member_ids: expected sequence or comma-separated string.")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        validated = validate_principal_id(item, allow_empty=False)
+        if validated not in seen:
+            seen.add(validated)
+            deduped.append(validated)
+    if len(deduped) > MAX_MEMBER_IDS_PER_TENANT:
+        raise ValueError(
+            f"member_ids cannot exceed {MAX_MEMBER_IDS_PER_TENANT} members per tenant."
+        )
+    return tuple(deduped)
 
 
 def validate_kb_filename(filename: Any) -> str:
@@ -229,6 +282,8 @@ class DynamicTenantRecord:
     enabled: bool = True
     created_at_jst: str = ""
     updated_at_jst: str = ""
+    owner_id: str = ""
+    member_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         validated_id = validate_dynamic_game_id(self.game_id)
@@ -257,6 +312,8 @@ class DynamicTenantRecord:
             is_enabled = self.enabled
         else:
             raise ValueError("enabled must be a boolean.")
+        validated_owner_id = validate_principal_id(self.owner_id, allow_empty=True)
+        validated_member_ids = _normalize_member_ids(self.member_ids)
 
         object.__setattr__(self, "game_id", validated_id)
         object.__setattr__(self, "display_name", masked_display)
@@ -271,6 +328,8 @@ class DynamicTenantRecord:
         object.__setattr__(self, "enabled", is_enabled)
         object.__setattr__(self, "created_at_jst", str(self.created_at_jst or "").strip())
         object.__setattr__(self, "updated_at_jst", str(self.updated_at_jst or "").strip())
+        object.__setattr__(self, "owner_id", validated_owner_id)
+        object.__setattr__(self, "member_ids", validated_member_ids)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize record to a JSON-safe, PII-masked, credential-free dictionary."""
@@ -288,6 +347,8 @@ class DynamicTenantRecord:
             "enabled": bool(self.enabled),
             "created_at_jst": self.created_at_jst,
             "updated_at_jst": self.updated_at_jst,
+            "owner_id": self.owner_id,
+            "member_ids": list(self.member_ids),
         }
 
     @classmethod
@@ -315,7 +376,42 @@ class DynamicTenantRecord:
             enabled=bool(data.get("enabled", True)),
             created_at_jst=str(data.get("created_at_jst") or ""),
             updated_at_jst=str(data.get("updated_at_jst") or ""),
+            owner_id=str(data.get("owner_id") or ""),
+            member_ids=_normalize_member_ids(data.get("member_ids")),
         )
+
+
+def can_view_record(
+    record: DynamicTenantRecord,
+    principal_id: str | None,
+    is_admin: bool = False,
+) -> bool:
+    """Return True if principal/admin is allowed to view/read this dynamic tenant."""
+    if is_admin:
+        return True
+    pid = str(principal_id or "").strip()
+    if not pid or not PRINCIPAL_ID_RE.fullmatch(pid):
+        return False
+    if not record.owner_id:
+        # Legacy unowned dynamic tenants are restricted strictly to admins.
+        return False
+    return pid == record.owner_id or pid in record.member_ids
+
+
+def can_manage_record(
+    record: DynamicTenantRecord,
+    principal_id: str | None,
+    is_admin: bool = False,
+) -> bool:
+    """Return True if principal/admin is allowed to edit/delete this dynamic tenant."""
+    if is_admin:
+        return True
+    pid = str(principal_id or "").strip()
+    if not pid or not PRINCIPAL_ID_RE.fullmatch(pid):
+        return False
+    if not record.owner_id:
+        return False
+    return pid == record.owner_id
 
 
 def _is_permission_denied(exc: Exception) -> bool:
@@ -686,11 +782,58 @@ class TenantRegistryStore:
         return bool(self._workspace_store._delete_object(rel_path))
 
     # ------------------------------------------------------------------
-    # Dynamic Tenant CRUD
+    # RBAC Authorization Helpers & Dynamic Tenant CRUD
     # ------------------------------------------------------------------
 
-    def list_tenants(self) -> list[DynamicTenantRecord]:
-        """List all valid dynamic tenants ordered by game_id ascending."""
+    def _read_raw_tenant(self, safe_id: str) -> DynamicTenantRecord | None:
+        if safe_id in self._get_static_game_ids():
+            return None
+        raw = self._read_text(self._config_relpath(safe_id))
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            record = DynamicTenantRecord.from_dict(parsed)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return None
+        return record if record.game_id == safe_id else None
+
+    def _authorize_read(
+        self,
+        safe_id: str,
+        *,
+        principal_id: str | None,
+        is_admin: bool,
+        enforce_ownership: bool,
+    ) -> None:
+        if not enforce_ownership or is_admin:
+            return
+        record = self._read_raw_tenant(safe_id)
+        if record is None or not can_view_record(record, principal_id, is_admin=False):
+            raise PermissionError(f"Permission denied to read tenant {safe_id!r}.")
+
+    def _authorize_manage(
+        self,
+        safe_id: str,
+        *,
+        principal_id: str | None,
+        is_admin: bool,
+        enforce_ownership: bool,
+    ) -> None:
+        if not enforce_ownership or is_admin:
+            return
+        record = self._read_raw_tenant(safe_id)
+        if record is None or not can_manage_record(record, principal_id, is_admin=False):
+            raise PermissionError(f"Permission denied to manage tenant {safe_id!r}.")
+
+    def list_tenants(
+        self,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
+    ) -> list[DynamicTenantRecord]:
+        """List valid dynamic tenants ordered by game_id ascending, filtered by RBAC if enforced."""
         with self._lock:
             static_ids = self._get_static_game_ids()
             records: list[DynamicTenantRecord] = []
@@ -722,49 +865,55 @@ class TenantRegistryStore:
                         continue
                     seen.add(gid)
                     records.append(record)
-                return records
+            else:
+                bucket = getattr(self._workspace_store, "_bucket", None)
+                if bucket is None:
+                    return []
+                blobs = bucket.list_blobs(prefix=f"{_TENANTS_ROOT_PREFIX}/")
+                for blob in blobs:
+                    name = str(getattr(blob, "name", "") or "")
+                    match = _DYNAMIC_CONFIG_BLOB_RE.fullmatch(name)
+                    if not match:
+                        continue
+                    gid = match.group(1)
+                    if gid in static_ids or gid in seen:
+                        continue
+                    raw = self._read_text(name)
+                    if not raw:
+                        continue
+                    try:
+                        record = DynamicTenantRecord.from_dict(json.loads(raw))
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        continue
+                    if record.game_id != gid:
+                        continue
+                    seen.add(gid)
+                    records.append(record)
+                records.sort(key=lambda item: item.game_id)
 
-            bucket = getattr(self._workspace_store, "_bucket", None)
-            if bucket is None:
-                return []
-            blobs = bucket.list_blobs(prefix=f"{_TENANTS_ROOT_PREFIX}/")
-            for blob in blobs:
-                name = str(getattr(blob, "name", "") or "")
-                match = _DYNAMIC_CONFIG_BLOB_RE.fullmatch(name)
-                if not match:
-                    continue
-                gid = match.group(1)
-                if gid in static_ids or gid in seen:
-                    continue
-                raw = self._read_text(name)
-                if not raw:
-                    continue
-                try:
-                    record = DynamicTenantRecord.from_dict(json.loads(raw))
-                except (json.JSONDecodeError, ValueError, TypeError):
-                    continue
-                if record.game_id != gid:
-                    continue
-                seen.add(gid)
-                records.append(record)
-            records.sort(key=lambda item: item.game_id)
+            if enforce_ownership:
+                records = [
+                    rec for rec in records if can_view_record(rec, principal_id, is_admin=is_admin)
+                ]
             return records
 
-    def get_tenant(self, game_id: str) -> DynamicTenantRecord | None:
-        """Load one dynamic tenant record by game_id, or return None if missing."""
+    def get_tenant(
+        self,
+        game_id: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
+    ) -> DynamicTenantRecord | None:
+        """Load one dynamic tenant record by game_id, enforcing RBAC read access if enabled."""
         safe_id = validate_dynamic_game_id(game_id)
-        if safe_id in self._get_static_game_ids():
-            return None
         with self._lock:
-            raw = self._read_text(self._config_relpath(safe_id))
-            if not raw:
+            record = self._read_raw_tenant(safe_id)
+            if record is None:
                 return None
-            try:
-                parsed = json.loads(raw)
-                record = DynamicTenantRecord.from_dict(parsed)
-            except (json.JSONDecodeError, ValueError, TypeError):
-                return None
-            return record if record.game_id == safe_id else None
+            if enforce_ownership and not can_view_record(record, principal_id, is_admin=is_admin):
+                raise PermissionError(f"Permission denied to access tenant {safe_id!r}.")
+            return record
 
     def upsert_tenant(
         self,
@@ -781,13 +930,28 @@ class TenantRegistryStore:
         appstore_watchlist_keywords: Sequence[str] | str = (),
         allow_external_llm_fallback: bool = True,
         enabled: bool = True,
+        owner_id: str | None = None,
+        member_ids: Sequence[str] | str | None = None,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
     ) -> DynamicTenantRecord:
-        """Create or update a dynamic tenant configuration atomically."""
+        """Create or update a dynamic tenant configuration atomically with optional RBAC."""
+        owner_explicit = False
+        members_explicit = False
         if isinstance(record, DynamicTenantRecord):
             candidate = record
+            owner_explicit = bool(candidate.owner_id)
+            members_explicit = True
         elif isinstance(record, Mapping):
             candidate = DynamicTenantRecord.from_dict(record)
+            owner_explicit = "owner_id" in record and bool(
+                str(record.get("owner_id") or "").strip()
+            )
+            members_explicit = "member_ids" in record
         elif game_id is not None:
+            owner_explicit = owner_id is not None
+            members_explicit = member_ids is not None
             candidate = DynamicTenantRecord(
                 game_id=game_id,
                 display_name=str(display_name or "").strip(),
@@ -803,13 +967,67 @@ class TenantRegistryStore:
                 ),
                 allow_external_llm_fallback=allow_external_llm_fallback,
                 enabled=enabled,
+                owner_id=owner_id or "",
+                member_ids=_normalize_member_ids(member_ids),
             )
         else:
             raise ValueError("Provide a DynamicTenantRecord, mapping, or explicit game_id.")
 
+        clean_actor_pid = ""
+        if principal_id is not None and str(principal_id).strip():
+            clean_actor_pid = validate_principal_id(principal_id, allow_empty=False)
+
         with self._lock:
             self._assert_not_static_tenant(candidate.game_id)
-            existing = self.get_tenant(candidate.game_id)
+            existing = self._read_raw_tenant(candidate.game_id)
+
+            if enforce_ownership:
+                if not is_admin and not clean_actor_pid:
+                    raise PermissionError(
+                        "Authenticated principal_id is required when ownership "
+                        "enforcement is enabled."
+                    )
+                if existing is None:
+                    if not is_admin:
+                        if owner_explicit and candidate.owner_id != clean_actor_pid:
+                            raise PermissionError(
+                                "Non-admin users cannot create tenants owned by another user."
+                            )
+                        effective_owner_id = clean_actor_pid
+                    else:
+                        if owner_explicit:
+                            effective_owner_id = candidate.owner_id
+                        else:
+                            effective_owner_id = clean_actor_pid
+                    effective_member_ids = candidate.member_ids if members_explicit else ()
+                else:
+                    if not can_manage_record(existing, clean_actor_pid, is_admin=is_admin):
+                        raise PermissionError(
+                            f"Permission denied to modify tenant {candidate.game_id!r}."
+                        )
+                    if not is_admin:
+                        if owner_explicit and candidate.owner_id != existing.owner_id:
+                            raise PermissionError(
+                                "Only administrators can assign or reassign tenant ownership."
+                            )
+                        effective_owner_id = existing.owner_id
+                    else:
+                        effective_owner_id = (
+                            candidate.owner_id if owner_explicit else existing.owner_id
+                        )
+                    effective_member_ids = (
+                        candidate.member_ids if members_explicit else existing.member_ids
+                    )
+            else:
+                if existing is None:
+                    effective_owner_id = candidate.owner_id if owner_explicit else clean_actor_pid
+                    effective_member_ids = candidate.member_ids if members_explicit else ()
+                else:
+                    effective_owner_id = candidate.owner_id if owner_explicit else existing.owner_id
+                    effective_member_ids = (
+                        candidate.member_ids if members_explicit else existing.member_ids
+                    )
+
             now_iso = self._now_jst_iso()
             created_at = (
                 existing.created_at_jst
@@ -830,6 +1048,8 @@ class TenantRegistryStore:
                 enabled=candidate.enabled,
                 created_at_jst=created_at,
                 updated_at_jst=now_iso,
+                owner_id=effective_owner_id,
+                member_ids=effective_member_ids,
             )
             self._write_text_atomic(
                 self._config_relpath(persisted.game_id),
@@ -838,11 +1058,24 @@ class TenantRegistryStore:
             )
             return persisted
 
-    def delete_tenant(self, game_id: str) -> bool:
-        """Delete a dynamic tenant and all its uploaded KB files; reject static tenants."""
+    def delete_tenant(
+        self,
+        game_id: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
+    ) -> bool:
+        """Delete a dynamic tenant and its uploaded KB files; enforce ownership if enabled."""
         safe_id = validate_dynamic_game_id(game_id)
         with self._lock:
             self._assert_not_static_tenant(safe_id)
+            if enforce_ownership:
+                existing = self._read_raw_tenant(safe_id)
+                if existing is None:
+                    return False
+                if not can_manage_record(existing, principal_id, is_admin=is_admin):
+                    raise PermissionError(f"Permission denied to delete tenant {safe_id!r}.")
             deleted_any = False
 
             for kb_meta in self.list_kb_files(safe_id):
@@ -875,10 +1108,23 @@ class TenantRegistryStore:
     # Dynamic Tenant Knowledge Base CRUD
     # ------------------------------------------------------------------
 
-    def list_kb_files(self, game_id: str) -> list[dict[str, Any]]:
+    def list_kb_files(
+        self,
+        game_id: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
+    ) -> list[dict[str, Any]]:
         """List uploaded KB document metadata (.md/.txt) for a dynamic tenant."""
         safe_id = validate_dynamic_game_id(game_id)
         with self._lock:
+            self._authorize_read(
+                safe_id,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
             prefix = self._kb_prefix(safe_id)
             entries: list[dict[str, Any]] = []
 
@@ -930,11 +1176,40 @@ class TenantRegistryStore:
             entries.sort(key=lambda item: item["filename"])
             return entries
 
+    def read_kb_file(
+        self,
+        game_id: str,
+        filename: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
+    ) -> str | None:
+        """Read one PII-masked KB document for a dynamic tenant, or None if missing."""
+        safe_id = validate_dynamic_game_id(game_id)
+        safe_name = validate_kb_filename(filename)
+        with self._lock:
+            self._authorize_read(
+                safe_id,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
+            raw = self._read_text(self._kb_relpath(safe_id, safe_name))
+            if raw is None:
+                return None
+            masked, _ = mask_pii_data(raw.strip())
+            return masked
+
     def save_kb_file(
         self,
         game_id: str,
         filename: str,
         content_text: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
     ) -> dict[str, Any]:
         """Validate, mask PII, enforce size/count limits, and persist one KB document."""
         safe_id = validate_dynamic_game_id(game_id)
@@ -962,6 +1237,12 @@ class TenantRegistryStore:
 
         with self._lock:
             self._assert_not_static_tenant(safe_id)
+            self._authorize_manage(
+                safe_id,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
             existing_files = {item["filename"] for item in self.list_kb_files(safe_id)}
             if safe_name not in existing_files and len(existing_files) >= MAX_KB_FILES_PER_TENANT:
                 raise ValueError(
@@ -986,18 +1267,45 @@ class TenantRegistryStore:
             "pii_masked_count": masked_count,
         }
 
-    def delete_kb_file(self, game_id: str, filename: str) -> bool:
+    def delete_kb_file(
+        self,
+        game_id: str,
+        filename: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
+    ) -> bool:
         """Delete one KB document from a dynamic tenant."""
         safe_id = validate_dynamic_game_id(game_id)
         safe_name = validate_kb_filename(filename)
         with self._lock:
             self._assert_not_static_tenant(safe_id)
+            self._authorize_manage(
+                safe_id,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
             return self._delete_object(self._kb_relpath(safe_id, safe_name))
 
-    def read_all_kb_docs(self, game_id: str) -> list[dict[str, str]]:
+    def read_all_kb_docs(
+        self,
+        game_id: str,
+        *,
+        principal_id: str | None = None,
+        is_admin: bool = False,
+        enforce_ownership: bool = False,
+    ) -> list[dict[str, str]]:
         """Read all PII-masked KB documents for a dynamic tenant sorted by filename."""
         safe_id = validate_dynamic_game_id(game_id)
         with self._lock:
+            self._authorize_read(
+                safe_id,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
             files = self.list_kb_files(safe_id)
             docs: list[dict[str, str]] = []
             for item in files:
@@ -1019,13 +1327,18 @@ __all__ = [
     "GCP_PROJECT_ID_RE",
     "MAX_KB_FILES_PER_TENANT",
     "MAX_KB_FILE_BYTES",
+    "MAX_MEMBER_IDS_PER_TENANT",
+    "PRINCIPAL_ID_RE",
     "SUPPORTED_BQ_LOCATIONS",
     "SUPPORTED_CURRENCIES",
     "SUPPORTED_TIMEZONES",
     "DynamicTenantRecord",
     "TenantRegistryStore",
+    "can_manage_record",
+    "can_view_record",
     "test_bigquery_connection",
     "validate_dynamic_game_id",
     "validate_gcp_project_id",
     "validate_kb_filename",
+    "validate_principal_id",
 ]

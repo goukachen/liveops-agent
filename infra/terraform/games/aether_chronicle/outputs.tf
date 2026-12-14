@@ -82,3 +82,13 @@ output "agent_ui_iap_enabled" {
   description = "Whether Cloud Run native Identity-Aware Proxy (IAP) is enabled on liveops-agent-ui."
   value       = module.game_project.agent_ui_iap_enabled
 }
+
+output "agent_ui_oidc_login_enabled" {
+  description = "Whether Google OIDC login is enabled on liveops-agent-ui."
+  value       = module.game_project.agent_ui_oidc_login_enabled
+}
+
+output "streamlit_secrets_secret_id" {
+  description = "Secret Manager secret ID holding Streamlit OIDC secrets.toml when OIDC login is enabled."
+  value       = module.game_project.streamlit_secrets_secret_id
+}

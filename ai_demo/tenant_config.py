@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,10 +13,19 @@ from typing import Any
 
 import yaml
 
+try:
+    from ai_demo import auth as _auth
+except ImportError:
+    _MODULE_DIR = Path(__file__).resolve().parent
+    if str(_MODULE_DIR) not in sys.path:
+        sys.path.insert(0, str(_MODULE_DIR))
+    import auth as _auth  # type: ignore[no-redef]
+
 DEFAULT_GAME_ID = "chrono_quest"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _SNAKE_CASE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 _DYNAMIC_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+_PRINCIPAL_ID_RE = re.compile(r"^uid_[0-9a-f]{16}$")
 
 
 @dataclass(frozen=True)
@@ -44,6 +55,8 @@ class TenantConfig:
     bq_location: str = "asia-northeast1"
     is_dynamic: bool = False
     kb_docs_override: tuple[tuple[str, str], ...] | None = None
+    owner_id: str = ""
+    member_ids: tuple[str, ...] = ()
 
 
 def resolve_game_id(game_id: str | None = None) -> str:
@@ -342,6 +355,8 @@ def build_dynamic_tenant_config(
                 ),
                 "allow_external_llm_fallback": getattr(record, "allow_external_llm_fallback", True),
                 "enabled": getattr(record, "enabled", True),
+                "owner_id": getattr(record, "owner_id", ""),
+                "member_ids": list(getattr(record, "member_ids", ()) or ()),
             }
 
     gid = str(raw_dict.get("game_id") or "").strip().lower()
@@ -371,6 +386,9 @@ def build_dynamic_tenant_config(
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             thresholds[str(k).strip()] = v
 
+    owner_id = str(raw_dict.get("owner_id") or "").strip()
+    member_ids = tuple(str(m).strip() for m in (raw_dict.get("member_ids") or ()) if str(m).strip())
+
     return TenantConfig(
         game_id=gid,
         display_name=str(raw_dict.get("display_name") or gid).strip() or gid,
@@ -395,7 +413,71 @@ def build_dynamic_tenant_config(
         bq_location=bq_location,
         is_dynamic=True,
         kb_docs_override=_normalize_kb_docs_override(kb_docs),
+        owner_id=owner_id,
+        member_ids=member_ids,
     )
+
+
+def _resolve_static_access_mode(static_access_mode: str | None) -> str:
+    """Resolve and validate static tenant access mode ('admin_only' or 'all_readonly')."""
+    if static_access_mode is None:
+        return _auth.get_static_tenant_access_mode()
+    cleaned = str(static_access_mode).strip().lower()
+    if cleaned not in {"admin_only", "all_readonly"}:
+        raise ValueError(
+            f"Unsupported static_access_mode {static_access_mode!r}: "
+            "expected 'admin_only' or 'all_readonly'."
+        )
+    return cleaned
+
+
+def _can_access_static_tenant(
+    principal_id: str | None,
+    is_admin: bool,
+    static_access_mode: str,
+) -> bool:
+    """Return True if principal/admin may access built-in static tenants under RBAC."""
+    if is_admin:
+        return True
+    if static_access_mode != "all_readonly":
+        return False
+    pid = str(principal_id or "").strip()
+    return bool(pid and _PRINCIPAL_ID_RE.fullmatch(pid))
+
+
+def _can_view_dynamic_obj(
+    dyn_obj: Any,
+    principal_id: str | None,
+    is_admin: bool,
+) -> bool:
+    """Defense-in-depth RBAC check on dynamic tenant records returned by any store."""
+    if is_admin:
+        return True
+    pid = str(principal_id or "").strip()
+    if not pid or not _PRINCIPAL_ID_RE.fullmatch(pid):
+        return False
+    owner_id = str(getattr(dyn_obj, "owner_id", "") or "").strip()
+    if not owner_id:
+        return False
+    raw_members = getattr(dyn_obj, "member_ids", ()) or ()
+    member_ids = {str(m).strip() for m in raw_members if str(m).strip()}
+    return pid == owner_id or pid in member_ids
+
+
+def _call_store_method(method: Any, *args: Any, **optional_kwargs: Any) -> Any:
+    """Invoke a store method passing RBAC kwargs only if the implementation accepts them."""
+    try:
+        params = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return method(*args)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    accepted = {
+        p.name
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    filtered = {k: v for k, v in optional_kwargs.items() if has_var_kw or k in accepted}
+    return method(*args, **filtered)
 
 
 def list_available_tenants(
@@ -404,53 +486,81 @@ def list_available_tenants(
     project_root: Path | None = None,
     include_disabled_static: bool = False,
     ensure_game_id: str | None = None,
+    principal_id: str | None = None,
+    is_admin: bool = False,
+    enforce_ownership: bool = False,
+    static_access_mode: str | None = None,
 ) -> list[dict[str, Any]]:
     """Merge static games/registry.yaml and dynamic TenantRegistryStore into a unified list."""
     resolved_root = (project_root or PROJECT_ROOT).resolve()
     registry_path = resolved_root / "games" / "registry.yaml"
     static_registry = load_registry(registry_path) if registry_path.is_file() else {}
     normalized_ensure = (ensure_game_id or "").strip().lower()
+    resolved_mode = _resolve_static_access_mode(static_access_mode)
+    can_access_static = (
+        True
+        if not enforce_ownership
+        else _can_access_static_tenant(principal_id, is_admin, resolved_mode)
+    )
 
     entries: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
-    for gid, reg_entry in static_registry.items():
-        is_enabled = bool(reg_entry.get("enabled", False))
-        if not include_disabled_static and not is_enabled and gid != normalized_ensure:
-            continue
-        base_currency = "JPY"
-        timezone = "Asia/Tokyo"
-        display_name = str(reg_entry.get("display_name") or gid).strip()
-        region = str(reg_entry.get("region") or "asia-northeast1").strip()
-        try:
-            static_cfg = load_tenant_config(gid, project_root=resolved_root)
-            base_currency = static_cfg.base_currency
-            timezone = static_cfg.timezone
-            display_name = static_cfg.display_name
-        except (FileNotFoundError, ValueError):
-            pass
-        seen_ids.add(gid)
-        entries.append(
-            {
-                "game_id": gid,
-                "display_name": display_name,
-                "region": region,
-                "bq_location": region or "asia-northeast1",
-                "base_currency": base_currency,
-                "timezone": timezone,
-                "gcp_project_id": "",
-                "enabled": is_enabled,
-                "is_dynamic": False,
-            }
-        )
+    if can_access_static:
+        for gid, reg_entry in static_registry.items():
+            is_enabled = bool(reg_entry.get("enabled", False))
+            if (
+                not include_disabled_static
+                and not is_enabled
+                and (enforce_ownership or gid != normalized_ensure)
+            ):
+                continue
+            base_currency = "JPY"
+            timezone = "Asia/Tokyo"
+            display_name = str(reg_entry.get("display_name") or gid).strip()
+            region = str(reg_entry.get("region") or "asia-northeast1").strip()
+            try:
+                static_cfg = load_tenant_config(gid, project_root=resolved_root)
+                base_currency = static_cfg.base_currency
+                timezone = static_cfg.timezone
+                display_name = static_cfg.display_name
+            except (FileNotFoundError, ValueError):
+                pass
+            seen_ids.add(gid)
+            entries.append(
+                {
+                    "game_id": gid,
+                    "display_name": display_name,
+                    "region": region,
+                    "bq_location": region or "asia-northeast1",
+                    "base_currency": base_currency,
+                    "timezone": timezone,
+                    "gcp_project_id": "",
+                    "enabled": is_enabled,
+                    "is_dynamic": False,
+                    "owner_id": "",
+                    "member_ids": (),
+                }
+            )
 
     if registry_store is not None:
-        for dyn in registry_store.list_tenants():
+        dynamic_list = _call_store_method(
+            registry_store.list_tenants,
+            principal_id=principal_id,
+            is_admin=is_admin,
+            enforce_ownership=enforce_ownership,
+        )
+        for dyn in dynamic_list:
+            if enforce_ownership and not _can_view_dynamic_obj(dyn, principal_id, is_admin):
+                continue
             gid = str(getattr(dyn, "game_id", "") or "").strip().lower()
             if not gid or gid in static_registry or gid in seen_ids:
                 continue
             seen_ids.add(gid)
             dyn_loc = str(getattr(dyn, "bq_location", "asia-northeast1") or "asia-northeast1")
+            dyn_members = tuple(
+                str(m).strip() for m in (getattr(dyn, "member_ids", ()) or ()) if str(m).strip()
+            )
             entries.append(
                 {
                     "game_id": gid,
@@ -462,6 +572,8 @@ def list_available_tenants(
                     "gcp_project_id": str(getattr(dyn, "gcp_project_id", "") or "").strip(),
                     "enabled": bool(getattr(dyn, "enabled", True)),
                     "is_dynamic": True,
+                    "owner_id": str(getattr(dyn, "owner_id", "") or "").strip(),
+                    "member_ids": dyn_members,
                 }
             )
 
@@ -473,8 +585,12 @@ def load_unified_tenant_config(
     *,
     registry_store: Any | None = None,
     project_root: Path | None = None,
+    principal_id: str | None = None,
+    is_admin: bool = False,
+    enforce_ownership: bool = False,
+    static_access_mode: str | None = None,
 ) -> TenantConfig:
-    """Resolve static or dynamic tenant config while preserving strict cross-tenant isolation."""
+    """Resolve static or dynamic tenant config while enforcing RBAC & cross-tenant isolation."""
     raw_arg = (game_id or "").strip() if game_id is not None else ""
     raw_env = os.environ.get("GAME_ID", "").strip()
     candidate = (raw_arg or raw_env or DEFAULT_GAME_ID).lower()
@@ -488,14 +604,37 @@ def load_unified_tenant_config(
     resolved_root = (project_root or PROJECT_ROOT).resolve()
     registry_path = resolved_root / "games" / "registry.yaml"
     static_registry = load_registry(registry_path) if registry_path.is_file() else {}
+    resolved_mode = _resolve_static_access_mode(static_access_mode)
 
     if candidate in static_registry:
+        if enforce_ownership and not _can_access_static_tenant(
+            principal_id, is_admin, resolved_mode
+        ):
+            raise PermissionError(
+                f"Permission denied to access static built-in tenant {candidate!r}."
+            )
         return load_tenant_config(candidate, project_root=resolved_root)
 
     if registry_store is not None:
-        dynamic_record = registry_store.get_tenant(candidate)
+        dynamic_record = _call_store_method(
+            registry_store.get_tenant,
+            candidate,
+            principal_id=principal_id,
+            is_admin=is_admin,
+            enforce_ownership=enforce_ownership,
+        )
         if dynamic_record is not None:
-            docs = registry_store.read_all_kb_docs(candidate)
+            if enforce_ownership and not _can_view_dynamic_obj(
+                dynamic_record, principal_id, is_admin
+            ):
+                raise PermissionError(f"Permission denied to access dynamic tenant {candidate!r}.")
+            docs = _call_store_method(
+                registry_store.read_all_kb_docs,
+                candidate,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
             return build_dynamic_tenant_config(
                 dynamic_record,
                 kb_docs=docs,

@@ -54,6 +54,7 @@ from text_to_sql_demo import (  # noqa: E402
 )
 
 try:
+    from ai_demo import auth as _auth  # noqa: E402
     from ai_demo import dashboard_view as _dashboard_view  # noqa: E402
     from ai_demo import observability as _observability  # noqa: E402
     from ai_demo import onboarding_view as _onboarding_view  # noqa: E402
@@ -65,6 +66,7 @@ try:
         resolve_tool_backend,
     )
 except ImportError:
+    import auth as _auth  # noqa: E402
     import dashboard_view as _dashboard_view  # noqa: E402
     import observability as _observability  # noqa: E402
     import onboarding_view as _onboarding_view  # noqa: E402
@@ -418,9 +420,39 @@ def _call_with_supported_kwargs(
     return func(**required_kwargs, **supported_optional)
 
 
-def _switch_active_tenant(new_game_id: str, actor_id: str = DEFAULT_ACTOR_ID) -> None:
+def _assert_tenant_allowed(
+    tenant_cfg: _tenant_config.TenantConfig | None,
+    allowed_game_ids: set[str] | frozenset[str] | None,
+    *,
+    enforce_ownership: bool = False,
+) -> None:
+    """Defense-in-depth check verifying active tenant is in the principal's allowlist."""
+    if not enforce_ownership:
+        return
+    if tenant_cfg is None:
+        raise PermissionError("アクティブなゲームが選択されていません。")
+    if allowed_game_ids is None or tenant_cfg.game_id not in allowed_game_ids:
+        raise PermissionError(
+            f"アクセス権限エラー：ゲーム `{tenant_cfg.game_id}` へのアクセスは許可されていません。"
+        )
+
+
+def _switch_active_tenant(
+    new_game_id: str,
+    actor_id: str = DEFAULT_ACTOR_ID,
+    *,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+) -> None:
     """Switch active game tenant, reset unbound chat buffer, clear caches, and rerun."""
-    cleaned_gid = (new_game_id or "").strip() or _tenant_config.DEFAULT_GAME_ID
+    cleaned_gid = (new_game_id or "").strip()
+    if allowed_game_ids is not None:
+        if cleaned_gid and cleaned_gid not in allowed_game_ids:
+            raise PermissionError(
+                f"アクセス権限エラー：ゲーム `{cleaned_gid}` への切り替えは許可されていません。"
+            )
+    elif not cleaned_gid:
+        cleaned_gid = _tenant_config.DEFAULT_GAME_ID
+
     st.session_state["active_game_id"] = cleaned_gid
     st.session_state["current_session"] = _create_empty_session(actor_id)
     _clear_distill_state()
@@ -1041,23 +1073,36 @@ def _render_sidebar(
     available_tenants: list[dict[str, Any]] | None = None,
     effective_tool_backend: str | None = None,
     mcp_fallback: bool = False,
+    principal: _auth.Principal | None = None,
+    enforce_ownership: bool = False,
 ) -> tuple[str, str, str]:
-    """Render slim SaaS sidebar with tenant switcher, role/IAP state, mode, LLM, and history."""
-    active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
+    """Render slim SaaS sidebar with tenant switcher, OIDC/IAP identity, mode, LLM, and history."""
+    active_tenant = (
+        tenant_cfg
+        if (tenant_cfg is not None or enforce_ownership)
+        else _tenant_config.load_tenant_config()
+    )
     active_auth = auth_actor if auth_actor is not None else _resolve_authenticated_actor()
     if effective_tool_backend is not None:
         tool_backend = effective_tool_backend
         fallback_active = bool(mcp_fallback)
-    else:
+    elif active_tenant is not None:
         tool_backend, fallback_active = _resolve_effective_tool_backend(active_tenant)
+    else:
+        tool_backend, fallback_active = "local", False
 
     focus_stages_display = (
-        ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "-"
+        ", ".join(active_tenant.focus_stages)
+        if active_tenant is not None and active_tenant.focus_stages
+        else "-"
     )
-    active_actor_for_switch = str(
-        st.session_state.get("active_actor_id")
-        or (active_auth.actor_id if active_auth.locked else DEFAULT_ACTOR_ID)
-    )
+    if principal is not None:
+        active_actor_for_switch = principal.principal_id
+    else:
+        active_actor_for_switch = str(
+            st.session_state.get("active_actor_id")
+            or (active_auth.actor_id if active_auth.locked else DEFAULT_ACTOR_ID)
+        )
     tenant_entries = available_tenants
     if tenant_entries is None:
         active_registry = registry_store or _create_tenant_registry_store(store)
@@ -1065,55 +1110,83 @@ def _render_sidebar(
             registry_store=active_registry,
             project_root=_tenant_config.PROJECT_ROOT,
             include_disabled_static=False,
-            ensure_game_id=active_tenant.game_id,
+            ensure_game_id=(
+                active_tenant.game_id
+                if active_tenant is not None and not enforce_ownership
+                else None
+            ),
+            principal_id=principal.principal_id if principal is not None else None,
+            is_admin=principal.is_admin if principal is not None else False,
+            enforce_ownership=enforce_ownership,
         )
     entry_by_id = {str(item["game_id"]): item for item in tenant_entries}
     menu_options = [str(item["game_id"]) for item in tenant_entries]
+    allowed_ids_set = set(menu_options) if enforce_ownership else None
 
     with st.sidebar:
-        st.header(f"{active_tenant.display_name} LiveOps")
-
-        selected_game = st.menu_button(
-            f"ゲーム切替: {active_tenant.display_name}",
-            options=menu_options,
-            format_func=lambda gid: (
-                f"{entry_by_id[gid]['display_name']} "
-                f"({'BYOC' if entry_by_id[gid].get('is_dynamic') else '組込'})"
-                if gid in entry_by_id
-                else gid
-            ),
-            icon=":material/sports_esports:",
-            width="stretch",
-            key="sidebar_tenant_menu",
+        header_title = (
+            f"{active_tenant.display_name} LiveOps"
+            if active_tenant is not None
+            else "LiveOps Agent"
         )
-        if selected_game and selected_game != active_tenant.game_id:
-            _switch_active_tenant(selected_game, actor_id=active_actor_for_switch)
+        st.header(header_title)
 
-        with st.container(border=True):
-            status_row = st.container(horizontal=True, vertical_alignment="center")
-            with status_row:
-                st.badge(
-                    "BYOC 接続" if active_tenant.is_dynamic else "組み込み",
-                    icon=":material/cloud_done:" if active_tenant.is_dynamic else ":material/lock:",
-                    color="blue" if active_tenant.is_dynamic else "gray",
+        if menu_options and active_tenant is not None:
+            selected_game = st.menu_button(
+                f"ゲーム切替: {active_tenant.display_name}",
+                options=menu_options,
+                format_func=lambda gid: (
+                    f"{entry_by_id[gid]['display_name']} "
+                    f"({'BYOC' if entry_by_id[gid].get('is_dynamic') else '組込'})"
+                    if gid in entry_by_id
+                    else gid
+                ),
+                icon=":material/sports_esports:",
+                width="stretch",
+                key="sidebar_tenant_menu",
+            )
+            if selected_game and selected_game != active_tenant.game_id:
+                _switch_active_tenant(
+                    selected_game,
+                    actor_id=active_actor_for_switch,
+                    allowed_game_ids=allowed_ids_set,
                 )
-                if fallback_active:
+        else:
+            st.info(
+                "接続済みのゲームがまだありません。",
+                icon=":material/sports_esports:",
+            )
+
+        if active_tenant is not None:
+            with st.container(border=True):
+                status_row = st.container(horizontal=True, vertical_alignment="center")
+                with status_row:
                     st.badge(
-                        "Local 自動切替",
-                        icon=":material/security:",
-                        color="orange",
+                        "BYOC 接続" if active_tenant.is_dynamic else "組み込み",
+                        icon=(
+                            ":material/cloud_done:"
+                            if active_tenant.is_dynamic
+                            else ":material/lock:"
+                        ),
+                        color="blue" if active_tenant.is_dynamic else "gray",
                     )
-            st.caption(
-                f"**有効テナント:** `{active_tenant.game_id}` ({active_tenant.display_name})"
-            )
-            st.caption(f"**Tool Backend:** `{tool_backend}`")
-            st.caption(
-                f"**基準通貨:** `{active_tenant.base_currency}` | "
-                f"**TZ:** `{active_tenant.timezone}`"
-            )
-            st.caption(f"**重点ステージ:** `{focus_stages_display}`")
-            if active_tenant.gcp_project_id:
-                st.caption(f"**BYOC Project:** `{active_tenant.gcp_project_id}`")
+                    if fallback_active:
+                        st.badge(
+                            "Local 自動切替",
+                            icon=":material/security:",
+                            color="orange",
+                        )
+                st.caption(
+                    f"**有効テナント:** `{active_tenant.game_id}` ({active_tenant.display_name})"
+                )
+                st.caption(f"**Tool Backend:** `{tool_backend}`")
+                st.caption(
+                    f"**基準通貨:** `{active_tenant.base_currency}` | "
+                    f"**TZ:** `{active_tenant.timezone}`"
+                )
+                st.caption(f"**重点ステージ:** `{focus_stages_display}`")
+                if active_tenant.gcp_project_id:
+                    st.caption(f"**BYOC Project:** `{active_tenant.gcp_project_id}`")
 
         if st.button(
             "+ 新規ゲーム接続",
@@ -1127,7 +1200,34 @@ def _render_sidebar(
             st.session_state["onboarding_panel_expanded"] = True
             st.rerun()
 
-        if active_auth.locked:
+        if principal is not None:
+            selected_actor = principal.principal_id
+            with st.container(border=True):
+                id_row = st.container(horizontal=True, vertical_alignment="center")
+                with id_row:
+                    st.markdown(f"**{principal.display_name}**")
+                    if principal.is_admin:
+                        st.badge(
+                            "管理者",
+                            icon=":material/admin_panel_settings:",
+                            color="violet",
+                        )
+                st.caption(f"認証アカウント: `{principal.masked_email}`")
+                st.caption(f"識別 ID: `{principal.principal_id}`")
+                if st.button(
+                    "ログアウト",
+                    key="oidc_logout_btn",
+                    icon=":material/logout:",
+                    width="stretch",
+                    type="secondary",
+                ):
+                    st.session_state.pop("auth_principal_id", None)
+                    st.session_state.pop("active_game_id", None)
+                    st.session_state.pop("current_session", None)
+                    _clear_distill_state()
+                    _onboarding_view.reset_onboarding_form()
+                    st.logout()
+        elif active_auth.locked:
             selected_actor = active_auth.actor_id
             with st.container(border=True):
                 st.caption("**運用担当ロール (`actor_id`・固定)**")
@@ -1192,9 +1292,8 @@ def _render_sidebar(
         )
 
         export_markdown = store.export_session_markdown(current_session)
-        export_filename = (
-            f"{current_session.get('session_id') or f'{active_tenant.game_id}_session'}.md"
-        )
+        export_prefix = active_tenant.game_id if active_tenant is not None else "liveops"
+        export_filename = f"{current_session.get('session_id') or f'{export_prefix}_session'}.md"
         st.download_button(
             "Markdown エクスポート",
             data=export_markdown,
@@ -1337,8 +1436,16 @@ def _execute_fast_turn(
     telemetry_store: Any | None = None,
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    enforce_ownership: bool = False,
 ) -> dict[str, Any] | None:
     """Execute single-step Text-to-SQL turn and return an assistant message dict."""
+    _assert_tenant_allowed(
+        tenant_config,
+        allowed_game_ids,
+        enforce_ownership=enforce_ownership,
+    )
     started_at = time.monotonic()
     trace_id = uuid.uuid4().hex[:12]
     active_game_id = (
@@ -1529,8 +1636,16 @@ def _execute_react_turn(
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
     tool_backend: str | None = None,
+    *,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    enforce_ownership: bool = False,
 ) -> dict[str, Any] | None:
     """Execute bounded ReAct turn with history, attachments, tenant KB, and durable memory."""
+    _assert_tenant_allowed(
+        tenant_config,
+        allowed_game_ids,
+        enforce_ownership=enforce_ownership,
+    )
     with st.spinner("自律型 ReAct エージェントが推論・データ検証を実行中..."):
         try:
             bq_client = get_bq_client(project_id, bq_location)
@@ -1757,8 +1872,16 @@ def _run_submitted_turn(
     telemetry_store: Any | None = None,
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    enforce_ownership: bool = False,
 ) -> bool:
     """Validate attachments/env, execute one chat turn, and persist if successful."""
+    _assert_tenant_allowed(
+        tenant_config,
+        allowed_game_ids,
+        enforce_ownership=enforce_ownership,
+    )
     parsed_attachments: list[ParsedAttachment] = []
     if raw_files:
         try:
@@ -1821,6 +1944,8 @@ def _run_submitted_turn(
                 game_id=active_game_id,
                 tenant_config=tenant_config,
                 tool_backend=effective_tool_backend,
+                allowed_game_ids=allowed_game_ids,
+                enforce_ownership=enforce_ownership,
             )
         else:
             assistant_msg = _execute_fast_turn(
@@ -1832,6 +1957,8 @@ def _run_submitted_turn(
                 telemetry_store=active_telemetry_store,
                 game_id=active_game_id,
                 tenant_config=tenant_config,
+                allowed_game_ids=allowed_game_ids,
+                enforce_ownership=enforce_ownership,
             )
 
         if assistant_msg is None:
@@ -1861,6 +1988,8 @@ def _render_copilot_view(
     selected_provider: str,
     selected_mode: str,
     current_session: dict[str, Any],
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    enforce_ownership: bool = False,
 ) -> None:
     """Render the clean AI Copilot multi-turn workspace with pills suggestions and HITL."""
     flash_success = st.session_state.pop("distill_flash_success", None)
@@ -1923,6 +2052,8 @@ def _render_copilot_view(
             telemetry_store=telemetry_store,
             game_id=tenant_cfg.game_id,
             tenant_config=tenant_cfg,
+            allowed_game_ids=allowed_game_ids,
+            enforce_ownership=enforce_ownership,
         )
         if turn_saved:
             st.rerun()
@@ -1944,6 +2075,9 @@ def _render_ops_view(
     selected_provider: str,
     current_session: dict[str, Any],
     registry_store: _tenant_registry_store.TenantRegistryStore | None = None,
+    principal: _auth.Principal | None = None,
+    enforce_ownership: bool = False,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
 ) -> None:
     """Render BYOC tenant onboarding, FinOps telemetry, guardrails, semantic metrics, and memory."""
     expanded_onboarding = bool(st.session_state.get("onboarding_panel_expanded", False))
@@ -1958,8 +2092,15 @@ def _render_ops_view(
         _onboarding_view.render_onboarding_panel(
             active_registry,
             active_game_id=tenant_cfg.game_id,
-            on_switch_tenant=lambda gid: _switch_active_tenant(gid, actor_id=actor_id),
+            on_switch_tenant=lambda gid: _switch_active_tenant(
+                gid,
+                actor_id=actor_id,
+                allowed_game_ids=allowed_game_ids if enforce_ownership else None,
+            ),
             default_project_id=effective_default_project,
+            principal_id=principal.principal_id if principal is not None else None,
+            is_admin=principal.is_admin if principal is not None else False,
+            enforce_ownership=enforce_ownership,
         )
 
     _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
@@ -2070,8 +2211,68 @@ def _render_ops_view(
                     st.rerun()
 
 
+def _render_empty_tenant_onboarding(
+    *,
+    registry_store: _tenant_registry_store.TenantRegistryStore,
+    principal: _auth.Principal,
+) -> None:
+    """Render pure-Japanese 0-tenant welcome card and direct BYOC onboarding wizard."""
+    with st.container(border=True):
+        st.badge(
+            "初期セットアップ",
+            icon=":material/rocket_launch:",
+            color="blue",
+        )
+        st.title("LiveOps Agent へようこそ", anchor=False)
+        st.markdown(
+            "現在このアカウントに紐づくゲームタイトルが登録されていません。"
+            "下の BYOC ウィザードから最初のゲーム（BigQuery プロジェクトまたは"
+            "ナレッジベース）を接続してください。"
+        )
+        if st.button(
+            "最初のゲームを接続",
+            key="empty_state_connect_btn",
+            type="primary",
+            icon=":material/add_business:",
+            width="content",
+        ):
+            _onboarding_view.reset_onboarding_form()
+            st.session_state["onboarding_panel_expanded"] = True
+            st.rerun()
+
+    effective_default_project = os.environ.get("GCP_PROJECT_ID", "").strip()
+    with st.container(border=True):
+        _onboarding_view.render_onboarding_panel(
+            registry_store,
+            active_game_id="",
+            on_switch_tenant=lambda gid: _switch_active_tenant(
+                gid,
+                actor_id=principal.principal_id,
+                allowed_game_ids={gid} if gid else set(),
+            ),
+            default_project_id=effective_default_project,
+            principal_id=principal.principal_id,
+            is_admin=principal.is_admin,
+            enforce_ownership=True,
+        )
+
+
 def main() -> None:
     """Render the Streamlit multi-tenant LiveOps SaaS workspace."""
+    oidc_enabled = _auth.is_oidc_login_enabled()
+    principal: _auth.Principal | None = None
+
+    if oidc_enabled:
+        st.set_page_config(
+            page_title="LiveOps Agent — マルチゲーム運営 AI",
+            page_icon=":material/analytics:",
+            layout="wide",
+            initial_sidebar_state="auto",
+        )
+        principal = _auth.render_login_gate()
+        if principal is None:
+            return
+
     bucket_name = _resolve_workspace_bucket()
     store: WorkspaceStore | None = None
     store_error: Exception | None = None
@@ -2080,77 +2281,173 @@ def main() -> None:
     except Exception as exc:
         store_error = exc
 
-    env_default_game_id = _resolve_active_game_id()
-    st.session_state.setdefault("active_game_id", env_default_game_id)
-    requested_game_id = str(st.session_state.get("active_game_id") or env_default_game_id)
+    if oidc_enabled and principal is not None:
+        if st.session_state.get("auth_principal_id") != principal.principal_id:
+            st.session_state["auth_principal_id"] = principal.principal_id
+            st.session_state["active_game_id"] = ""
+            st.session_state["current_session"] = _create_empty_session(principal.principal_id)
+            _clear_distill_state()
+            _onboarding_view.reset_onboarding_form()
+            _dashboard_view.clear_dashboard_cache()
 
-    registry_store: _tenant_registry_store.TenantRegistryStore | None = None
-    if store is not None:
+        if store is None:
+            st.error(f"WorkspaceStore の初期化に失敗しました：{store_error}")
+            return
+
         registry_store = _create_tenant_registry_store(store)
-        try:
-            tenant_cfg = _tenant_config.load_unified_tenant_config(
-                requested_game_id,
-                registry_store=registry_store,
-                project_root=_tenant_config.PROJECT_ROOT,
-            )
-        except ValueError:
-            st.session_state["active_game_id"] = env_default_game_id
-            tenant_cfg = _tenant_config.load_unified_tenant_config(
-                env_default_game_id,
-                registry_store=registry_store,
-                project_root=_tenant_config.PROJECT_ROOT,
-            )
-    else:
-        tenant_cfg = _tenant_config.load_tenant_config(requested_game_id)
-
-    st.set_page_config(
-        page_title=f"{tenant_cfg.display_name} — LiveOps AI",
-        page_icon=":material/analytics:",
-        layout="wide",
-        initial_sidebar_state="expanded",
-    )
-
-    auth_actor = _resolve_authenticated_actor()
-    if _is_auth_header_required() and not auth_actor.locked:
-        st.error(
-            "認証ヘッダー（X-Goog-Authenticated-User-Email）が見つかりません。"
-            "IAP 経由でアクセスするか、ローカル開発時は REQUIRE_AUTH_HEADER を無効にしてください。"
+        available_tenants = _tenant_config.list_available_tenants(
+            registry_store=registry_store,
+            project_root=_tenant_config.PROJECT_ROOT,
+            include_disabled_static=False,
+            principal_id=principal.principal_id,
+            is_admin=principal.is_admin,
+            enforce_ownership=True,
         )
-        st.stop()
+        allowed_ids = {str(item["game_id"]) for item in available_tenants}
+        requested_game_id = str(st.session_state.get("active_game_id") or "").strip().lower()
 
-    if store is None:
-        st.error(f"WorkspaceStore の初期化に失敗しました：{store_error}")
-        return
+        tenant_cfg: _tenant_config.TenantConfig | None = None
+        if available_tenants:
+            if requested_game_id not in allowed_ids:
+                env_gid = os.environ.get("GAME_ID", "").strip().lower()
+                requested_game_id = (
+                    env_gid if env_gid in allowed_ids else str(available_tenants[0]["game_id"])
+                )
+                st.session_state["active_game_id"] = requested_game_id
+            try:
+                tenant_cfg = _tenant_config.load_unified_tenant_config(
+                    requested_game_id,
+                    registry_store=registry_store,
+                    project_root=_tenant_config.PROJECT_ROOT,
+                    principal_id=principal.principal_id,
+                    is_admin=principal.is_admin,
+                    enforce_ownership=True,
+                )
+            except (ValueError, PermissionError):
+                fallback_gid = str(available_tenants[0]["game_id"])
+                st.session_state["active_game_id"] = fallback_gid
+                try:
+                    tenant_cfg = _tenant_config.load_unified_tenant_config(
+                        fallback_gid,
+                        registry_store=registry_store,
+                        project_root=_tenant_config.PROJECT_ROOT,
+                        principal_id=principal.principal_id,
+                        is_admin=principal.is_admin,
+                        enforce_ownership=True,
+                    )
+                except (ValueError, PermissionError):
+                    tenant_cfg = None
+        else:
+            st.session_state["active_game_id"] = ""
 
-    initial_actor = auth_actor.actor_id if auth_actor.locked else DEFAULT_ACTOR_ID
-    st.session_state.setdefault("active_actor_id", initial_actor)
-    if auth_actor.locked and st.session_state.get("active_actor_id") != auth_actor.actor_id:
-        st.session_state["active_actor_id"] = auth_actor.actor_id
-        st.session_state["current_session"] = _create_empty_session(auth_actor.actor_id)
-        _clear_distill_state()
-    st.session_state.setdefault(
-        "current_session",
-        _create_empty_session(st.session_state["active_actor_id"]),
-    )
+        st.session_state["active_actor_id"] = principal.principal_id
+        st.session_state.setdefault(
+            "current_session",
+            _create_empty_session(principal.principal_id),
+        )
+        tool_backend, mcp_fallback = (
+            _resolve_effective_tool_backend(tenant_cfg)
+            if tenant_cfg is not None
+            else ("local", False)
+        )
+        selected_provider, selected_mode, actor_id = _render_sidebar(
+            store,
+            tenant_cfg=tenant_cfg,
+            auth_actor=None,
+            registry_store=registry_store,
+            available_tenants=available_tenants,
+            effective_tool_backend=tool_backend,
+            mcp_fallback=mcp_fallback,
+            principal=principal,
+            enforce_ownership=True,
+        )
 
-    available_tenants = _tenant_config.list_available_tenants(
-        registry_store=registry_store,
-        project_root=_tenant_config.PROJECT_ROOT,
-        include_disabled_static=False,
-        ensure_game_id=tenant_cfg.game_id,
-    )
-    tool_backend, mcp_fallback = _resolve_effective_tool_backend(tenant_cfg)
+        if tenant_cfg is None:
+            _render_empty_tenant_onboarding(
+                registry_store=registry_store,
+                principal=principal,
+            )
+            return
 
-    selected_provider, selected_mode, actor_id = _render_sidebar(
-        store,
-        tenant_cfg=tenant_cfg,
-        auth_actor=auth_actor,
-        registry_store=registry_store,
-        available_tenants=available_tenants,
-        effective_tool_backend=tool_backend,
-        mcp_fallback=mcp_fallback,
-    )
+        _assert_tenant_allowed(tenant_cfg, allowed_ids, enforce_ownership=True)
+        enforce_ownership = True
+    else:
+        env_default_game_id = _resolve_active_game_id()
+        st.session_state.setdefault("active_game_id", env_default_game_id)
+        requested_game_id = str(st.session_state.get("active_game_id") or env_default_game_id)
 
+        registry_store = None
+        if store is not None:
+            registry_store = _create_tenant_registry_store(store)
+            try:
+                tenant_cfg = _tenant_config.load_unified_tenant_config(
+                    requested_game_id,
+                    registry_store=registry_store,
+                    project_root=_tenant_config.PROJECT_ROOT,
+                )
+            except ValueError:
+                st.session_state["active_game_id"] = env_default_game_id
+                tenant_cfg = _tenant_config.load_unified_tenant_config(
+                    env_default_game_id,
+                    registry_store=registry_store,
+                    project_root=_tenant_config.PROJECT_ROOT,
+                )
+        else:
+            tenant_cfg = _tenant_config.load_tenant_config(requested_game_id)
+
+        st.set_page_config(
+            page_title=f"{tenant_cfg.display_name} — LiveOps AI",
+            page_icon=":material/analytics:",
+            layout="wide",
+            initial_sidebar_state="expanded",
+        )
+        _auth.render_login_gate()
+
+        auth_actor = _resolve_authenticated_actor()
+        if _is_auth_header_required() and not auth_actor.locked:
+            st.error(
+                "認証ヘッダー（X-Goog-Authenticated-User-Email）が見つかりません。"
+                "IAP 経由でアクセスするか、ローカル開発時は REQUIRE_AUTH_HEADER を"
+                "無効にしてください。"
+            )
+            st.stop()
+
+        if store is None:
+            st.error(f"WorkspaceStore の初期化に失敗しました：{store_error}")
+            return
+
+        initial_actor = auth_actor.actor_id if auth_actor.locked else DEFAULT_ACTOR_ID
+        st.session_state.setdefault("active_actor_id", initial_actor)
+        if auth_actor.locked and st.session_state.get("active_actor_id") != auth_actor.actor_id:
+            st.session_state["active_actor_id"] = auth_actor.actor_id
+            st.session_state["current_session"] = _create_empty_session(auth_actor.actor_id)
+            _clear_distill_state()
+        st.session_state.setdefault(
+            "current_session",
+            _create_empty_session(st.session_state["active_actor_id"]),
+        )
+
+        available_tenants = _tenant_config.list_available_tenants(
+            registry_store=registry_store,
+            project_root=_tenant_config.PROJECT_ROOT,
+            include_disabled_static=False,
+            ensure_game_id=tenant_cfg.game_id,
+        )
+        allowed_ids = {str(item["game_id"]) for item in available_tenants}
+        tool_backend, mcp_fallback = _resolve_effective_tool_backend(tenant_cfg)
+        enforce_ownership = False
+
+        selected_provider, selected_mode, actor_id = _render_sidebar(
+            store,
+            tenant_cfg=tenant_cfg,
+            auth_actor=auth_actor,
+            registry_store=registry_store,
+            available_tenants=available_tenants,
+            effective_tool_backend=tool_backend,
+            mcp_fallback=mcp_fallback,
+        )
+
+    assert tenant_cfg is not None
     with st.container(horizontal=True, vertical_alignment="center"):
         st.title(f"{tenant_cfg.display_name}", anchor=False)
         with st.container(
@@ -2203,6 +2500,11 @@ def main() -> None:
     current_session = st.session_state.get("current_session") or _create_empty_session(actor_id)
 
     if selected_view == VIEW_DASHBOARD:
+        _assert_tenant_allowed(
+            tenant_cfg,
+            allowed_ids,
+            enforce_ownership=enforce_ownership,
+        )
         _dashboard_view.render_dashboard(
             tenant_cfg=tenant_cfg,
             on_drilldown=_queue_copilot_drilldown,
@@ -2216,6 +2518,8 @@ def main() -> None:
             selected_provider=selected_provider,
             selected_mode=selected_mode,
             current_session=current_session,
+            allowed_game_ids=allowed_ids,
+            enforce_ownership=enforce_ownership,
         )
     elif selected_view == VIEW_OPS:
         _render_ops_view(
@@ -2226,6 +2530,9 @@ def main() -> None:
             selected_provider=selected_provider,
             current_session=current_session,
             registry_store=registry_store,
+            principal=principal,
+            enforce_ownership=enforce_ownership,
+            allowed_game_ids=allowed_ids,
         )
 
 
