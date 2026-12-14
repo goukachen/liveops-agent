@@ -1,0 +1,878 @@
+"""Unit, red-team RBAC, pure-Japanese UI, and AppTest E2E tests for Google OIDC & tenant RBAC."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+import streamlit as st
+from streamlit.errors import StreamlitAuthError
+from streamlit.testing.v1 import AppTest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import auth as plain_auth  # noqa: E402
+import dashboard_view as plain_dashboard_view  # noqa: E402
+import memory_store as plain_memory_store  # noqa: E402
+import onboarding_view as plain_onboarding_view  # noqa: E402
+
+import ai_demo.app as app  # noqa: E402
+import ai_demo.auth as auth  # noqa: E402
+import ai_demo.dashboard_data as dashboard_data  # noqa: E402
+import ai_demo.memory_store as memory_store  # noqa: E402
+import ai_demo.tenant_config as tenant_config  # noqa: E402
+import ai_demo.tenant_registry_store as tenant_registry_store  # noqa: E402
+
+_SIMPLIFIED_ONLY_CHARS = set(
+    "据连游戏删编创读选输详态权领变对错题该实业计统汇价费资键"
+    "码级类组构设启继换转复审签绝许仅从发线图库传载请话语说认证测验"
+    "这们为对设历记显获请暂删仅关卡币汇营长氪劝个业东丝严两丧丰临举义乌乐习书买乱争于亏云亚产亲"
+)
+
+
+def _write_static_registry(root: Path) -> None:
+    games_dir = root / "games"
+    games_dir.mkdir(parents=True, exist_ok=True)
+    (games_dir / "registry.yaml").write_text(
+        "\n".join(
+            [
+                "games:",
+                "  - game_id: chrono_quest",
+                '    display_name: "Chrono Quest"',
+                "    region: asia-northeast1",
+                "    enabled: true",
+                "    github_environment: chrono_quest",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cq_dir = games_dir / "chrono_quest"
+    kb_dir = cq_dir / "knowledge_base"
+    kb_dir.mkdir(parents=True, exist_ok=True)
+    (cq_dir / "config.yaml").write_text(
+        "\n".join(
+            [
+                "game_id: chrono_quest",
+                'display_name: "Chrono Quest"',
+                "base_currency: JPY",
+                "timezone: Asia/Tokyo",
+                "focus_stages:",
+                "  - STG_08",
+                "knowledge_base_dir: knowledge_base",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (kb_dir / "game_ops_benchmarks.md").write_text(
+        "# Chrono Quest Static Doc\nONLY_CHRONO_STATIC\n",
+        encoding="utf-8",
+    )
+
+
+def _expected_uid(email: str) -> str:
+    norm = email.strip().lower()
+    return f"uid_{hashlib.sha256(norm.encode('utf-8')).hexdigest()[:16]}"
+
+
+# ---------------------------------------------------------------------------
+# 1. Auth Module Unit Tests (Hashing, Masking, Env Vars, st.user Claims)
+# ---------------------------------------------------------------------------
+
+
+def test_auth_env_flags_email_hashing_and_masking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ENABLE_OIDC_LOGIN, STATIC_TENANT_ACCESS_MODE, derive_principal_id, and masking."""
+    monkeypatch.delenv("ENABLE_OIDC_LOGIN", raising=False)
+    monkeypatch.delenv("STATIC_TENANT_ACCESS_MODE", raising=False)
+    monkeypatch.delenv("ADMIN_EMAILS", raising=False)
+
+    assert auth.is_oidc_login_enabled() is False
+    assert auth.get_static_tenant_access_mode() == "admin_only"
+
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    assert auth.is_oidc_login_enabled() is True
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "1")
+    assert auth.is_oidc_login_enabled() is True
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "unexpected")
+    assert auth.is_oidc_login_enabled() is False
+
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "all_readonly")
+    assert auth.get_static_tenant_access_mode() == "all_readonly"
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "invalid_mode")
+    assert auth.get_static_tenant_access_mode() == "admin_only"
+
+    pid_lower = auth.derive_principal_id("alice@example.com")
+    pid_upper = auth.derive_principal_id("  Alice@Example.COM ")
+    assert pid_lower == pid_upper == _expected_uid("alice@example.com")
+    assert auth.PRINCIPAL_ID_RE.fullmatch(pid_lower)
+
+    for bad_email in ("", "   ", "not-an-email", "@example.com", "user@localhost", "a..b@x.com"):
+        with pytest.raises(ValueError):
+            auth.derive_principal_id(bad_email)
+
+    assert auth.mask_email_for_display("User@Example.COM") == "u***@example.com"
+    assert auth.mask_email_for_display("invalid") == "***"
+
+    monkeypatch.setenv("ADMIN_EMAILS", "admin@example.com, Lead@Example.JP ")
+    assert auth.is_admin_email("ADMIN@EXAMPLE.COM") is True
+    assert auth.is_admin_email("lead@example.jp") is True
+    assert auth.is_admin_email("user@example.com") is False
+
+
+def test_resolve_oidc_principal_handles_unconfigured_logged_out_and_logged_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Safely resolve Principal across unconfigured AttributeError, mock dicts, and ADMIN_EMAILS."""
+
+    class _AttrErrorUser:
+        def __getattr__(self, name: str) -> Any:
+            raise AttributeError(name)
+
+    monkeypatch.setattr(auth, "st", SimpleNamespace(user=_AttrErrorUser()))
+    assert auth.resolve_oidc_principal() is None
+
+    monkeypatch.setattr(
+        auth,
+        "st",
+        SimpleNamespace(user={"is_logged_in": False, "email": "alice@example.com"}),
+    )
+    assert auth.resolve_oidc_principal() is None
+
+    monkeypatch.setattr(
+        auth,
+        "st",
+        SimpleNamespace(user={"is_logged_in": True, "email": ""}),
+    )
+    assert auth.resolve_oidc_principal() is None
+
+    monkeypatch.setenv("ADMIN_EMAILS", "admin@example.com")
+    monkeypatch.setattr(
+        auth,
+        "st",
+        SimpleNamespace(
+            user={
+                "is_logged_in": True,
+                "email": "Admin@Example.COM",
+                "name": "admin@example.com",
+            }
+        ),
+    )
+    admin_p = auth.resolve_oidc_principal()
+    assert admin_p is not None
+    assert admin_p.principal_id == _expected_uid("admin@example.com")
+    assert admin_p.masked_email == "a***@example.com"
+    assert admin_p.display_name == "a***@example.com"
+    assert admin_p.is_admin is True
+    assert admin_p.auth_source == "oidc"
+
+    monkeypatch.setattr(
+        auth,
+        "st",
+        SimpleNamespace(
+            user={
+                "is_logged_in": True,
+                "email": "bob@example.com",
+                "name": "Bob Tanaka (bob@example.com)",
+            }
+        ),
+    )
+    bob_p = auth.resolve_oidc_principal()
+    assert bob_p is not None
+    assert bob_p.is_admin is False
+    assert "bob@example.com" not in bob_p.display_name
+    assert "[MASKED_EMAIL]" in bob_p.display_name
+
+
+# ---------------------------------------------------------------------------
+# 2. AppTest OIDC Login Gate & Zero Regression When Disabled
+# ---------------------------------------------------------------------------
+
+
+def test_apptest_oidc_login_gate_blocks_before_data_load_and_handles_login_logout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ENABLE_OIDC_LOGIN=true, unauthenticated users see ONLY the Japanese login gate."""
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.delenv("ADMIN_EMAILS", raising=False)
+    monkeypatch.delenv("STATIC_TENANT_ACCESS_MODE", raising=False)
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+
+    # Seed a legacy dynamic tenant to verify unauthenticated gate never leaks tenant names.
+    seed_store = tenant_registry_store.TenantRegistryStore(
+        local_dir=tmp_path / "ws",
+        project_root=PROJECT_ROOT,
+    )
+    seed_store.upsert_tenant(game_id="star_odyssey", display_name="Star Odyssey")
+
+    bq_spy = MagicMock(side_effect=AssertionError("BigQuery must NOT run before OIDC login"))
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", bq_spy)
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        # 1. Default AppTest.user lacks is_logged_in=True -> blocked at pure-Japanese login gate
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15).run()
+        assert not at.exception
+        assert not at.error
+        bq_spy.assert_not_called()
+
+        all_text = "\n".join(
+            [t.value for t in at.title]
+            + [m.value for m in at.markdown]
+            + [i.value for i in at.info]
+            + [b.label for b in at.button]
+        )
+        assert "Google アカウントでログイン" in all_text
+        assert "Chrono Quest" not in all_text
+        assert "Star Odyssey" not in all_text
+        assert "star_odyssey" not in all_text
+        assert len(at.sidebar.button) == 0
+        assert len(at.sidebar.selectbox) == 0
+
+        # 2. Clicking login without secrets.toml shows clean Japanese error instead of crashing
+        login_calls: list[str] = []
+        monkeypatch.setattr(
+            st,
+            "login",
+            MagicMock(side_effect=StreamlitAuthError("Missing secrets.toml")),
+        )
+        at.button(key="oidc_login_btn").click().run()
+        assert not at.exception
+        assert len(at.error) == 1
+        assert "secrets.toml" in at.error[0].value
+
+        # 3. Clicking login when st.login is configured calls st.login()
+        monkeypatch.setattr(
+            st,
+            "login",
+            lambda provider=None: login_calls.append(str(provider or "default")),
+        )
+        at.button(key="oidc_login_btn").click().run()
+        assert not at.exception
+        assert login_calls == ["default"]
+
+        # 4. Authenticated user -> locks actor_id to hashed uid_..., renders logout button
+        logout_calls: list[str] = []
+        monkeypatch.setattr(st, "logout", lambda: logout_calls.append("logged_out"))
+
+        at_auth = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at_auth.user = {
+            "is_logged_in": True,
+            "email": "alice@example.com",
+            "name": "Alice Sato",
+        }
+        at_auth.run()
+        assert not at_auth.exception
+        assert not at_auth.error
+        bq_spy.assert_not_called()
+
+        expected_pid = auth.derive_principal_id("alice@example.com")
+        assert at_auth.session_state["active_actor_id"] == expected_pid
+        assert len(at_auth.sidebar.selectbox) == 0
+        sidebar_text = "\n".join(
+            [c.value for c in at_auth.sidebar.caption] + [m.value for m in at_auth.sidebar.markdown]
+        )
+        assert "Alice Sato" in sidebar_text
+        assert "a***@example.com" in sidebar_text
+        assert "alice@example.com" not in sidebar_text
+        assert expected_pid in sidebar_text
+
+        at_auth.sidebar.button(key="oidc_logout_btn").click().run()
+        assert not at_auth.exception
+        assert logout_calls == ["logged_out"]
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+# ---------------------------------------------------------------------------
+# 3. Account-Level Tenant RBAC Red-Team Tests (Store & Config Layers)
+# ---------------------------------------------------------------------------
+
+
+def test_dynamic_tenant_record_validation_and_backward_compatibility(tmp_path: Path) -> None:
+    """Verify backward-compatible loading of legacy config.json and strict uid_ validation."""
+    legacy_payload = {
+        "game_id": "star_odyssey",
+        "display_name": "Star Odyssey",
+        "base_currency": "JPY",
+        "timezone": "Asia/Tokyo",
+    }
+    rec = tenant_registry_store.DynamicTenantRecord.from_dict(legacy_payload)
+    assert rec.owner_id == ""
+    assert rec.member_ids == ()
+    serialized = rec.to_dict()
+    assert serialized["owner_id"] == ""
+    assert serialized["member_ids"] == []
+
+    # Plaintext email must NEVER be accepted in owner_id or member_ids
+    with pytest.raises(ValueError):
+        tenant_registry_store.DynamicTenantRecord(
+            game_id="bad_owner",
+            display_name="Bad Owner",
+            owner_id="alice@example.com",
+        )
+    with pytest.raises(ValueError):
+        tenant_registry_store.DynamicTenantRecord(
+            game_id="bad_member",
+            display_name="Bad Member",
+            member_ids=("bob@example.com",),
+        )
+
+    # Max 20 members enforced + deduplicated
+    uids = [f"uid_{idx:016x}" for idx in range(20)]
+    ok_rec = tenant_registry_store.DynamicTenantRecord(
+        game_id="ok_members",
+        display_name="OK Members",
+        owner_id=auth.derive_principal_id("owner@example.com"),
+        member_ids=uids + [uids[0]],
+    )
+    assert len(ok_rec.member_ids) == 20
+
+    with pytest.raises(ValueError):
+        tenant_registry_store.DynamicTenantRecord(
+            game_id="too_many",
+            display_name="Too Many",
+            member_ids=[f"uid_{idx:016x}" for idx in range(21)],
+        )
+
+
+def test_rbac_red_team_isolation_collaborators_legacy_unowned_and_static_modes(
+    tmp_path: Path,
+) -> None:
+    """Exhaustively test User A/B isolation, member read-only, legacy unowned, and static modes."""
+    _write_static_registry(tmp_path)
+    store = tenant_registry_store.TenantRegistryStore(
+        local_dir=tmp_path / "ws",
+        project_root=tmp_path,
+    )
+
+    uid_a = auth.derive_principal_id("user_a@example.com")
+    uid_b = auth.derive_principal_id("user_b@example.com")
+    uid_admin = auth.derive_principal_id("admin@example.com")
+
+    # Seed legacy unowned dynamic tenant (owner_id == "")
+    store.upsert_tenant(game_id="star_odyssey", display_name="Star Odyssey")
+    store.save_kb_file("star_odyssey", "legacy.md", "LEGACY_STAR_ODYSSEY_SECRET")
+
+    # User A creates game_a; User B creates game_b
+    rec_a = store.upsert_tenant(
+        game_id="game_a",
+        display_name="Game Alpha",
+        principal_id=uid_a,
+        enforce_ownership=True,
+    )
+    assert rec_a.owner_id == uid_a
+    store.save_kb_file(
+        "game_a",
+        "alpha.md",
+        "ALPHA_ONLY_SPEC",
+        principal_id=uid_a,
+        enforce_ownership=True,
+    )
+
+    rec_b = store.upsert_tenant(
+        game_id="game_b",
+        display_name="Game Beta",
+        principal_id=uid_b,
+        enforce_ownership=True,
+    )
+    assert rec_b.owner_id == uid_b
+    store.save_kb_file(
+        "game_b",
+        "beta.md",
+        "BETA_ONLY_SPEC",
+        principal_id=uid_b,
+        enforce_ownership=True,
+    )
+
+    # 1. User A cannot see or touch User B's tenant or legacy unowned star_odyssey
+    assert [r.game_id for r in store.list_tenants(principal_id=uid_a, enforce_ownership=True)] == [
+        "game_a"
+    ]
+    assert [r.game_id for r in store.list_tenants(principal_id=uid_b, enforce_ownership=True)] == [
+        "game_b"
+    ]
+
+    for forbidden_gid in ("game_b", "star_odyssey"):
+        with pytest.raises(PermissionError):
+            store.get_tenant(forbidden_gid, principal_id=uid_a, enforce_ownership=True)
+        with pytest.raises(PermissionError):
+            store.upsert_tenant(
+                game_id=forbidden_gid,
+                display_name="Hijack",
+                principal_id=uid_a,
+                enforce_ownership=True,
+            )
+        with pytest.raises(PermissionError):
+            store.delete_tenant(forbidden_gid, principal_id=uid_a, enforce_ownership=True)
+        with pytest.raises(PermissionError):
+            store.list_kb_files(forbidden_gid, principal_id=uid_a, enforce_ownership=True)
+        with pytest.raises(PermissionError):
+            store.read_kb_file(forbidden_gid, "beta.md", principal_id=uid_a, enforce_ownership=True)
+        with pytest.raises(PermissionError):
+            store.read_all_kb_docs(forbidden_gid, principal_id=uid_a, enforce_ownership=True)
+        with pytest.raises(PermissionError):
+            store.save_kb_file(
+                forbidden_gid,
+                "evil.md",
+                "bad",
+                principal_id=uid_a,
+                enforce_ownership=True,
+            )
+        with pytest.raises(PermissionError):
+            store.delete_kb_file(
+                forbidden_gid,
+                "beta.md",
+                principal_id=uid_a,
+                enforce_ownership=True,
+            )
+        with pytest.raises(PermissionError):
+            tenant_config.load_unified_tenant_config(
+                forbidden_gid,
+                registry_store=store,
+                project_root=tmp_path,
+                principal_id=uid_a,
+                enforce_ownership=True,
+            )
+
+    # Non-admin cannot spoof or tamper with owner_id on create or edit
+    with pytest.raises(PermissionError):
+        store.upsert_tenant(
+            game_id="spoof_game",
+            display_name="Spoof",
+            owner_id=uid_b,
+            principal_id=uid_a,
+            enforce_ownership=True,
+        )
+    with pytest.raises(PermissionError):
+        store.upsert_tenant(
+            game_id="game_a",
+            display_name="Game Alpha",
+            owner_id=uid_b,
+            principal_id=uid_a,
+            enforce_ownership=True,
+        )
+
+    # 2. Collaborator read-only access: User A adds User B to member_ids on game_a
+    store.upsert_tenant(
+        game_id="game_a",
+        display_name="Game Alpha",
+        member_ids=[uid_b],
+        principal_id=uid_a,
+        enforce_ownership=True,
+    )
+    assert [r.game_id for r in store.list_tenants(principal_id=uid_b, enforce_ownership=True)] == [
+        "game_a",
+        "game_b",
+    ]
+    assert store.get_tenant("game_a", principal_id=uid_b, enforce_ownership=True) is not None
+    assert [
+        f["filename"]
+        for f in store.list_kb_files("game_a", principal_id=uid_b, enforce_ownership=True)
+    ] == ["alpha.md"]
+    assert (
+        store.read_kb_file("game_a", "alpha.md", principal_id=uid_b, enforce_ownership=True)
+        == "ALPHA_ONLY_SPEC"
+    )
+    assert (
+        store.read_all_kb_docs("game_a", principal_id=uid_b, enforce_ownership=True)[0]["content"]
+        == "ALPHA_ONLY_SPEC"
+    )
+    shared_cfg = tenant_config.load_unified_tenant_config(
+        "game_a",
+        registry_store=store,
+        project_root=tmp_path,
+        principal_id=uid_b,
+        enforce_ownership=True,
+    )
+    assert shared_cfg.owner_id == uid_a
+    assert shared_cfg.member_ids == (uid_b,)
+
+    # Read-only collaborator User B CANNOT modify/delete tenant or write/delete KB
+    with pytest.raises(PermissionError):
+        store.upsert_tenant(
+            game_id="game_a",
+            display_name="Tampered",
+            principal_id=uid_b,
+            enforce_ownership=True,
+        )
+    with pytest.raises(PermissionError):
+        store.delete_tenant("game_a", principal_id=uid_b, enforce_ownership=True)
+    with pytest.raises(PermissionError):
+        store.save_kb_file(
+            "game_a",
+            "alpha.md",
+            "tampered",
+            principal_id=uid_b,
+            enforce_ownership=True,
+        )
+    with pytest.raises(PermissionError):
+        store.delete_kb_file(
+            "game_a",
+            "alpha.md",
+            principal_id=uid_b,
+            enforce_ownership=True,
+        )
+
+    # 3. Static tenant access modes: admin_only vs all_readonly
+    avail_admin_only = tenant_config.list_available_tenants(
+        registry_store=store,
+        project_root=tmp_path,
+        principal_id=uid_a,
+        is_admin=False,
+        enforce_ownership=True,
+        static_access_mode="admin_only",
+    )
+    assert [e["game_id"] for e in avail_admin_only] == ["game_a"]
+    with pytest.raises(PermissionError):
+        tenant_config.load_unified_tenant_config(
+            "chrono_quest",
+            registry_store=store,
+            project_root=tmp_path,
+            principal_id=uid_a,
+            is_admin=False,
+            enforce_ownership=True,
+            static_access_mode="admin_only",
+        )
+
+    avail_all_ro = tenant_config.list_available_tenants(
+        registry_store=store,
+        project_root=tmp_path,
+        principal_id=uid_a,
+        is_admin=False,
+        enforce_ownership=True,
+        static_access_mode="all_readonly",
+    )
+    assert [e["game_id"] for e in avail_all_ro] == ["chrono_quest", "game_a"]
+    cq_cfg = tenant_config.load_unified_tenant_config(
+        "chrono_quest",
+        registry_store=store,
+        project_root=tmp_path,
+        principal_id=uid_a,
+        is_admin=False,
+        enforce_ownership=True,
+        static_access_mode="all_readonly",
+    )
+    assert cq_cfg.game_id == "chrono_quest"
+
+    # 4. Admin sees everything including legacy unowned star_odyssey and can claim/reassign
+    avail_admin = tenant_config.list_available_tenants(
+        registry_store=store,
+        project_root=tmp_path,
+        principal_id=uid_admin,
+        is_admin=True,
+        enforce_ownership=True,
+        static_access_mode="admin_only",
+    )
+    assert [e["game_id"] for e in avail_admin] == [
+        "chrono_quest",
+        "game_a",
+        "game_b",
+        "star_odyssey",
+    ]
+
+    # Admin reassigns star_odyssey to User A -> User A gains access, User B still blocked
+    reassigned = store.upsert_tenant(
+        game_id="star_odyssey",
+        display_name="Star Odyssey",
+        owner_id=uid_a,
+        principal_id=uid_admin,
+        is_admin=True,
+        enforce_ownership=True,
+    )
+    assert reassigned.owner_id == uid_a
+    assert store.get_tenant("star_odyssey", principal_id=uid_a, enforce_ownership=True) is not None
+    with pytest.raises(PermissionError):
+        store.get_tenant("star_odyssey", principal_id=uid_b, enforce_ownership=True)
+
+
+def test_app_defense_in_depth_guards_block_unauthorized_tenant_execution() -> None:
+    """Verify _assert_tenant_allowed, _execute_fast_turn, _execute_react_turn, and switch guard."""
+    uid_b = auth.derive_principal_id("user_b@example.com")
+    forbidden_cfg = tenant_config.build_dynamic_tenant_config(
+        tenant_registry_store.DynamicTenantRecord(
+            game_id="game_b",
+            display_name="Game Beta",
+            owner_id=uid_b,
+        )
+    )
+
+    with pytest.raises(PermissionError):
+        app._assert_tenant_allowed(forbidden_cfg, {"game_a"}, enforce_ownership=True)
+
+    with pytest.raises(PermissionError):
+        app._execute_fast_turn(
+            question="Check DAU",
+            selected_provider="gemini",
+            project_id="ci-dummy-project",
+            bq_location="asia-northeast1",
+            attachments=[],
+            tenant_config=forbidden_cfg,
+            allowed_game_ids={"game_a"},
+            enforce_ownership=True,
+        )
+
+    with pytest.raises(PermissionError):
+        app._execute_react_turn(
+            question="Check DAU",
+            selected_provider="gemini",
+            project_id="ci-dummy-project",
+            bq_location="asia-northeast1",
+            chat_history=[],
+            attachments=[],
+            store=MagicMock(),
+            actor_id=auth.derive_principal_id("user_a@example.com"),
+            tenant_config=forbidden_cfg,
+            allowed_game_ids={"game_a"},
+            enforce_ownership=True,
+        )
+
+    with pytest.raises(PermissionError):
+        app._switch_active_tenant("game_b", allowed_game_ids={"game_a"})
+
+
+# ---------------------------------------------------------------------------
+# 4. AppTest E2E: Empty State Onboarding, Stale Session Guard, Collaborator, Admin Claim
+# ---------------------------------------------------------------------------
+
+
+def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User A with 0 games sees empty-state guide, creates game_a, and ignores User B state."""
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "admin_only")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.delenv("ADMIN_EMAILS", raising=False)
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+
+    uid_a = auth.derive_principal_id("user_a@example.com")
+    uid_b = auth.derive_principal_id("user_b@example.com")
+
+    seed_store = tenant_registry_store.TenantRegistryStore(
+        local_dir=tmp_path / "ws",
+        project_root=PROJECT_ROOT,
+    )
+    seed_store.upsert_tenant(
+        game_id="game_b",
+        display_name="Secret Game B",
+        owner_id=uid_b,
+    )
+    seed_store.upsert_tenant(
+        game_id="star_odyssey",
+        display_name="Legacy Star Odyssey",
+    )
+
+    bq_spy = MagicMock()
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", lambda **kwargs: bq_spy)
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at.user = {
+            "is_logged_in": True,
+            "email": "user_a@example.com",
+            "name": "User A",
+        }
+        # Simulate stale session state pointing to User B's game!
+        at.session_state["active_game_id"] = "game_b"
+        at.run()
+
+        assert not at.exception
+        assert not at.error
+        bq_spy.query.assert_not_called()
+
+        all_main_text = "\n".join(
+            [t.value for t in at.title]
+            + [m.value for m in at.markdown]
+            + [b.label for b in at.button]
+        )
+        assert "LiveOps Agent へようこそ" in all_main_text
+        assert "最初のゲームを接続" in all_main_text
+        assert "Secret Game B" not in all_main_text
+        assert "Legacy Star Odyssey" not in all_main_text
+        assert "Chrono Quest" not in all_main_text
+
+        # Create User A's first game via the inline onboarding wizard
+        at.text_input(key="onb_display_name").set_value("Alpha Quest").run()
+        at.text_input(key="onb_game_id").set_value("alpha_quest").run()
+        at.text_input(key="onb_new_member_email").set_value("user_b@example.com").run()
+        at.button(key="onb_add_member_btn").click().run()
+        assert not at.exception
+
+        at.button(key="onb_save_btn").click().run()
+        assert not at.exception
+        assert not at.error
+
+        cfg_file = tmp_path / "ws" / "tenants" / "alpha_quest" / "config.json"
+        assert cfg_file.is_file()
+        raw_cfg_text = cfg_file.read_text(encoding="utf-8")
+        assert "user_a@example.com" not in raw_cfg_text
+        assert "user_b@example.com" not in raw_cfg_text
+        parsed_cfg = json.loads(raw_cfg_text)
+        assert parsed_cfg["owner_id"] == uid_a
+        assert parsed_cfg["member_ids"] == [uid_b]
+
+        # Newly created game becomes active for User A
+        assert at.session_state["active_game_id"] == "alpha_quest"
+        assert any("Alpha Quest" in t.value for t in at.title)
+
+        # Now User B logs in -> sees alpha_quest (read-only collaborator) & game_b (owner),
+        # never star_odyssey or chrono_quest!
+        at_b = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at_b.user = {
+            "is_logged_in": True,
+            "email": "user_b@example.com",
+            "name": "User B",
+        }
+        at_b.run()
+        assert not at_b.exception
+        at_b.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at_b.exception
+
+        btn_keys_b = {b.key for b in at_b.button}
+        # User B can manage game_b, CANNOT edit/delete alpha_quest (read-only member)
+        assert "onb_edit_game_b" in btn_keys_b
+        assert "onb_del_game_b" in btn_keys_b
+        assert "onb_edit_alpha_quest" not in btn_keys_b
+        assert "onb_del_alpha_quest" not in btn_keys_b
+        assert "onb_switch_alpha_quest" in btn_keys_b
+        assert "onb_switch_star_odyssey" not in btn_keys_b
+        assert "onb_switch_chrono_quest" not in btn_keys_b
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+def test_apptest_e2e_admin_claims_and_reassigns_legacy_unowned_tenant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admin sees legacy unowned star_odyssey, claims it, and reassigns via hashed email."""
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    monkeypatch.setenv("ADMIN_EMAILS", "admin@example.com")
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "admin_only")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws")
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", lambda **kwargs: MagicMock())
+
+    admin_uid = auth.derive_principal_id("admin@example.com")
+    new_owner_uid = auth.derive_principal_id("new.owner@example.com")
+
+    seed_store = tenant_registry_store.TenantRegistryStore(
+        local_dir=tmp_path / "ws",
+        project_root=PROJECT_ROOT,
+    )
+    seed_store.upsert_tenant(game_id="star_odyssey", display_name="Star Odyssey")
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at.user = {
+            "is_logged_in": True,
+            "email": "admin@example.com",
+            "name": "Ops Admin",
+        }
+        at.run()
+        assert not at.exception
+        assert not at.error
+
+        # Admin sees chrono_quest & star_odyssey; opens Ops -> edits star_odyssey
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert "onb_edit_star_odyssey" in {b.key for b in at.button}
+
+        at.button(key="onb_edit_star_odyssey").click().run()
+        assert not at.exception
+        assert "onb_claim_owner_btn" in {b.key for b in at.button}
+        assert "onb_reassign_owner_btn" in {b.key for b in at.button}
+
+        # 1. Admin clicks 自分が引き継ぐ
+        at.button(key="onb_claim_owner_btn").click().run()
+        assert not at.exception
+        cfg_path = tmp_path / "ws" / "tenants" / "star_odyssey" / "config.json"
+        raw_after_claim = cfg_path.read_text(encoding="utf-8")
+        assert "admin@example.com" not in raw_after_claim
+        assert json.loads(raw_after_claim)["owner_id"] == admin_uid
+
+        # 2. Admin reassigns ownership via email input -> stores uid_<sha256[:16]> only
+        at.text_input(key="onb_reassign_owner_email").set_value("new.owner@example.com").run()
+        at.button(key="onb_reassign_owner_btn").click().run()
+        assert not at.exception
+        raw_after_reassign = cfg_path.read_text(encoding="utf-8")
+        assert "new.owner@example.com" not in raw_after_reassign
+        assert "admin@example.com" not in raw_after_reassign
+        assert json.loads(raw_after_reassign)["owner_id"] == new_owner_uid
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+# ---------------------------------------------------------------------------
+# 5. Pure Japanese, Secrets Hygiene, and Streamlit 1.68 Compliance
+# ---------------------------------------------------------------------------
+
+
+def test_oidc_modules_pure_japanese_secrets_hygiene_and_streamlit_168() -> None:
+    """Verify zero Chinese, zero Chrono Quest, zero deprecated APIs, and secrets hygiene."""
+    target_files = [
+        PROJECT_ROOT / "ai_demo" / "auth.py",
+        PROJECT_ROOT / "ai_demo" / "app.py",
+        PROJECT_ROOT / "ai_demo" / "onboarding_view.py",
+        PROJECT_ROOT / "ai_demo" / "tenant_config.py",
+        PROJECT_ROOT / "ai_demo" / "tenant_registry_store.py",
+    ]
+    for path in target_files:
+        src = path.read_text(encoding="utf-8")
+        assert "use_container_width" not in src, f"use_container_width found in {path}"
+        assert "unsafe_allow_html" not in src, f"unsafe_allow_html found in {path}"
+        assert "Chrono Quest" not in src, f"Hardcoded Chrono Quest found in {path}"
+
+        bad_chars = _SIMPLIFIED_ONLY_CHARS.intersection(src)
+        assert not bad_chars, f"Simplified Chinese chars {sorted(bad_chars)} in {path}"
+
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                bad_lit = _SIMPLIFIED_ONLY_CHARS.intersection(node.value)
+                assert not bad_lit, f"Simplified Chinese chars {sorted(bad_lit)} in {path}"
+
+    assert plain_auth.derive_principal_id("a@b.co") == auth.derive_principal_id("a@b.co")
+    assert callable(plain_onboarding_view.render_onboarding_panel)
+    assert callable(plain_dashboard_view.clear_dashboard_cache)
+
+    gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+    dockerignore = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert ".streamlit/secrets.toml" in gitignore
+    assert ".streamlit/secrets.toml" in dockerignore
+
+    secrets_example = (PROJECT_ROOT / ".streamlit" / "secrets.toml.example").read_text(
+        encoding="utf-8"
+    )
+    assert "[auth]" in secrets_example
+    assert "redirect_uri" in secrets_example
+    assert "accounts.google.com/.well-known/openid-configuration" in secrets_example
+
+    env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+    for env_key in ("ENABLE_OIDC_LOGIN", "ADMIN_EMAILS", "STATIC_TENANT_ACCESS_MODE"):
+        assert env_key in env_example

@@ -253,3 +253,42 @@ variable "iap_access_members" {
     error_message = "Each element in iap_access_members must start with user:, group:, domain:, or serviceAccount: followed by a non-empty principal."
   }
 }
+
+variable "enable_oidc_login" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "Whether to enable Google OIDC login in liveops-agent-ui by mounting Secret Manager streamlit secrets.toml (requires enable_cloud_run = true)."
+
+  validation {
+    condition     = contains([true, false], var.enable_oidc_login)
+    error_message = "enable_oidc_login must be a boolean value."
+  }
+}
+
+variable "admin_emails" {
+  type        = string
+  default     = ""
+  nullable    = false
+  description = "Comma-separated administrator email allowlist injected as ADMIN_EMAILS into liveops-agent-ui when enable_oidc_login is true."
+
+  validation {
+    condition = trimspace(var.admin_emails) == "" || alltrue([
+      for email in split(",", var.admin_emails) :
+      can(regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$", trimspace(email)))
+    ])
+    error_message = "admin_emails must be empty or a comma-separated list of valid email addresses."
+  }
+}
+
+variable "static_tenant_access_mode" {
+  type        = string
+  default     = "admin_only"
+  nullable    = false
+  description = "Access mode for built-in static tenants when OIDC login is enabled (admin_only or all_readonly)."
+
+  validation {
+    condition     = contains(["admin_only", "all_readonly"], var.static_tenant_access_mode)
+    error_message = "static_tenant_access_mode must be either admin_only or all_readonly."
+  }
+}

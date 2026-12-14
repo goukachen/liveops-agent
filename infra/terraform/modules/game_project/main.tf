@@ -549,6 +549,38 @@ resource "google_secret_manager_secret_iam_member" "ai_agent_deepseek_secret_acc
   member    = "serviceAccount:${google_service_account.ai_agent_reader.email}"
 }
 
+resource "google_secret_manager_secret" "streamlit_secrets_toml" {
+  count = var.enable_cloud_run && var.enable_oidc_login ? 1 : 0
+
+  project   = var.project_id
+  secret_id = "${local.game_slug}-streamlit-secrets-toml"
+
+  replication {
+    user_managed {
+      replicas {
+        location = var.region
+      }
+    }
+  }
+
+  labels = {
+    game_id     = var.game_id
+    layer       = "serving"
+    data_domain = "liveops_agent"
+  }
+
+  depends_on = [google_project_service.cloud_run_apis]
+}
+
+resource "google_secret_manager_secret_iam_member" "ai_agent_streamlit_secrets_accessor" {
+  count = var.enable_cloud_run && var.enable_oidc_login ? 1 : 0
+
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.streamlit_secrets_toml[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.ai_agent_reader.email}"
+}
+
 # Default INGRESS_TRAFFIC_ALL still strictly enforces ai-agent-reader IAM OIDC invocation (no public unauthenticated access);
 # set mcp_server_ingress = "INGRESS_TRAFFIC_INTERNAL_ONLY" only when agent_ui has Direct VPC Egress and subnet Private Google Access configured.
 resource "google_cloud_run_v2_service" "mcp_server" {
@@ -632,6 +664,20 @@ resource "google_cloud_run_v2_service" "agent_ui" {
       max_instance_count = var.cloud_run_max_instances
     }
 
+    dynamic "volumes" {
+      for_each = var.enable_oidc_login ? [1] : []
+      content {
+        name = "streamlit-secrets"
+        secret {
+          secret = google_secret_manager_secret.streamlit_secrets_toml[0].secret_id
+          items {
+            version = "latest"
+            path    = "secrets.toml"
+          }
+        }
+      }
+    }
+
     containers {
       image = var.cloud_run_image
 
@@ -685,6 +731,30 @@ resource "google_cloud_run_v2_service" "agent_ui" {
         }
       }
 
+      dynamic "env" {
+        for_each = var.enable_oidc_login ? [1] : []
+        content {
+          name  = "ENABLE_OIDC_LOGIN"
+          value = "true"
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.enable_oidc_login ? [1] : []
+        content {
+          name  = "ADMIN_EMAILS"
+          value = var.admin_emails
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.enable_oidc_login ? [1] : []
+        content {
+          name  = "STATIC_TENANT_ACCESS_MODE"
+          value = var.static_tenant_access_mode
+        }
+      }
+
       env {
         name = "GEMINI_API_KEY"
         value_source {
@@ -704,6 +774,15 @@ resource "google_cloud_run_v2_service" "agent_ui" {
           }
         }
       }
+
+      # Mount only to /root/.streamlit ($HOME/.streamlit) so baked config.toml stays intact.
+      dynamic "volume_mounts" {
+        for_each = var.enable_oidc_login ? [1] : []
+        content {
+          name       = "streamlit-secrets"
+          mount_path = "/root/.streamlit"
+        }
+      }
     }
   }
 
@@ -718,6 +797,7 @@ resource "google_cloud_run_v2_service" "agent_ui" {
     google_project_service.iap_api,
     google_secret_manager_secret_iam_member.ai_agent_gemini_secret_accessor,
     google_secret_manager_secret_iam_member.ai_agent_deepseek_secret_accessor,
+    google_secret_manager_secret_iam_member.ai_agent_streamlit_secrets_accessor,
   ]
 }
 

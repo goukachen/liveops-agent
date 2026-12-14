@@ -18,6 +18,7 @@ terraform.rc
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 
 # dbt artifacts and logs
 target/

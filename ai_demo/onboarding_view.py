@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 try:
+    from ai_demo import auth as _auth
     from ai_demo import dashboard_view as _dashboard_view
     from ai_demo import tenant_config as _tenant_config
     from ai_demo.tenant_registry_store import (
@@ -19,17 +20,20 @@ try:
         DEFAULT_ALERT_THRESHOLDS,
         MAX_KB_FILE_BYTES,
         MAX_KB_FILES_PER_TENANT,
+        MAX_MEMBER_IDS_PER_TENANT,
         SUPPORTED_BQ_LOCATIONS,
         SUPPORTED_CURRENCIES,
         SUPPORTED_TIMEZONES,
         DynamicTenantRecord,
         TenantRegistryStore,
+        can_manage_record,
         test_bigquery_connection,
         validate_dynamic_game_id,
         validate_gcp_project_id,
         validate_kb_filename,
     )
 except ImportError:
+    import auth as _auth  # type: ignore[no-redef]
     import dashboard_view as _dashboard_view  # type: ignore[no-redef]
     import tenant_config as _tenant_config  # type: ignore[no-redef]
     from tenant_registry_store import (  # type: ignore[no-redef]
@@ -38,11 +42,13 @@ except ImportError:
         DEFAULT_ALERT_THRESHOLDS,
         MAX_KB_FILE_BYTES,
         MAX_KB_FILES_PER_TENANT,
+        MAX_MEMBER_IDS_PER_TENANT,
         SUPPORTED_BQ_LOCATIONS,
         SUPPORTED_CURRENCIES,
         SUPPORTED_TIMEZONES,
         DynamicTenantRecord,
         TenantRegistryStore,
+        can_manage_record,
         test_bigquery_connection,
         validate_dynamic_game_id,
         validate_gcp_project_id,
@@ -112,9 +118,11 @@ def _ensure_form_defaults() -> None:
         "onb_bq_location": "asia-northeast1",
         "onb_staged_kb": {},
         "onb_processed_upload_tokens": [],
+        "onb_member_ids": [],
         "onb_bq_test_result": None,
         "onb_last_saved_game_id": "",
         "onb_last_saved_name": "",
+        "onb_last_owner_notice": "",
         "onb_error_message": "",
     }
     for key, val in defaults.items():
@@ -136,15 +144,23 @@ def reset_onboarding_form() -> None:
     st.session_state["onb_bq_location"] = "asia-northeast1"
     st.session_state["onb_staged_kb"] = {}
     st.session_state["onb_processed_upload_tokens"] = []
+    st.session_state["onb_member_ids"] = []
+    st.session_state["onb_clear_member_input"] = True
+    st.session_state["onb_clear_reassign_input"] = True
     st.session_state["onb_bq_test_result"] = None
     st.session_state["onb_last_saved_game_id"] = ""
     st.session_state["onb_last_saved_name"] = ""
+    st.session_state["onb_last_owner_notice"] = ""
     st.session_state["onb_error_message"] = ""
 
 
 def _load_record_into_form(
     record: DynamicTenantRecord,
     registry_store: TenantRegistryStore,
+    *,
+    principal_id: str | None = None,
+    is_admin: bool = False,
+    enforce_ownership: bool = False,
 ) -> None:
     """Populate onboarding form session state from an existing DynamicTenantRecord."""
     st.session_state["onb_edit_game_id"] = record.game_id
@@ -168,12 +184,21 @@ def _load_record_into_form(
     st.session_state["onb_bq_location"] = (
         record.bq_location if record.bq_location in SUPPORTED_BQ_LOCATIONS else "asia-northeast1"
     )
-    kb_docs = registry_store.read_all_kb_docs(record.game_id)
+    kb_docs = registry_store.read_all_kb_docs(
+        record.game_id,
+        principal_id=principal_id,
+        is_admin=is_admin,
+        enforce_ownership=enforce_ownership,
+    )
     st.session_state["onb_staged_kb"] = {doc["filename"]: doc["content"] for doc in kb_docs}
     st.session_state["onb_processed_upload_tokens"] = []
+    st.session_state["onb_member_ids"] = list(record.member_ids)
+    st.session_state["onb_clear_member_input"] = True
+    st.session_state["onb_clear_reassign_input"] = True
     st.session_state["onb_bq_test_result"] = None
     st.session_state["onb_last_saved_game_id"] = ""
     st.session_state["onb_last_saved_name"] = ""
+    st.session_state["onb_last_owner_notice"] = ""
     st.session_state["onb_error_message"] = ""
 
 
@@ -182,15 +207,30 @@ def _render_connected_tenants_list(
     *,
     active_game_id: str,
     on_switch_tenant: Callable[[str], None],
+    principal_id: str | None = None,
+    is_admin: bool = False,
+    enforce_ownership: bool = False,
+    static_access_mode: str | None = None,
 ) -> None:
-    """Render connected built-in and dynamic BYOC tenants with safe management actions."""
+    """Render connected built-in and dynamic BYOC tenants with RBAC-enforced actions."""
     available = _tenant_config.list_available_tenants(
         registry_store=registry_store,
         project_root=getattr(registry_store, "_project_root", None),
         include_disabled_static=False,
-        ensure_game_id=active_game_id,
+        ensure_game_id=active_game_id if not enforce_ownership else None,
+        principal_id=principal_id,
+        is_admin=is_admin,
+        enforce_ownership=enforce_ownership,
+        static_access_mode=static_access_mode,
     )
-    dynamic_records = {rec.game_id: rec for rec in registry_store.list_tenants()}
+    dynamic_records = {
+        rec.game_id: rec
+        for rec in registry_store.list_tenants(
+            principal_id=principal_id,
+            is_admin=is_admin,
+            enforce_ownership=enforce_ownership,
+        )
+    }
 
     with st.container(border=True):
         header_col, action_col = st.columns([3, 1], vertical_alignment="center")
@@ -198,7 +238,7 @@ def _render_connected_tenants_list(
             st.markdown("**接続済みゲームタイトル一覧**")
             st.caption(
                 "組み込みゲームは読み取り専用で保護されています。"
-                "BYOC で追加したゲームは編集・即時切り替え・削除が可能です。"
+                "ご自身が所有する BYOC ゲームは編集・切り替え・削除が可能です。"
             )
         with action_col:
             if st.button(
@@ -210,12 +250,28 @@ def _render_connected_tenants_list(
                 reset_onboarding_form()
                 st.rerun()
 
+        if not available:
+            st.info(
+                "現在アクセス可能なゲームはまだ登録されていません。"
+                "下のウィザードから最初のゲームを接続してください。",
+                icon=":material/sports_esports:",
+            )
+            return
+
         for entry in available:
             gid = str(entry["game_id"])
             display_name = str(entry["display_name"])
             is_dynamic = bool(entry.get("is_dynamic"))
             is_active = gid == active_game_id
             rec = dynamic_records.get(gid)
+            can_manage = (
+                is_dynamic
+                and rec is not None
+                and (
+                    (not enforce_ownership)
+                    or can_manage_record(rec, principal_id, is_admin=is_admin)
+                )
+            )
 
             with st.container(border=True):
                 info_col, btn_col = st.columns([3, 2], vertical_alignment="center")
@@ -241,6 +297,31 @@ def _render_connected_tenants_list(
                                     icon=":material/settings:",
                                     color="gray",
                                 )
+                            if enforce_ownership and rec is not None:
+                                if not rec.owner_id:
+                                    st.badge(
+                                        "オーナー未設定",
+                                        icon=":material/person_off:",
+                                        color="orange",
+                                    )
+                                elif principal_id and rec.owner_id == principal_id:
+                                    st.badge(
+                                        "オーナー",
+                                        icon=":material/person:",
+                                        color="green",
+                                    )
+                                elif principal_id and principal_id in rec.member_ids:
+                                    st.badge(
+                                        "共有メンバー (閲覧のみ)",
+                                        icon=":material/visibility:",
+                                        color="gray",
+                                    )
+                                elif is_admin:
+                                    st.badge(
+                                        f"オーナー: {rec.owner_id}",
+                                        icon=":material/person:",
+                                        color="gray",
+                                    )
                         else:
                             st.badge(
                                 "組み込み (読み取り専用)",
@@ -254,7 +335,7 @@ def _render_connected_tenants_list(
                         )
 
                 with btn_col:
-                    cols = st.columns(3 if is_dynamic else 1)
+                    cols = st.columns(3 if can_manage else 1)
                     with cols[0]:
                         if st.button(
                             "使用中" if is_active else "切替",
@@ -264,7 +345,7 @@ def _render_connected_tenants_list(
                             width="stretch",
                         ):
                             on_switch_tenant(gid)
-                    if is_dynamic and rec is not None:
+                    if can_manage and rec is not None:
                         with cols[1]:
                             if st.button(
                                 "編集",
@@ -272,7 +353,13 @@ def _render_connected_tenants_list(
                                 icon=":material/edit:",
                                 width="stretch",
                             ):
-                                _load_record_into_form(rec, registry_store)
+                                _load_record_into_form(
+                                    rec,
+                                    registry_store,
+                                    principal_id=principal_id,
+                                    is_admin=is_admin,
+                                    enforce_ownership=enforce_ownership,
+                                )
                                 st.rerun()
                         with cols[2]:
                             if st.button(
@@ -281,7 +368,16 @@ def _render_connected_tenants_list(
                                 icon=":material/delete:",
                                 width="stretch",
                             ):
-                                registry_store.delete_tenant(gid)
+                                try:
+                                    registry_store.delete_tenant(
+                                        gid,
+                                        principal_id=principal_id,
+                                        is_admin=is_admin,
+                                        enforce_ownership=enforce_ownership,
+                                    )
+                                except PermissionError as exc:
+                                    st.session_state["onb_error_message"] = str(exc)
+                                    st.rerun()
                                 _dashboard_view.clear_dashboard_cache()
                                 if st.session_state.get("onb_edit_game_id") == gid:
                                     reset_onboarding_form()
@@ -289,7 +385,21 @@ def _render_connected_tenants_list(
                                     st.session_state["onb_last_saved_game_id"] = ""
                                     st.session_state["onb_last_saved_name"] = ""
                                 if is_active:
-                                    on_switch_tenant(_tenant_config.DEFAULT_GAME_ID)
+                                    remaining = [
+                                        str(item["game_id"])
+                                        for item in available
+                                        if str(item["game_id"]) != gid
+                                    ]
+                                    fallback_gid = (
+                                        remaining[0]
+                                        if remaining
+                                        else (
+                                            ""
+                                            if enforce_ownership
+                                            else _tenant_config.DEFAULT_GAME_ID
+                                        )
+                                    )
+                                    on_switch_tenant(fallback_gid)
                                 else:
                                     st.rerun()
 
@@ -376,14 +486,194 @@ def _render_bq_test_result(result: dict[str, Any]) -> None:
         )
 
 
+def _render_collaborator_management(
+    *,
+    principal_id: str | None,
+    is_admin: bool,
+) -> None:
+    """Render shared member (read-only collaborator) management inside the form."""
+    if st.session_state.pop("onb_clear_member_input", False):
+        st.session_state["onb_new_member_email"] = ""
+
+    with st.container(border=True):
+        st.markdown("**アクセス権限 · 共有メンバー (閲覧のみ)**")
+        st.caption(
+            "メールアドレスを入力して追加すると、保存前にハッシュ化 ID（`uid_...`）へ変換されます。"
+            "平文のメールアドレスは保存されません。共有メンバーは閲覧・AI 分析のみ可能です。"
+        )
+        m_col1, m_col2 = st.columns([3, 1], vertical_alignment="bottom")
+        with m_col1:
+            new_member_email = st.text_input(
+                "共有メンバーのメールアドレスを追加",
+                placeholder="例: member@example.com",
+                key="onb_new_member_email",
+            )
+        with m_col2:
+            add_clicked = st.button(
+                "メンバー追加",
+                key="onb_add_member_btn",
+                icon=":material/person_add:",
+                width="stretch",
+            )
+
+        if add_clicked:
+            current_members = list(st.session_state.get("onb_member_ids") or [])
+            try:
+                member_uid = _auth.derive_principal_id(new_member_email)
+                if principal_id and member_uid == principal_id and not is_admin:
+                    raise ValueError("現在のオーナー自身を共有メンバーに追加する必要はありません。")
+                if member_uid in current_members:
+                    raise ValueError("このアカウントは既に共有メンバーに含まれています。")
+                if len(current_members) >= MAX_MEMBER_IDS_PER_TENANT:
+                    raise ValueError(
+                        f"共有メンバーは最大 {MAX_MEMBER_IDS_PER_TENANT} 名まで登録できます。"
+                    )
+                current_members.append(member_uid)
+                st.session_state["onb_member_ids"] = current_members
+                st.session_state["onb_clear_member_input"] = True
+                st.rerun()
+            except ValueError as exc:
+                st.session_state["onb_error_message"] = str(exc)
+                st.rerun()
+
+        member_ids = list(st.session_state.get("onb_member_ids") or [])
+        if not member_ids:
+            st.caption("共有メンバーは登録されていません（オーナーと管理者のみアクセス可能）。")
+        else:
+            st.caption(
+                f"登録済み共有メンバー ({len(member_ids)} / {MAX_MEMBER_IDS_PER_TENANT} 名):"
+            )
+            for mid in member_ids:
+                row_left, row_right = st.columns([4, 1], vertical_alignment="center")
+                with row_left:
+                    st.markdown(f"- `{mid}` （閲覧のみ）")
+                with row_right:
+                    if st.button(
+                        "削除",
+                        key=f"onb_member_del_{mid}",
+                        icon=":material/person_remove:",
+                        width="stretch",
+                    ):
+                        st.session_state["onb_member_ids"] = [
+                            item for item in member_ids if item != mid
+                        ]
+                        st.rerun()
+
+
+def _render_admin_ownership_panel(
+    registry_store: TenantRegistryStore,
+    editing_record: DynamicTenantRecord,
+    *,
+    principal_id: str | None,
+    enforce_ownership: bool,
+) -> None:
+    """Render admin-only ownership claim and email-based hashed reassignment controls."""
+    if st.session_state.pop("onb_clear_reassign_input", False):
+        st.session_state["onb_reassign_owner_email"] = ""
+
+    with st.container(border=True):
+        st.markdown("**管理者機能 · オーナー帰属設定**")
+        if editing_record.owner_id:
+            st.caption(f"現在のオーナー ID: `{editing_record.owner_id}`")
+        else:
+            st.caption("現在のオーナー: 未設定（レガシー動的テナント — 管理者のみ表示・操作可能）")
+
+        if st.button(
+            "自分が引き継ぐ",
+            key="onb_claim_owner_btn",
+            icon=":material/person_check:",
+            disabled=(not bool(principal_id)) or (editing_record.owner_id == principal_id),
+            width="content",
+        ):
+            try:
+                updated = registry_store.upsert_tenant(
+                    game_id=editing_record.game_id,
+                    display_name=editing_record.display_name,
+                    gcp_project_id=editing_record.gcp_project_id,
+                    bq_location=editing_record.bq_location,
+                    base_currency=editing_record.base_currency,
+                    timezone=editing_record.timezone,
+                    focus_stages=editing_record.focus_stages,
+                    alert_thresholds=editing_record.alert_thresholds,
+                    appstore_watchlist_keywords=editing_record.appstore_watchlist_keywords,
+                    allow_external_llm_fallback=editing_record.allow_external_llm_fallback,
+                    enabled=editing_record.enabled,
+                    owner_id=principal_id,
+                    member_ids=editing_record.member_ids,
+                    principal_id=principal_id,
+                    is_admin=True,
+                    enforce_ownership=enforce_ownership,
+                )
+                st.session_state["onb_last_owner_notice"] = (
+                    f"ゲーム `{updated.game_id}` のオーナーを現在のアカウント"
+                    f"（`{updated.owner_id}`）へ設定しました。"
+                )
+                _dashboard_view.clear_dashboard_cache()
+                st.rerun()
+            except (ValueError, PermissionError) as exc:
+                st.session_state["onb_error_message"] = str(exc)
+                st.rerun()
+
+        r_col1, r_col2 = st.columns([3, 1], vertical_alignment="bottom")
+        with r_col1:
+            reassign_email = st.text_input(
+                "オーナーメールアドレスで再割当",
+                placeholder="例: new-owner@example.com",
+                key="onb_reassign_owner_email",
+            )
+        with r_col2:
+            reassign_clicked = st.button(
+                "オーナー再割当",
+                key="onb_reassign_owner_btn",
+                icon=":material/manage_accounts:",
+                width="stretch",
+            )
+
+        if reassign_clicked:
+            try:
+                target_owner_id = _auth.derive_principal_id(reassign_email)
+                updated = registry_store.upsert_tenant(
+                    game_id=editing_record.game_id,
+                    display_name=editing_record.display_name,
+                    gcp_project_id=editing_record.gcp_project_id,
+                    bq_location=editing_record.bq_location,
+                    base_currency=editing_record.base_currency,
+                    timezone=editing_record.timezone,
+                    focus_stages=editing_record.focus_stages,
+                    alert_thresholds=editing_record.alert_thresholds,
+                    appstore_watchlist_keywords=editing_record.appstore_watchlist_keywords,
+                    allow_external_llm_fallback=editing_record.allow_external_llm_fallback,
+                    enabled=editing_record.enabled,
+                    owner_id=target_owner_id,
+                    member_ids=editing_record.member_ids,
+                    principal_id=principal_id,
+                    is_admin=True,
+                    enforce_ownership=enforce_ownership,
+                )
+                st.session_state["onb_clear_reassign_input"] = True
+                st.session_state["onb_last_owner_notice"] = (
+                    f"ゲーム `{updated.game_id}` のオーナーをハッシュ化 ID "
+                    f"`{updated.owner_id}` に再割当しました（平文メールアドレスは保存されません）。"
+                )
+                _dashboard_view.clear_dashboard_cache()
+                st.rerun()
+            except (ValueError, PermissionError) as exc:
+                st.session_state["onb_error_message"] = str(exc)
+                st.rerun()
+
+
 def render_onboarding_panel(
     registry_store: TenantRegistryStore,
     *,
     active_game_id: str,
     on_switch_tenant: Callable[[str], None],
     default_project_id: str = "",
+    principal_id: str | None = None,
+    is_admin: bool = False,
+    enforce_ownership: bool = False,
+    static_access_mode: str | None = None,
 ) -> None:
-    """Render pure-Japanese 3-step BYOC tenant onboarding & management console."""
+    """Render pure-Japanese 3-step BYOC tenant onboarding & RBAC management console."""
     _ensure_form_defaults()
 
     st.subheader("ゲーム接続・テナント管理 (BYOC)", anchor=False)
@@ -391,6 +681,15 @@ def render_onboarding_panel(
         "新しいゲームの BigQuery プロジェクト接続、設定登録、"
         "およびテナント専用ナレッジベース管理をセルフサービスで実行できます。"
     )
+
+    owner_notice = str(st.session_state.get("onb_last_owner_notice", "") or "")
+    if owner_notice:
+        st.success(
+            owner_notice,
+            title="オーナー設定完了",
+            icon=":material/check_circle:",
+        )
+        st.session_state["onb_last_owner_notice"] = ""
 
     last_saved_id = str(st.session_state.get("onb_last_saved_game_id", "") or "")
     last_saved_name = str(st.session_state.get("onb_last_saved_name", "") or "")
@@ -422,9 +721,32 @@ def render_onboarding_panel(
         registry_store,
         active_game_id=active_game_id,
         on_switch_tenant=on_switch_tenant,
+        principal_id=principal_id,
+        is_admin=is_admin,
+        enforce_ownership=enforce_ownership,
+        static_access_mode=static_access_mode,
     )
 
     edit_game_id = str(st.session_state.get("onb_edit_game_id", "") or "")
+    editing_record: DynamicTenantRecord | None = None
+    if edit_game_id:
+        try:
+            editing_record = registry_store.get_tenant(
+                edit_game_id,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
+        except PermissionError:
+            editing_record = None
+        if editing_record is None or (
+            enforce_ownership
+            and not can_manage_record(editing_record, principal_id, is_admin=is_admin)
+        ):
+            reset_onboarding_form()
+            edit_game_id = ""
+            editing_record = None
+
     form_title = (
         f"テナント設定編集: {edit_game_id}"
         if edit_game_id
@@ -599,12 +921,32 @@ def render_onboarding_panel(
                         st.session_state["onb_staged_kb"] = staged_kb
                         if edit_game_id:
                             try:
-                                registry_store.delete_kb_file(edit_game_id, fname)
-                            except ValueError as exc:
+                                registry_store.delete_kb_file(
+                                    edit_game_id,
+                                    fname,
+                                    principal_id=principal_id,
+                                    is_admin=is_admin,
+                                    enforce_ownership=enforce_ownership,
+                                )
+                            except (ValueError, PermissionError) as exc:
                                 st.session_state["onb_error_message"] = (
                                     f"ナレッジ文書 `{fname}` の削除に失敗しました: {exc}"
                                 )
                         st.rerun()
+
+    if enforce_ownership or bool(principal_id) or is_admin:
+        _render_collaborator_management(
+            principal_id=principal_id,
+            is_admin=is_admin,
+        )
+
+    if is_admin and editing_record is not None:
+        _render_admin_ownership_panel(
+            registry_store,
+            editing_record,
+            principal_id=principal_id,
+            enforce_ownership=enforce_ownership,
+        )
 
     # Save button
     save_clicked = st.button(
@@ -626,6 +968,12 @@ def render_onboarding_panel(
             thresholds = dict(DEFAULT_ALERT_THRESHOLDS)
             thresholds["dau_drop_pct"] = float(dau_drop_pct)
 
+            member_ids_arg = (
+                list(st.session_state.get("onb_member_ids") or ())
+                if (enforce_ownership or bool(principal_id) or is_admin)
+                else None
+            )
+
             saved_record = registry_store.upsert_tenant(
                 game_id=validated_gid,
                 display_name=cleaned_display,
@@ -636,27 +984,56 @@ def render_onboarding_panel(
                 focus_stages=parse_focus_stages(focus_stages_raw),
                 alert_thresholds=thresholds,
                 allow_external_llm_fallback=bool(allow_fallback),
+                member_ids=member_ids_arg,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
             )
 
             # Sync staged KB files atomically against persisted store for this tenant.
             existing_kb_names = {
-                item["filename"] for item in registry_store.list_kb_files(validated_gid)
+                item["filename"]
+                for item in registry_store.list_kb_files(
+                    validated_gid,
+                    principal_id=principal_id,
+                    is_admin=is_admin,
+                    enforce_ownership=enforce_ownership,
+                )
             }
             for stale_name in existing_kb_names - set(staged_kb.keys()):
-                registry_store.delete_kb_file(validated_gid, stale_name)
+                registry_store.delete_kb_file(
+                    validated_gid,
+                    stale_name,
+                    principal_id=principal_id,
+                    is_admin=is_admin,
+                    enforce_ownership=enforce_ownership,
+                )
             for fname, text_body in sorted(staged_kb.items()):
-                registry_store.save_kb_file(validated_gid, fname, text_body)
+                registry_store.save_kb_file(
+                    validated_gid,
+                    fname,
+                    text_body,
+                    principal_id=principal_id,
+                    is_admin=is_admin,
+                    enforce_ownership=enforce_ownership,
+                )
 
-            persisted_docs = registry_store.read_all_kb_docs(validated_gid)
+            persisted_docs = registry_store.read_all_kb_docs(
+                validated_gid,
+                principal_id=principal_id,
+                is_admin=is_admin,
+                enforce_ownership=enforce_ownership,
+            )
             st.session_state["onb_staged_kb"] = {
                 doc["filename"]: doc["content"] for doc in persisted_docs
             }
             st.session_state["onb_edit_game_id"] = saved_record.game_id
+            st.session_state["onb_member_ids"] = list(saved_record.member_ids)
             st.session_state["onb_last_saved_game_id"] = saved_record.game_id
             st.session_state["onb_last_saved_name"] = saved_record.display_name
             _dashboard_view.clear_dashboard_cache()
             st.rerun()
-        except ValueError as exc:
+        except (ValueError, PermissionError) as exc:
             st.session_state["onb_error_message"] = str(exc)
             st.rerun()
 

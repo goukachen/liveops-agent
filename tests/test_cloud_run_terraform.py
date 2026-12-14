@@ -37,6 +37,9 @@ CLOUD_RUN_VARIABLES: tuple[str, ...] = (
     "mcp_server_ingress",
     "enable_iap",
     "iap_access_members",
+    "enable_oidc_login",
+    "admin_emails",
+    "static_tenant_access_mode",
 )
 
 CLOUD_RUN_OUTPUTS: tuple[str, ...] = (
@@ -45,6 +48,8 @@ CLOUD_RUN_OUTPUTS: tuple[str, ...] = (
     "agent_ui_url",
     "cloud_run_deployer_service_account_email",
     "agent_ui_iap_enabled",
+    "agent_ui_oidc_login_enabled",
+    "streamlit_secrets_secret_id",
 )
 
 
@@ -153,6 +158,20 @@ def test_cloud_run_variables_defaults_validations_and_length(tf_dir: Path) -> No
     assert "default     = []" in members_block
     assert "user|group|domain|serviceAccount" in members_block
 
+    oidc_block = _extract_hcl_block(vars_tf, r'variable\s+"enable_oidc_login"\s*\{')
+    assert re.search(r"type\s*=\s*bool\b", oidc_block)
+    assert re.search(r"default\s*=\s*false\b", oidc_block)
+
+    admin_block = _extract_hcl_block(vars_tf, r'variable\s+"admin_emails"\s*\{')
+    assert re.search(r"type\s*=\s*string\b", admin_block)
+    assert 'default     = ""' in admin_block
+
+    mode_block = _extract_hcl_block(vars_tf, r'variable\s+"static_tenant_access_mode"\s*\{')
+    assert re.search(r"type\s*=\s*string\b", mode_block)
+    assert 'default     = "admin_only"' in mode_block
+    assert '"admin_only"' in mode_block
+    assert '"all_readonly"' in mode_block
+
 
 @pytest.mark.parametrize(
     "root_dir",
@@ -182,11 +201,17 @@ def test_module_outputs_conditional_on_cloud_run() -> None:
     for out_name in CLOUD_RUN_OUTPUTS:
         block = _extract_hcl_block(outputs_tf, rf'output\s+"{re.escape(out_name)}"\s*\{{')
         assert "description" in block
-        if out_name != "agent_ui_iap_enabled":
+        if out_name not in ("agent_ui_iap_enabled", "agent_ui_oidc_login_enabled"):
             assert ": null" in block, f"Output {out_name} must evaluate to null when disabled"
 
     iap_out_block = _extract_hcl_block(outputs_tf, r'output\s+"agent_ui_iap_enabled"\s*\{')
     assert "var.enable_cloud_run && var.enable_iap" in iap_out_block
+
+    oidc_out_block = _extract_hcl_block(outputs_tf, r'output\s+"agent_ui_oidc_login_enabled"\s*\{')
+    assert "var.enable_cloud_run && var.enable_oidc_login" in oidc_out_block
+
+    sec_out_block = _extract_hcl_block(outputs_tf, r'output\s+"streamlit_secrets_secret_id"\s*\{')
+    assert "google_secret_manager_secret.streamlit_secrets_toml[0].secret_id" in sec_out_block
 
     ar_block = _extract_hcl_block(outputs_tf, r'output\s+"artifact_registry_url"\s*\{')
     assert (
@@ -399,6 +424,36 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
         iap_accessors_block
     )
     assert 'role                   = "roles/iap.httpsResourceAccessor"' in iap_accessors_block
+
+    # Verify optional OIDC secret container, IAM accessor, /root/.streamlit mount, & env vars
+    oidc_sec = _extract_hcl_block(
+        main_tf, r'resource\s+"google_secret_manager_secret"\s+"streamlit_secrets_toml"\s*\{'
+    )
+    assert "count = var.enable_cloud_run && var.enable_oidc_login ? 1 : 0" in oidc_sec
+    assert 'secret_id = "${local.game_slug}-streamlit-secrets-toml"' in oidc_sec
+    assert "location = var.region" in oidc_sec
+
+    oidc_iam = _extract_hcl_block(
+        main_tf,
+        r'resource\s+"google_secret_manager_secret_iam_member"\s+"ai_agent_streamlit_secrets_accessor"\s*\{',
+    )
+    assert "count = var.enable_cloud_run && var.enable_oidc_login ? 1 : 0" in oidc_iam
+    assert "google_secret_manager_secret.streamlit_secrets_toml[0].secret_id" in oidc_iam
+    assert 'role      = "roles/secretmanager.secretAccessor"' in oidc_iam
+    assert (
+        'member    = "serviceAccount:${google_service_account.ai_agent_reader.email}"' in oidc_iam
+    )
+
+    assert "var.enable_oidc_login ? [1] : []" in ui_block
+    assert 'path    = "secrets.toml"' in ui_block
+    assert 'mount_path = "/root/.streamlit"' in ui_block
+    assert 'mount_path = "/app/.streamlit"' not in ui_block
+    assert "streamlit-secrets" not in mcp_block
+    assert "secrets.toml" not in mcp_block
+    assert 'name  = "ENABLE_OIDC_LOGIN"' in ui_block
+    assert 'name  = "ADMIN_EMAILS"' in ui_block
+    assert 'name  = "STATIC_TENANT_ACCESS_MODE"' in ui_block
+    assert "google_secret_manager_secret_iam_member.ai_agent_streamlit_secrets_accessor" in ui_block
 
 
 def test_cloud_run_deployer_least_privilege_and_wif_binding() -> None:
