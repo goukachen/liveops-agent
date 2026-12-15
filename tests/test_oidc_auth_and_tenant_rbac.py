@@ -734,11 +734,14 @@ def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protec
         assert parsed_cfg["owner_id"] == uid_a
         assert parsed_cfg["member_ids"] == [uid_b]
 
-        # Newly created game becomes active for User A
+        # Newly created game becomes active for User A and renders main workspace without modal
         assert at.session_state["active_game_id"] == "alpha_quest"
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
         assert any("Alpha Quest" in t.value for t in at.title)
 
-        # Now User B logs in -> sees alpha_quest (read-only collaborator) & game_b (owner),
+        # Now User B logs in -> opens BYOC modal via sidebar without leaving Dashboard,
+        # sees alpha_quest (read-only collaborator) & game_b (owner),
         # never star_odyssey or chrono_quest!
         at_b = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
         at_b.user = {
@@ -748,10 +751,11 @@ def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protec
         }
         at_b.run()
         assert not at_b.exception
-        at_b.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        at_b.sidebar.button(key="sidebar_new_game_btn").click().run()
         assert not at_b.exception
-        at_b.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_BYOC).run()
-        assert not at_b.exception
+        assert at_b.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
+        assert at_b.session_state["onboarding_dialog_open"] is True
+        assert len(at_b.get("dialog")) == 1
 
         btn_keys_b = {b.key for b in at_b.button}
         # User B can manage game_b, CANNOT edit/delete alpha_quest (read-only member)
@@ -763,6 +767,15 @@ def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protec
         assert "onb_switch_star_odyssey" not in btn_keys_b
         assert "onb_switch_chrono_quest" not in btn_keys_b
         assert "onb_switch_aether_chronicle" not in btn_keys_b
+
+        # Switching game from inside modal closes modal and switches active tenant
+        assert at_b.session_state["active_game_id"] == "alpha_quest"
+        assert at_b.button(key="onb_switch_alpha_quest").disabled is True
+        at_b.button(key="onb_switch_game_b").click().run()
+        assert not at_b.exception
+        assert at_b.session_state["active_game_id"] == "game_b"
+        assert at_b.session_state["onboarding_dialog_open"] is False
+        assert len(at_b.get("dialog")) == 0
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()
@@ -804,19 +817,23 @@ def test_apptest_e2e_admin_claims_and_reassigns_legacy_unowned_tenant(
         assert not at.exception
         assert not at.error
 
-        # Admin sees chrono_quest, aether_chronicle & star_odyssey; opens Ops -> edits star_odyssey
-        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        # Admin sees static + unowned tenants; opens BYOC modal -> edits star_odyssey
         at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert not at.exception
+        assert at.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
+        assert at.session_state["onboarding_dialog_open"] is True
         assert "onb_edit_star_odyssey" in {b.key for b in at.button}
 
         at.button(key="onb_edit_star_odyssey").click().run()
         assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is True
         assert "onb_claim_owner_btn" in {b.key for b in at.button}
         assert "onb_reassign_owner_btn" in {b.key for b in at.button}
 
-        # 1. Admin clicks 自分が引き継ぐ
+        # 1. Admin clicks 自分が引き継ぐ (modal stays open)
         at.button(key="onb_claim_owner_btn").click().run()
         assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is True
         cfg_path = tmp_path / "ws" / "tenants" / "star_odyssey" / "config.json"
         raw_after_claim = cfg_path.read_text(encoding="utf-8")
         assert "admin@example.com" not in raw_after_claim
@@ -826,10 +843,16 @@ def test_apptest_e2e_admin_claims_and_reassigns_legacy_unowned_tenant(
         at.text_input(key="onb_reassign_owner_email").set_value("new.owner@example.com").run()
         at.button(key="onb_reassign_owner_btn").click().run()
         assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is True
         raw_after_reassign = cfg_path.read_text(encoding="utf-8")
         assert "new.owner@example.com" not in raw_after_reassign
         assert "admin@example.com" not in raw_after_reassign
         assert json.loads(raw_after_reassign)["owner_id"] == new_owner_uid
+
+        at.button(key="onb_close_dialog_btn").click().run()
+        assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()
@@ -1024,7 +1047,7 @@ def test_cloud_run_bare_imports_have_no_circular_import_and_tenant_config_is_lig
 
 
 # ---------------------------------------------------------------------------
-# 7. Copilot Mid-Turn Persistence, Retry Flow, & Ops 4-Subtab UX Tests
+# 7. Copilot Mid-Turn Persistence, Retry Flow, & Ops 3-Subtab / BYOC Modal UX Tests
 # ---------------------------------------------------------------------------
 
 
@@ -1220,11 +1243,11 @@ def test_run_submitted_turn_persists_user_msg_before_llm_and_retries_without_dup
         st.cache_resource.clear()
 
 
-def test_ops_view_four_subtabs_onboarding_auto_focus_and_pure_japanese(
+def test_ops_view_three_subtabs_stale_fallback_and_byoc_modal_dialog(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify 4 Ops subtabs, onboarding_panel_expanded auto-focus, and pure Japanese labels."""
+    """Verify 3 Ops subtabs (no BYOC), stale section fallback, and BYOC modal lifecycle."""
     monkeypatch.setenv("ENABLE_OIDC_LOGIN", "false")
     monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
     monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
@@ -1232,12 +1255,13 @@ def test_ops_view_four_subtabs_onboarding_auto_focus_and_pure_japanese(
     monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_ops")
     monkeypatch.setattr(dashboard_data.bigquery, "Client", lambda **kwargs: MagicMock())
 
-    expected_sections = [
+    assert not hasattr(app, "OPS_SECTION_BYOC")
+    expected_sections = (
         app.OPS_SECTION_FINOPS,
-        app.OPS_SECTION_BYOC,
         app.OPS_SECTION_SECURITY,
         app.OPS_SECTION_MEMORY,
-    ]
+    )
+    assert app.OPS_SECTIONS == expected_sections
     for label in expected_sections:
         assert not (_SIMPLIFIED_ONLY_CHARS & set(label)), f"Non-Japanese char in {label}"
 
@@ -1246,6 +1270,29 @@ def test_ops_view_four_subtabs_onboarding_auto_focus_and_pure_japanese(
     try:
         at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15).run()
         assert not at.exception
+        assert at.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
+
+        # Clicking sidebar_new_game_btn on Dashboard opens modal without leaving Dashboard
+        at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert not at.exception
+        assert at.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
+        assert at.session_state["onboarding_dialog_open"] is True
+        dialogs = at.get("dialog")
+        assert len(dialogs) == 1
+        assert dialogs[0].proto.dialog.is_open is True
+        assert "onb_save_btn" in {b.key for b in at.button}
+        assert "onb_close_dialog_btn" in {b.key for b in at.button}
+
+        # Closing via 閉じる button resets onboarding_dialog_open and stays on Dashboard
+        at.button(key="onb_close_dialog_btn").click().run()
+        assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
+        assert at.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
+
+        # Switch to 運用・FinOps and verify exactly 3 sections and zero inline BYOC controls
         at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
         assert not at.exception
         assert not at.error
@@ -1253,16 +1300,14 @@ def test_ops_view_four_subtabs_onboarding_auto_focus_and_pure_japanese(
         ops_ctrl = at.segmented_control(key="ops_subtab")
         assert list(ops_ctrl.options) == [
             ":material/monitoring: コスト・稼働監視",
-            ":material/add_business: ゲーム接続・管理 (BYOC)",
             ":material/verified_user: セキュリティ・指標辞書",
             ":material/psychology: 長期メモリ管理",
         ]
         assert ops_ctrl.value == app.OPS_SECTION_FINOPS
         assert at.session_state["ops_active_section"] == app.OPS_SECTION_FINOPS
 
-        # Cycle through all 4 subtabs and verify pure-Japanese rendered text & expected elements
+        # Cycle through all 3 subtabs and verify pure-Japanese rendered text & zero BYOC widgets
         for section in (
-            app.OPS_SECTION_BYOC,
             app.OPS_SECTION_SECURITY,
             app.OPS_SECTION_MEMORY,
             app.OPS_SECTION_FINOPS,
@@ -1271,6 +1316,10 @@ def test_ops_view_four_subtabs_onboarding_auto_focus_and_pure_japanese(
             assert not at.exception
             assert not at.error
             assert at.session_state["ops_active_section"] == section
+            btn_keys = {b.key for b in at.button}
+            assert "onb_save_btn" not in btn_keys
+            assert "onb_bq_test_btn" not in btn_keys
+            assert "onb_display_name" not in {t.key for t in at.text_input}
 
             rendered_text = "\n".join(
                 [el.value for el in at.main.caption]
@@ -1281,20 +1330,62 @@ def test_ops_view_four_subtabs_onboarding_auto_focus_and_pure_japanese(
             bad_chars = _SIMPLIFIED_ONLY_CHARS & set(rendered_text)
             assert not bad_chars, f"Simplified Chinese chars {sorted(bad_chars)} in {section}"
 
-        # Verify onboarding_panel_expanded=True auto-switches ops_active_section to BYOC
-        assert at.segmented_control(key="ops_subtab").value == app.OPS_SECTION_FINOPS
-        at.session_state["onboarding_panel_expanded"] = True
+        # Verify stale removed ops_active_section / ops_subtab falls back to OPS_SECTION_FINOPS
+        at.session_state["ops_active_section"] = "ゲーム接続・管理 (BYOC)"
+        at.session_state["ops_subtab"] = "ゲーム接続・管理 (BYOC)"
         at.run()
         assert not at.exception
-        assert at.segmented_control(key="ops_subtab").value == app.OPS_SECTION_BYOC
-        assert at.session_state["ops_active_section"] == app.OPS_SECTION_BYOC
-        assert "onb_save_btn" in {b.key for b in at.button}
+        assert not at.error
+        assert at.segmented_control(key="ops_subtab").value == app.OPS_SECTION_FINOPS
+        assert at.session_state["ops_active_section"] == app.OPS_SECTION_FINOPS
 
-        # Verify user can freely switch back after onboarding_panel_expanded is consumed
-        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_MEMORY).run()
+        # Verify switching active game via sidebar menu closes open dialog cleanly
+        at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
+        at.sidebar.get("menu_button")[0].click("aether_chronicle").run()
         assert not at.exception
-        assert at.segmented_control(key="ops_subtab").value == app.OPS_SECTION_MEMORY
-        assert len(at.main.info) >= 1
+        assert at.session_state["active_game_id"] == "aether_chronicle"
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+def test_oidc_logout_clears_onboarding_dialog_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify OIDC logout clears onboarding_dialog_open and closes the BYOC modal."""
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    monkeypatch.setenv("ADMIN_EMAILS", "admin@example.com")
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "admin_only")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_logout")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_logout")
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", lambda **kwargs: MagicMock())
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at.user = {
+            "is_logged_in": True,
+            "email": "admin@example.com",
+            "name": "Ops Admin",
+        }
+        at.run()
+        assert not at.exception
+
+        at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
+        assert len(at.get("dialog")) == 1
+
+        at.sidebar.button(key="oidc_logout_btn").click().run()
+        assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()

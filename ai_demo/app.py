@@ -87,12 +87,10 @@ VIEW_OPS = "運用・FinOps"
 APP_VIEWS: tuple[str, ...] = (VIEW_DASHBOARD, VIEW_COPILOT, VIEW_OPS)
 
 OPS_SECTION_FINOPS = "コスト・稼働監視"
-OPS_SECTION_BYOC = "ゲーム接続・管理 (BYOC)"
 OPS_SECTION_SECURITY = "セキュリティ・指標辞書"
 OPS_SECTION_MEMORY = "長期メモリ管理"
 OPS_SECTIONS: tuple[str, ...] = (
     OPS_SECTION_FINOPS,
-    OPS_SECTION_BYOC,
     OPS_SECTION_SECURITY,
     OPS_SECTION_MEMORY,
 )
@@ -471,6 +469,7 @@ def _switch_active_tenant(
     st.session_state["current_session"] = _create_empty_session(actor_id)
     st.session_state.pop("copilot_retry_pending_turn", None)
     st.session_state.pop("copilot_failed_job_notice", None)
+    st.session_state["onboarding_dialog_open"] = False
     _clear_distill_state()
     _dashboard_view.clear_dashboard_cache()
     st.rerun()
@@ -978,10 +977,9 @@ def _format_view_label(view: str) -> str:
 
 
 def _format_ops_section_label(section: str) -> str:
-    """Attach Material Symbols icons to the 4 Ops & FinOps sub-navigation sections."""
+    """Attach Material Symbols icons to the 3 Ops & FinOps sub-navigation sections."""
     icons = {
         OPS_SECTION_FINOPS: ":material/monitoring:",
-        OPS_SECTION_BYOC: ":material/add_business:",
         OPS_SECTION_SECURITY: ":material/verified_user:",
         OPS_SECTION_MEMORY: ":material/psychology:",
     }
@@ -1267,17 +1265,14 @@ def _render_sidebar(
                         st.caption(f"**GCP Project:** `{override_project}`")
 
         if st.button(
-            "+ 新規ゲーム接続",
+            "ゲーム接続・管理",
             key="sidebar_new_game_btn",
             icon=":material/add_business:",
             width="stretch",
             type="secondary",
         ):
             _onboarding_view.reset_onboarding_form()
-            st.session_state["active_view"] = VIEW_OPS
-            st.session_state["onboarding_panel_expanded"] = True
-            st.session_state["ops_active_section"] = OPS_SECTION_BYOC
-            st.session_state["ops_subtab"] = OPS_SECTION_BYOC
+            st.session_state["onboarding_dialog_open"] = active_tenant is not None
             st.rerun()
 
         if principal is not None:
@@ -1308,7 +1303,7 @@ def _render_sidebar(
                     st.session_state.pop("copilot_failed_job_notice", None)
                     st.session_state.pop("ops_active_section", None)
                     st.session_state.pop("ops_subtab", None)
-                    st.session_state.pop("onboarding_panel_expanded", None)
+                    st.session_state["onboarding_dialog_open"] = False
                     _clear_distill_state()
                     _onboarding_view.reset_onboarding_form()
                     st.logout()
@@ -2925,6 +2920,66 @@ def _render_copilot_view(
         )
 
 
+def _close_onboarding_dialog() -> None:
+    """Close the BYOC onboarding modal dialog."""
+    st.session_state["onboarding_dialog_open"] = False
+
+
+@st.dialog(
+    "ゲーム接続・テナント管理 (BYOC)",
+    width="large",
+    icon=":material/add_business:",
+    on_dismiss=_close_onboarding_dialog,
+)
+def _open_onboarding_dialog(
+    *,
+    registry_store: _tenant_registry_store.TenantRegistryStore,
+    active_game_id: str,
+    actor_id: str,
+    default_project_id: str = "",
+    principal_id: str | None = None,
+    is_admin: bool = False,
+    enforce_ownership: bool = False,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+) -> None:
+    """Render the self-service BYOC onboarding & tenant management modal dialog."""
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(
+            "新しいゲームの BigQuery プロジェクト接続、設定登録、"
+            "およびテナント専用ナレッジベース管理をセルフサービスで実行できます。"
+        )
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="right",
+            width="content",
+            vertical_alignment="center",
+        ):
+            if st.button(
+                "閉じる",
+                key="onb_close_dialog_btn",
+                icon=":material/close:",
+                type="secondary",
+                width="content",
+            ):
+                _close_onboarding_dialog()
+                st.rerun()
+
+    _onboarding_view.render_onboarding_panel(
+        registry_store,
+        active_game_id=active_game_id,
+        on_switch_tenant=lambda gid: _switch_active_tenant(
+            gid,
+            actor_id=actor_id,
+            allowed_game_ids=allowed_game_ids if enforce_ownership else None,
+        ),
+        default_project_id=default_project_id,
+        principal_id=principal_id,
+        is_admin=is_admin,
+        enforce_ownership=enforce_ownership,
+        show_header=False,
+    )
+
+
 def _render_ops_view(
     *,
     tenant_cfg: _tenant_config.TenantConfig,
@@ -2933,26 +2988,19 @@ def _render_ops_view(
     actor_id: str,
     selected_provider: str,
     current_session: dict[str, Any],
-    registry_store: _tenant_registry_store.TenantRegistryStore | None = None,
-    principal: _auth.Principal | None = None,
-    enforce_ownership: bool = False,
-    allowed_game_ids: set[str] | frozenset[str] | None = None,
 ) -> None:
-    """Render sectioned Ops & FinOps workspace: FinOps, BYOC, Guardrails/Metrics, Memory."""
+    """Render sectioned Ops & FinOps workspace: FinOps, Guardrails/Metrics, Memory."""
     st.caption(
-        "AI エージェントの稼働・コスト監視、ゲーム (BYOC) の接続管理、"
-        "セキュリティ設定・指標辞書、および長期メモリを領域別に管理します。"
+        "AI エージェントの稼働・コスト監視、セキュリティ設定・指標辞書、"
+        "および長期メモリを領域別に管理します。"
     )
 
-    st.session_state.setdefault("ops_active_section", OPS_SECTION_FINOPS)
-    if st.session_state.pop("onboarding_panel_expanded", False):
-        st.session_state["ops_active_section"] = OPS_SECTION_BYOC
-        st.session_state["ops_subtab"] = OPS_SECTION_BYOC
-    elif "ops_subtab" not in st.session_state:
-        saved_section = st.session_state.get("ops_active_section", OPS_SECTION_FINOPS)
-        st.session_state["ops_subtab"] = (
-            saved_section if saved_section in OPS_SECTIONS else OPS_SECTION_FINOPS
-        )
+    saved_section = st.session_state.get("ops_active_section", OPS_SECTION_FINOPS)
+    if saved_section not in OPS_SECTIONS:
+        saved_section = OPS_SECTION_FINOPS
+    st.session_state["ops_active_section"] = saved_section
+    if st.session_state.get("ops_subtab") not in OPS_SECTIONS:
+        st.session_state["ops_subtab"] = saved_section
 
     selected_section = st.segmented_control(
         "運用・FinOps セクション切替",
@@ -2997,43 +3045,6 @@ def _render_ops_view(
                         color="orange",
                     )
         _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
-    elif selected_section == OPS_SECTION_BYOC:
-        active_registry = registry_store or _create_tenant_registry_store(store)
-        effective_default_project = os.environ.get("GCP_PROJECT_ID", "").strip()
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.caption(
-                "新しいゲームの BigQuery (BYOC) 接続、ナレッジベース登録、"
-                "および共有メンバー権限を直接管理できます。"
-            )
-            with st.container(
-                horizontal=True,
-                horizontal_alignment="right",
-                width="content",
-                vertical_alignment="center",
-            ):
-                st.badge(
-                    f"対象: {tenant_cfg.display_name}",
-                    icon=":material/sports_esports:",
-                    color="blue",
-                )
-                st.badge(
-                    "BYOC" if tenant_cfg.is_dynamic else "組み込み",
-                    icon=":material/cloud_done:" if tenant_cfg.is_dynamic else ":material/lock:",
-                    color="blue" if tenant_cfg.is_dynamic else "gray",
-                )
-        _onboarding_view.render_onboarding_panel(
-            active_registry,
-            active_game_id=tenant_cfg.game_id,
-            on_switch_tenant=lambda gid: _switch_active_tenant(
-                gid,
-                actor_id=actor_id,
-                allowed_game_ids=allowed_game_ids if enforce_ownership else None,
-            ),
-            default_project_id=effective_default_project,
-            principal_id=principal.principal_id if principal is not None else None,
-            is_admin=principal.is_admin if principal is not None else False,
-            enforce_ownership=enforce_ownership,
-        )
     elif selected_section == OPS_SECTION_SECURITY:
         effective_project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
         has_project = bool(effective_project_id)
@@ -3232,7 +3243,7 @@ def _render_empty_tenant_onboarding(
             width="content",
         ):
             _onboarding_view.reset_onboarding_form()
-            st.session_state["onboarding_panel_expanded"] = True
+            st.session_state["onboarding_dialog_open"] = False
             st.rerun()
 
     effective_default_project = os.environ.get("GCP_PROJECT_ID", "").strip()
@@ -3254,6 +3265,7 @@ def _render_empty_tenant_onboarding(
 
 def main() -> None:
     """Render the Streamlit multi-tenant LiveOps SaaS workspace."""
+    st.session_state.setdefault("onboarding_dialog_open", False)
     oidc_enabled = _auth.is_oidc_login_enabled()
     principal: _auth.Principal | None = None
 
@@ -3285,7 +3297,7 @@ def main() -> None:
             st.session_state.pop("copilot_failed_job_notice", None)
             st.session_state.pop("ops_active_section", None)
             st.session_state.pop("ops_subtab", None)
-            st.session_state.pop("onboarding_panel_expanded", None)
+            st.session_state["onboarding_dialog_open"] = False
             _clear_distill_state()
             _onboarding_view.reset_onboarding_form()
             _dashboard_view.clear_dashboard_cache()
@@ -3559,8 +3571,16 @@ def main() -> None:
             actor_id=actor_id,
             selected_provider=selected_provider,
             current_session=current_session,
-            registry_store=registry_store,
-            principal=principal,
+        )
+
+    if st.session_state.get("onboarding_dialog_open"):
+        _open_onboarding_dialog(
+            registry_store=registry_store or _create_tenant_registry_store(store),
+            active_game_id=tenant_cfg.game_id,
+            actor_id=actor_id,
+            default_project_id=os.environ.get("GCP_PROJECT_ID", "").strip(),
+            principal_id=principal.principal_id if principal is not None else None,
+            is_admin=principal.is_admin if principal is not None else False,
             enforce_ownership=enforce_ownership,
             allowed_game_ids=allowed_ids,
         )

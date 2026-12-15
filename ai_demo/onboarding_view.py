@@ -672,15 +672,17 @@ def render_onboarding_panel(
     is_admin: bool = False,
     enforce_ownership: bool = False,
     static_access_mode: str | None = None,
+    show_header: bool = True,
 ) -> None:
     """Render pure-Japanese 3-step BYOC tenant onboarding & RBAC management console."""
     _ensure_form_defaults()
 
-    st.subheader("ゲーム接続・テナント管理 (BYOC)", anchor=False)
-    st.caption(
-        "新しいゲームの BigQuery プロジェクト接続、設定登録、"
-        "およびテナント専用ナレッジベース管理をセルフサービスで実行できます。"
-    )
+    if show_header:
+        st.subheader("ゲーム接続・テナント管理 (BYOC)", anchor=False)
+        st.caption(
+            "新しいゲームの BigQuery プロジェクト接続、設定登録、"
+            "およびテナント専用ナレッジベース管理をセルフサービスで実行できます。"
+        )
 
     owner_notice = str(st.session_state.get("onb_last_owner_notice", "") or "")
     if owner_notice:
