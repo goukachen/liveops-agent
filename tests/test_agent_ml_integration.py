@@ -884,6 +884,7 @@ def test_streamlit_apptest_chat_turn_and_hitl_distillation_offline(
     }
 
     monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("ENABLE_BACKGROUND_COPILOT", "false")
     monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(pkg_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
     monkeypatch.setattr(bigquery_mod, "Client", lambda **kwargs: MagicMock())

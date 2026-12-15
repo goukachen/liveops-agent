@@ -549,6 +549,7 @@ def test_apptest_dashboard_rendering_cache_refresh_and_view_isolation(
     import ai_demo.react_liveops_agent as pkg_react_liveops_agent
 
     monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("ENABLE_BACKGROUND_COPILOT", "false")
     monkeypatch.setenv("GCP_PROJECT_ID", DUMMY_PROJECT_ID)
     monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-gemini-key")
     monkeypatch.delenv("BQ_LOCATION", raising=False)

@@ -565,6 +565,7 @@ def test_app_fast_mode_error_telemetry_and_ui_tokens_cost_trace_display(
 
     monkeypatch.setattr(react_liveops_agent, "run_react_agent", _fake_react)
     monkeypatch.setattr(plain_react_liveops_agent, "run_react_agent", _fake_react)
+    monkeypatch.setenv("ENABLE_BACKGROUND_COPILOT", "false")
 
     st.cache_data.clear()
     st.cache_resource.clear()

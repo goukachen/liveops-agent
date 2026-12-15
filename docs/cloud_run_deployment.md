@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **Terraform 开关** | `enable_cloud_run = false`、`enable_iap = false`、`enable_oidc_login = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；按需开启 Cloud Run、原生 IAP 与 Google OIDC 应用内登录。 |
 | **`liveops-mcp-server`** | `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（默认）+ 严格 `ai-agent-reader` OIDC IAM / 可选 `MCP_AUTH_TOKEN` | `roles/run.invoker` **仅授予 `ai-agent-reader` SA（严禁 `allUsers`）**，客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token）；因无 Direct VPC Egress / VPC Connector 时 `INGRESS_TRAFFIC_INTERNAL_ONLY` 会导致 `agent-ui` 请求被 Cloud Run 前端直接以 HTTP 404 拦截，默认采用 `INGRESS_TRAFFIC_ALL` + 严格 OIDC IAM；仅当为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 后才开启 `INGRESS_TRAFFIC_INTERNAL_ONLY`。服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
-| **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**） | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true` 与 `TRUST_IAP_HEADERS=true`）。 |
+| **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**）+ `session_affinity = true` | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；`template` 块启用 `session_affinity = true` 确保 AI コパイロット 后台任务线程与浏览器 WebSocket / 2 秒局部轮询始终路由至同一容器实例；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true` 与 `TRUST_IAP_HEADERS=true`）。 |
 | **弹性缩容（Scale-to-Zero）** | `min_instance_count = 0`，`max_instance_count = 2` | 闲时自动缩容至 0 实例，避免空转计费。 |
 | **Secret Manager** | 仅 Terraform 创建密钥容器（**严禁 `secret_version`**） | 副本锁定日本区 `asia-northeast1`，仅向 `ai-agent-reader` 授予资源级 `roles/secretmanager.secretAccessor`；真实 API Key 由运维人员通过 CLI 写入。 |
 | **OIDC 无密钥部署** | `cloud-run-deployer` SA + GitHub WIF | 仅授予仓库级 `artifactregistry.writer`、项目级 `run.developer`、`ai-agent-reader` 级 `iam.serviceAccountUser` 与本仓库 WIF 绑定，**零静态 JSON 密钥**。 |
@@ -248,6 +248,7 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
 | **`TRUST_IAP_HEADERS`** | `agent-ui` | 当 `REQUIRE_AUTH_HEADER=true` 时默认 `true`，否则 `false` | 显式控制是否采信 `X-Goog-Authenticated-User-Email`；为 `false` 时完全忽略该请求头（保留下拉框），防止非 IAP 反代场景伪造头锁定身份。`X-Goog-IAP-JWT-Assertion` 签名校验作为后续可选项保留。 |
 | **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | JSON 映射 `{"<EMAIL>": "<actor_id>"}`，仅支持白名单 `ACTOR_ROLES`；未命中则回退 `default_operator`。 |
+| **`ENABLE_BACKGROUND_COPILOT`** | `agent-ui` | `true` | 是否开启 AI コパイロット 后台异步执行（切换 Tab / 浏览看板期间持续在后台运行，并通过按需 `@st.fragment(run_every="2s")` 局部轮询自动回填结果；配合 `liveops-agent-ui` 的 `session_affinity = true` 确保同一浏览器会话始终命中同一实例与内存任务管理器）。设为 `false` 时回退为阻塞式同步执行。 |
 | **`AGENT_MAX_INPUT_TOKENS`** | `agent-ui` | `80000` | 单次 ReAct 请求累计输入 Token 软上限；达到后停止工具循环并进入最终合成（非法值自动回退 `80000`）。 |
 | **`ENABLE_DETERMINISTIC_ROUTING`** | `agent-ui` | `true` | 是否开启单一语义指标确定性提示路由（命中且无多跳关键词/附件时注入 `canonical_sql` 并将 `max_steps` 收紧为 `min(max_steps, 3)`，仍受全部 SQL 护栏约束）。 |
 | **`ALLOW_EXTERNAL_LLM_FALLBACK`** | `agent-ui` | 租户配置（`chrono_quest` 默认 `true`） | 可在运行时覆盖 `games/<game_id>/config.yaml` 的 `allow_external_llm_fallback`；设为 `false` 时 Gemini 503/429/超时不切往 DeepSeek。 |

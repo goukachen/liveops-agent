@@ -1156,6 +1156,7 @@ def test_run_submitted_turn_persists_user_msg_before_llm_and_retries_without_dup
     # 3. Fresh AppTest E2E: failure keeps question + shows retry button + retry succeeds cleanly
     monkeypatch.undo()
     monkeypatch.setenv("ENABLE_OIDC_LOGIN", "false")
+    monkeypatch.setenv("ENABLE_BACKGROUND_COPILOT", "false")
     monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
     monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
