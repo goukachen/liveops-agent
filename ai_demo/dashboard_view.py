@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -577,13 +576,10 @@ def render_dashboard(
                 clear_dashboard_cache()
                 st.rerun()
 
-    project_id = (getattr(tenant_cfg, "gcp_project_id", "") or "").strip() or os.environ.get(
-        "GCP_PROJECT_ID", ""
-    ).strip()
-    bq_location = (
-        (getattr(tenant_cfg, "bq_location", "") or "").strip()
-        or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip()
-        or DEFAULT_BQ_LOCATION
+    project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
+    bq_location = _tenant_config.resolve_effective_bq_location(
+        tenant_cfg,
+        default_location=DEFAULT_BQ_LOCATION,
     )
 
     bundle = load_dashboard_bundle_with_cache(

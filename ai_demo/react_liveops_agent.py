@@ -1382,7 +1382,18 @@ def run_react_agent(
 
     active_backend = resolve_tool_backend(tool_backend)
 
-    resolved_project_id = (project_id or os.environ.get("GCP_PROJECT_ID", "")).strip()
+    resolved_tenant_hint = (
+        getattr(tool_executor, "tenant_config", None) if tool_executor is not None else None
+    ) or tenant_config
+    if resolved_tenant_hint is None and not (project_id or "").strip():
+        try:
+            resolved_tenant_hint = _tenant_config.load_tenant_config(game_id=game_id)
+        except (FileNotFoundError, ValueError):
+            resolved_tenant_hint = None
+
+    resolved_project_id = (project_id or "").strip() or _tenant_config.resolve_effective_project_id(
+        resolved_tenant_hint
+    )
     if not resolved_project_id:
         resolved_project_id = _require_env("GCP_PROJECT_ID")
 

@@ -1220,11 +1220,19 @@ def main() -> None:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    project_id = _require_env("GCP_PROJECT_ID")
+    try:
+        tenant_cfg = _tenant_config.load_tenant_config()
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
+    if not project_id:
+        project_id = _require_env("GCP_PROJECT_ID")
     if provider == "gemini":
         _require_env("GEMINI_API_KEY")
         primary_display = f"{provider} ({_get_gemini_model()})"
-        fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback()
+        fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback(tenant_cfg)
         fallback_enabled = fallback_allowed and bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
         if not fallback_allowed:
             fallback_display = "Disabled (external LLM fallback disallowed)"
@@ -1245,7 +1253,6 @@ def main() -> None:
         print(f"Error loading marts metadata: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    tenant_cfg = _tenant_config.load_tenant_config()
     bq_client = bigquery.Client(project=project_id, location=bq_location)
 
     print("=" * 64)

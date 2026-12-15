@@ -248,6 +248,7 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
 | **`TRUST_IAP_HEADERS`** | `agent-ui` | 当 `REQUIRE_AUTH_HEADER=true` 时默认 `true`，否则 `false` | 显式控制是否采信 `X-Goog-Authenticated-User-Email`；为 `false` 时完全忽略该请求头（保留下拉框），防止非 IAP 反代场景伪造头锁定身份。`X-Goog-IAP-JWT-Assertion` 签名校验作为后续可选项保留。 |
 | **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | JSON 映射 `{"<EMAIL>": "<actor_id>"}`，仅支持白名单 `ACTOR_ROLES`；未命中则回退 `default_operator`。 |
+| **`TENANT_PROJECT_OVERRIDES`** | `agent-ui` | 空 | 运行时 JSON 映射 `{"aether_chronicle": "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"}`，将内置静态租户透明路由至各自独立 GCP 项目（不写入仓库配置文件）。解析优先级：`BYOC gcp_project_id` > `TENANT_PROJECT_OVERRIDES[game_id]` > `GCP_PROJECT_ID`；目标项目与默认 `GCP_PROJECT_ID` 不同时自动安全切换至 `local` 隔离执行器。 |
 | **`ENABLE_BACKGROUND_COPILOT`** | `agent-ui` | `true` | 是否开启 AI コパイロット 后台异步执行（切换 Tab / 浏览看板期间持续在后台运行，并通过按需 `@st.fragment(run_every="2s")` 局部轮询自动回填结果；配合 `liveops-agent-ui` 的 `session_affinity = true` 确保同一浏览器会话始终命中同一实例与内存任务管理器）。设为 `false` 时回退为阻塞式同步执行。 |
 | **`AGENT_MAX_INPUT_TOKENS`** | `agent-ui` | `80000` | 单次 ReAct 请求累计输入 Token 软上限；达到后停止工具循环并进入最终合成（非法值自动回退 `80000`）。 |
 | **`ENABLE_DETERMINISTIC_ROUTING`** | `agent-ui` | `true` | 是否开启单一语义指标确定性提示路由（命中且无多跳关键词/附件时注入 `canonical_sql` 并将 `max_steps` 收紧为 `min(max_steps, 3)`，仍受全部 SQL 护栏约束）。 |
