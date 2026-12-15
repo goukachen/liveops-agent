@@ -30,9 +30,13 @@ import onboarding_view as plain_onboarding_view  # noqa: E402
 import ai_demo.app as app  # noqa: E402
 import ai_demo.auth as auth  # noqa: E402
 import ai_demo.dashboard_data as dashboard_data  # noqa: E402
+import ai_demo.dashboard_view as dashboard_view  # noqa: E402
 import ai_demo.memory_store as memory_store  # noqa: E402
+import ai_demo.onboarding_view as onboarding_view  # noqa: E402
+import ai_demo.react_liveops_agent as react_liveops_agent  # noqa: E402
 import ai_demo.tenant_config as tenant_config  # noqa: E402
 import ai_demo.tenant_registry_store as tenant_registry_store  # noqa: E402
+import ai_demo.text_to_sql_demo as text_to_sql_demo  # noqa: E402
 
 _SIMPLIFIED_ONLY_CHARS = set(
     "据连游戏删编创读选输详态权领变对错题该实业计统汇价费资键"
@@ -717,6 +721,7 @@ def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protec
         # Create User A's first game via the inline onboarding wizard
         at.text_input(key="onb_display_name").set_value("Alpha Quest").run()
         at.text_input(key="onb_game_id").set_value("alpha_quest").run()
+        at.text_input(key="onb_gcp_project_id").set_value("eval-dummy-project").run()
         at.text_input(key="onb_new_member_email").set_value("user_b@example.com").run()
         at.button(key="onb_add_member_btn").click().run()
         assert not at.exception
@@ -1386,6 +1391,510 @@ def test_oidc_logout_clears_onboarding_dialog_open(
         assert not at.exception
         assert at.session_state["onboarding_dialog_open"] is False
         assert len(at.get("dialog")) == 0
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+# ---------------------------------------------------------------------------
+# 8. Host Fallback Protection, KB-Only Mode, & High-Contrast Required Form UX
+# ---------------------------------------------------------------------------
+
+
+def test_host_project_fallback_guard_and_kb_only_red_team(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure non-admin OIDC KB-only dynamic tenant never touches host GCP_PROJECT_ID."""
+    import background_jobs as plain_background_jobs
+    import react_liveops_agent as plain_react_liveops_agent
+    import text_to_sql_demo as plain_text_to_sql_demo
+
+    monkeypatch.setenv("GCP_PROJECT_ID", "sensitive-host-project")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "admin_only")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.delenv("ADMIN_EMAILS", raising=False)
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_kb")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_kb")
+
+    # 1. Config-layer guard checks
+    uid_user = auth.derive_principal_id("kb_user@example.com")
+    kb_rec = tenant_registry_store.DynamicTenantRecord(
+        game_id="kb_only_quest",
+        display_name="KB Only Quest",
+        gcp_project_id="",
+        owner_id=uid_user,
+    )
+    kb_cfg = tenant_config.build_dynamic_tenant_config(
+        kb_rec,
+        kb_docs=[("vip_sop.md", "KB_ONLY_SECRET_RULE: VIP SLA is 2 hours.")],
+    )
+    byoc_rec = tenant_registry_store.DynamicTenantRecord(
+        game_id="byoc_quest",
+        display_name="BYOC Quest",
+        gcp_project_id="eval-dummy-project",
+        owner_id=uid_user,
+    )
+    byoc_cfg = tenant_config.build_dynamic_tenant_config(byoc_rec)
+    static_cfg = tenant_config.load_tenant_config("chrono_quest")
+
+    assert (
+        tenant_config.is_host_project_fallback_allowed(
+            kb_cfg, is_admin=False, enforce_ownership=True
+        )
+        is False
+    )
+    assert (
+        tenant_config.is_host_project_fallback_allowed(
+            kb_cfg, is_admin=True, enforce_ownership=True
+        )
+        is True
+    )
+    assert (
+        tenant_config.is_host_project_fallback_allowed(
+            kb_cfg, is_admin=False, enforce_ownership=False
+        )
+        is True
+    )
+    assert (
+        tenant_config.is_host_project_fallback_allowed(
+            static_cfg, is_admin=False, enforce_ownership=True
+        )
+        is True
+    )
+
+    assert tenant_config.resolve_effective_project_id(kb_cfg, allow_host_fallback=False) == ""
+    assert (
+        tenant_config.resolve_effective_project_id(kb_cfg, allow_host_fallback=True)
+        == "sensitive-host-project"
+    )
+    assert (
+        tenant_config.resolve_effective_project_id(byoc_cfg, allow_host_fallback=False)
+        == "eval-dummy-project"
+    )
+    assert tenant_config.is_kb_only_tenant(kb_cfg, is_admin=False, enforce_ownership=True) is True
+    assert tenant_config.is_kb_only_tenant(kb_cfg, is_admin=True, enforce_ownership=True) is False
+    assert (
+        tenant_config.is_kb_only_tenant(byoc_cfg, is_admin=False, enforce_ownership=True) is False
+    )
+
+    # Seed tenant + isolated KB in local workspace
+    store = tenant_registry_store.TenantRegistryStore(
+        local_dir=tmp_path / "ws_kb",
+        project_root=PROJECT_ROOT,
+    )
+    store.upsert_tenant(
+        game_id="kb_only_quest",
+        display_name="KB Only Quest",
+        gcp_project_id="",
+        principal_id=uid_user,
+        enforce_ownership=True,
+    )
+    store.save_kb_file(
+        "kb_only_quest",
+        "vip_sop.md",
+        "KB_ONLY_SECRET_RULE: VIP SLA is 2 hours.",
+        principal_id=uid_user,
+        enforce_ownership=True,
+    )
+
+    # BigQuery client / loader MUST NEVER be called in KB-only mode
+    bq_fail = MagicMock(
+        side_effect=AssertionError("BigQuery must NOT be invoked for KB-only non-admin tenant")
+    )
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", bq_fail)
+    monkeypatch.setattr(react_liveops_agent.bigquery, "Client", bq_fail)
+    monkeypatch.setattr(plain_react_liveops_agent.bigquery, "Client", bq_fail)
+    monkeypatch.setattr(app.bigquery, "Client", bq_fail)
+    monkeypatch.setattr(
+        dashboard_view,
+        "load_dashboard_bundle_with_cache",
+        MagicMock(
+            side_effect=AssertionError("load_dashboard_bundle_with_cache must NOT run in KB-only")
+        ),
+    )
+    monkeypatch.setattr(
+        plain_dashboard_view,
+        "load_dashboard_bundle_with_cache",
+        MagicMock(
+            side_effect=AssertionError("load_dashboard_bundle_with_cache must NOT run in KB-only")
+        ),
+    )
+
+    # Also verify LiveOpsToolkit itself refuses BigQuery execution in KB-only mode
+    kb_toolkit = react_liveops_agent.LiveOpsToolkit(
+        bq_client=None,
+        project_id="",
+        tenant_config=kb_cfg,
+        dynamic_kb_docs=kb_cfg.kb_docs_override,
+        kb_only=True,
+    )
+    assert "Knowledge Base Only Mode" in kb_toolkit.execute_readonly_bigquery("SELECT 1")
+    health_payload = json.loads(kb_toolkit.check_platform_health())
+    assert health_payload["mode"] == "kb_only"
+    assert health_payload["bigquery_connected"] is False
+    assert "KB_ONLY_SECRET_RULE" in kb_toolkit.search_internal_knowledge("VIP SLA")
+
+    # 2. AppTest: Dashboard + Ops + Sync ReAct Copilot + Sync Fast Mode in KB-only mode
+    monkeypatch.setenv("ENABLE_BACKGROUND_COPILOT", "false")
+    captured_react_prompts: list[str] = []
+
+    def _fake_kb_react_gemini(
+        system_prompt: str,
+        gemini_contents: list[Any],
+        timeout_seconds: float,
+        allow_tools: bool,
+        step_idx: int,
+    ) -> react_liveops_agent._ModelTurnOutput:
+        del timeout_seconds, allow_tools
+        captured_react_prompts.append(system_prompt)
+        if step_idx == 1:
+            return react_liveops_agent._ModelTurnOutput(
+                text="",
+                tool_calls=[
+                    {
+                        "call_id": "kb_1",
+                        "name": "search_internal_knowledge",
+                        "arguments": {"query": "VIP SLA"},
+                    }
+                ],
+            )
+        assert "KB_ONLY_SECRET_RULE" in str(gemini_contents)
+        return react_liveops_agent._ModelTurnOutput(
+            text="社内ナレッジベースに基づき、VIP SLA は 2 時間以内です（KB 専用モード）。",
+            tool_calls=[],
+        )
+
+    for mod in (react_liveops_agent, plain_react_liveops_agent):
+        monkeypatch.setattr(mod, "_step_gemini", _fake_kb_react_gemini)
+
+    captured_fast_prompts: list[str] = []
+
+    def _fake_kb_fast_llm(
+        prompt: str,
+        temperature: float = 0.0,
+        provider: str | None = None,
+        timeout_seconds: float | None = None,
+        tenant_config: tenant_config.TenantConfig | None = None,
+    ) -> text_to_sql_demo.LLMResult:
+        del temperature, provider, timeout_seconds, tenant_config
+        captured_fast_prompts.append(prompt)
+        return text_to_sql_demo.LLMResult(
+            text="Fast モード（KB 専用）：VIP SLA は 2 時間以内です。",
+            provider="gemini",
+            model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+            used_fallback=False,
+        )
+
+    for mod in (text_to_sql_demo, plain_text_to_sql_demo):
+        monkeypatch.setattr(mod, "call_llm_with_meta", _fake_kb_fast_llm)
+        monkeypatch.setattr(
+            mod,
+            "generate_sql_with_meta",
+            MagicMock(side_effect=AssertionError("SQL generation must NOT run in KB-only mode")),
+        )
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at.user = {
+            "is_logged_in": True,
+            "email": "kb_user@example.com",
+            "name": "KB User",
+        }
+        at.run()
+        assert not at.exception
+        assert not at.error
+        bq_fail.assert_not_called()
+
+        # Dashboard displays KB-only card without running BigQuery
+        main_md = "\n".join(m.value for m in at.main.markdown)
+        sidebar_md = "\n".join(m.value for m in at.sidebar.markdown)
+        assert "BigQuery は未接続のため、KPI 集計や BigQuery スキャンは実行されません。" in main_md
+        assert ":green-badge[:material/menu_book: KB 専用]" in main_md
+        assert ":green-badge[:material/menu_book: KB 専用]" in sidebar_md
+        assert ":blue-badge[:material/menu_book: ナレッジベース専用モード]" in main_md
+        sidebar_caps = "\n".join(c.value for c in at.sidebar.caption)
+        assert "sensitive-host-project" not in sidebar_caps
+        assert "KB 専用" in sidebar_caps
+
+        # Ops -> Security view never exposes host project
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_SECURITY).run()
+        assert not at.exception
+        sec_table_text = "\n".join(str(tbl.value) for tbl in at.table)
+        assert "sensitive-host-project" not in sec_table_text
+        assert "ナレッジベース専用モード" in sec_table_text
+
+        # Copilot ReAct mode works in KB-only mode without GCP_PROJECT_ID errors or BQ calls
+        at.segmented_control(key="active_view").set_value(app.VIEW_COPILOT).run()
+        assert not at.exception
+        at.chat_input(key="chat_input").set_value("VIP の対応 SLA を教えて").run()
+        assert not at.exception
+        assert not at.error
+        bq_fail.assert_not_called()
+        assert captured_react_prompts
+        assert all("sensitive-host-project" not in p for p in captured_react_prompts)
+        assert any("ナレッジベース専用モード" in p for p in captured_react_prompts)
+        assert any("VIP SLA は 2 時間以内" in md.value for md in at.chat_message[-1].markdown)
+
+        # Copilot Fast mode works in KB-only mode without SQL or BQ calls
+        at.sidebar.segmented_control(key="execution_mode_control").set_value(app.MODE_FAST).run()
+        at.chat_input(key="chat_input").set_value("Fast モードでも VIP SLA を教えて").run()
+        assert not at.exception
+        assert not at.error
+        bq_fail.assert_not_called()
+        assert len(captured_fast_prompts) == 1
+        assert "KB_ONLY_SECRET_RULE" in captured_fast_prompts[0]
+        assert "sensitive-host-project" not in captured_fast_prompts[0]
+        assert any("Fast モード（KB 専用）" in md.value for md in at.chat_message[-1].markdown)
+
+        # 3. Background Copilot turn in KB-only mode never invokes get_bq_client or host project
+        monkeypatch.setenv("ENABLE_BACKGROUND_COPILOT", "true")
+        plain_background_jobs.reset_copilot_job_manager(wait=True)
+        get_bq_fail = MagicMock(side_effect=AssertionError("get_bq_client must NOT run in KB-only"))
+        monkeypatch.setattr(app, "get_bq_client", get_bq_fail)
+        monkeypatch.setattr(
+            app,
+            "st",
+            SimpleNamespace(
+                session_state={},
+                error=lambda msg: (_ for _ in ()).throw(AssertionError(f"Unexpected error: {msg}")),
+                warning=lambda msg: (_ for _ in ()).throw(
+                    AssertionError(f"Unexpected warning: {msg}")
+                ),
+            ),
+        )
+        ws = memory_store.WorkspaceStore(local_dir=tmp_path / "ws_kb_bg")
+        sess = ws.save_session(uid_user, app._create_empty_session(uid_user))
+        ok_bg = app._submit_background_turn(
+            question_text="バックグラウンド KB 質問",
+            raw_files=[],
+            selected_provider="gemini",
+            selected_mode=app.MODE_FAST,
+            store=ws,
+            actor_id=uid_user,
+            current_session=sess,
+            history_messages=[],
+            game_id="kb_only_quest",
+            tenant_config=kb_cfg,
+            allowed_game_ids={"kb_only_quest"},
+            enforce_ownership=True,
+            allow_host_fallback=False,
+            is_kb_only=True,
+        )
+        assert ok_bg is True
+        mgr = plain_background_jobs.get_copilot_job_manager()
+        jobs = mgr.list_jobs_for_actor(actor_id=uid_user, game_id="kb_only_quest")
+        assert len(jobs) == 1
+        done = mgr.wait_for_job(jobs[0].job_id, actor_id=uid_user, timeout=5.0)
+        assert done is not None
+        assert done.status == "completed"
+        assert done.assistant_msg is not None
+        assert done.assistant_msg["meta"]["kb_only"] is True
+        assert done.assistant_msg["meta"]["bytes_billed_total"] == 0
+        get_bq_fail.assert_not_called()
+        bq_fail.assert_not_called()
+    finally:
+        plain_background_jobs.reset_copilot_job_manager(wait=True)
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+def test_non_admin_oidc_bq_required_interception_kb_only_save_and_edit_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-admin OIDC: BQ mode requires project_id; KB-only mode saves '' and auto-restores."""
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "admin_only")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", "sensitive-host-project")
+    monkeypatch.delenv("ADMIN_EMAILS", raising=False)
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_onb")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_onb")
+
+    bq_spy = MagicMock(side_effect=AssertionError("BigQuery must NOT run for empty project ID"))
+    monkeypatch.setattr(dashboard_data.bigquery, "Client", bq_spy)
+    monkeypatch.setattr(tenant_registry_store.bigquery, "Client", bq_spy)
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at.user = {
+            "is_logged_in": True,
+            "email": "creator@example.com",
+            "name": "Game Creator",
+        }
+        at.run()
+        assert not at.exception
+        assert not at.error
+
+        # Default mode is BigQuery connection mode (required for non-admin)
+        mode_ctrl = at.segmented_control(key="onb_connection_mode")
+        assert mode_ctrl.value == onboarding_view.CONNECTION_MODE_BQ
+
+        # Inline red reminders appear immediately for empty required fields & static game_id clash
+        at.text_input(key="onb_display_name").set_value("My KB Game").run()
+        at.text_input(key="onb_game_id").set_value("chrono_quest").run()
+        inline_md = "\n".join(m.value for m in at.main.markdown)
+        assert "組み込みテナント名とは別の識別子を指定してください" in inline_md
+        assert "必須項目です：GCP Project ID を入力してください" in inline_md
+        assert len(at.warning) >= 1
+
+        # Fix game_id, keep BQ mode with empty gcp_project_id -> BQ test & Save MUST be blocked
+        at.text_input(key="onb_game_id").set_value("my_kb_game").run()
+        at.button(key="onb_bq_test_btn").click().run()
+        assert not at.exception
+        bq_spy.assert_not_called()
+        assert any("フォールバックが禁止されています" in e.value for e in at.error)
+
+        at.button(key="onb_save_btn").click().run()
+        assert not at.exception
+        assert len(at.error) >= 1
+        cfg_file = tmp_path / "ws_onb" / "tenants" / "my_kb_game" / "config.json"
+        assert not cfg_file.exists()
+
+        # Switch to KB-only mode -> GCP input hidden, green ready notice shown, save succeeds
+        at.segmented_control(key="onb_connection_mode").set_value(
+            onboarding_view.CONNECTION_MODE_KB_ONLY
+        ).run()
+        assert not at.exception
+        assert "onb_gcp_project_id" not in {t.key for t in at.text_input}
+        assert "onb_bq_test_btn" not in {b.key for b in at.button}
+        info_texts = "\n".join(i.value for i in at.info)
+        assert (
+            "BigQuery への接続・クエリ実行は一切行わず、"
+            "ステップ 3 のナレッジベースのみを使用します。" in info_texts
+        )
+        all_md = "\n".join(m.value for m in at.main.markdown)
+        assert (
+            ":green[:material/check_circle: 必須項目はすべて入力済みです。保存できます。]" in all_md
+        )
+
+        at.button(key="onb_save_btn").click().run()
+        assert not at.exception
+        assert not at.error
+        assert cfg_file.is_file()
+        saved_payload = json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert saved_payload["gcp_project_id"] == ""
+        assert saved_payload["owner_id"] == auth.derive_principal_id("creator@example.com")
+
+        # Open modal and click Edit on existing KB-only tenant -> auto-restores KB-only mode
+        at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
+        at.button(key="onb_edit_my_kb_game").click().run()
+        assert not at.exception
+        assert (
+            at.segmented_control(key="onb_connection_mode").value
+            == onboarding_view.CONNECTION_MODE_KB_ONLY
+        )
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+
+
+def test_onboarding_high_contrast_red_required_markers_and_pure_japanese(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify high-contrast step badges, :red[*] labels, inline hints, and pure Japanese."""
+    for rel_path in (
+        "ai_demo/onboarding_view.py",
+        "ai_demo/dashboard_view.py",
+        "ai_demo/app.py",
+        "ai_demo/tenant_config.py",
+        "ai_demo/react_liveops_agent.py",
+        "ai_demo/text_to_sql_demo.py",
+    ):
+        src = (PROJECT_ROOT / rel_path).read_text(encoding="utf-8")
+        assert "use_container_width" not in src, f"use_container_width found in {rel_path}"
+        assert "unsafe_allow_html" not in src, f"unsafe_allow_html found in {rel_path}"
+
+    for rel_path in (
+        "ai_demo/onboarding_view.py",
+        "ai_demo/dashboard_view.py",
+        "ai_demo/app.py",
+        "ai_demo/tenant_config.py",
+        "ai_demo/auth.py",
+        "ai_demo/tenant_registry_store.py",
+    ):
+        src = (PROJECT_ROOT / rel_path).read_text(encoding="utf-8")
+        bad_chars = _SIMPLIFIED_ONLY_CHARS.intersection(src)
+        assert not bad_chars, f"Simplified Chinese chars {sorted(bad_chars)} in {rel_path}"
+
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "true")
+    monkeypatch.setenv("STATIC_TENANT_ACCESS_MODE", "admin_only")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.delenv("ADMIN_EMAILS", raising=False)
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_ui")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_ui")
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15)
+        at.user = {
+            "is_logged_in": True,
+            "email": "ui_user@example.com",
+            "name": "UI User",
+        }
+        at.run()
+        assert not at.exception
+
+        # 1. Top required-field banner
+        info_blob = "\n".join(i.value for i in at.info)
+        assert "赤い :red[*] マークは必須入力項目です。" in info_blob
+
+        # 2. High-contrast step badges (rendered via st.badge -> markdown syntax)
+        md_empty = "\n".join(m.value for m in at.main.markdown)
+        assert ":blue-badge[:material/tune: STEP 1 / 3 · 基本設定]" in md_empty
+        assert ":orange-badge[:material/database: STEP 2 / 3 · データ接続]" in md_empty
+        assert ":green-badge[:material/menu_book: STEP 3 / 3 · ナレッジベース]" in md_empty
+        assert ":red-badge[:material/verified_user: BigQuery 接続（必須）]" in md_empty
+
+        # 3. Required labels with :red[*]
+        text_labels = {t.key: t.label for t in at.text_input}
+        assert text_labels["onb_display_name"] == "ゲーム表示名 :red[*]"
+        assert text_labels["onb_game_id"] == "ゲーム識別子 (game_id) :red[*]"
+        assert text_labels["onb_gcp_project_id"] == "GCP Project ID :red[* 必須]"
+
+        select_labels = {s.key: s.label for s in at.selectbox}
+        assert select_labels["onb_base_currency"] == "基準通貨 :red[*]"
+        assert select_labels["onb_timezone"] == "タイムゾーン :red[*]"
+
+        # 4. Immediate inline red reminders on empty required inputs + invalid formats
+        assert ":red[:material/error: 必須項目です：ゲーム表示名を入力してください。]" in md_empty
+        assert (
+            ":red[:material/error: 必須項目です：半角英小文字・数字・"
+            "アンダースコア（2〜32文字）で入力してください。]" in md_empty
+        )
+        assert ":red[:material/error: 必須項目です：GCP Project ID を入力してください" in md_empty
+        assert "**入力チェック状況**" in md_empty
+        assert len(at.warning) >= 1
+
+        at.text_input(key="onb_gcp_project_id").set_value("Invalid_Proj!").run()
+        md_invalid_proj = "\n".join(m.value for m in at.main.markdown)
+        assert (
+            ":red[:material/error: 形式エラー：6〜30文字の小文字英数字と"
+            "ハイフンのみ指定できます" in md_invalid_proj
+        )
+
+        # 5. Complete all required fields -> green completion message
+        at.text_input(key="onb_display_name").set_value("Prism Saga").run()
+        at.text_input(key="onb_game_id").set_value("prism_saga").run()
+        at.text_input(key="onb_gcp_project_id").set_value("eval-dummy-project").run()
+        md_valid = "\n".join(m.value for m in at.main.markdown)
+        assert (
+            ":green[:material/check_circle: 必須項目はすべて入力済みです。保存できます。]"
+            in md_valid
+        )
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()

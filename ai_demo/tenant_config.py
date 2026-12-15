@@ -717,7 +717,28 @@ def resolve_tenant_project_overrides() -> dict[str, str]:
     return overrides
 
 
-def resolve_effective_project_id(tenant_config: TenantConfig | None = None) -> str:
+def is_host_project_fallback_allowed(
+    tenant_config: TenantConfig | None,
+    *,
+    is_admin: bool = True,
+    enforce_ownership: bool = False,
+) -> bool:
+    """Return False when a non-admin OIDC user's dynamic tenant must not inherit host project."""
+    if (
+        enforce_ownership
+        and not is_admin
+        and tenant_config is not None
+        and bool(getattr(tenant_config, "is_dynamic", False))
+    ):
+        return False
+    return True
+
+
+def resolve_effective_project_id(
+    tenant_config: TenantConfig | None = None,
+    *,
+    allow_host_fallback: bool = True,
+) -> str:
     """Return tenant BYOC gcp_project_id, TENANT_PROJECT_OVERRIDES, or GCP_PROJECT_ID."""
     if tenant_config is not None:
         custom_proj = str(getattr(tenant_config, "gcp_project_id", "") or "").strip()
@@ -728,7 +749,26 @@ def resolve_effective_project_id(tenant_config: TenantConfig | None = None) -> s
             override_proj = resolve_tenant_project_overrides().get(game_id, "").strip()
             if override_proj:
                 return override_proj
+    if not allow_host_fallback:
+        return ""
     return os.environ.get("GCP_PROJECT_ID", "").strip()
+
+
+def is_kb_only_tenant(
+    tenant_config: TenantConfig | None,
+    *,
+    is_admin: bool = True,
+    enforce_ownership: bool = False,
+) -> bool:
+    """Return True when a dynamic tenant has no BigQuery project and runs in KB-only mode."""
+    if tenant_config is None or not bool(getattr(tenant_config, "is_dynamic", False)):
+        return False
+    allow_fallback = is_host_project_fallback_allowed(
+        tenant_config,
+        is_admin=is_admin,
+        enforce_ownership=enforce_ownership,
+    )
+    return resolve_effective_project_id(tenant_config, allow_host_fallback=allow_fallback) == ""
 
 
 def resolve_effective_bq_location(
@@ -753,6 +793,8 @@ __all__ = [
     "get_tenant_auto_insights_log_path",
     "get_tenant_auto_insights_log_relpath",
     "get_tenant_knowledge_base_dir",
+    "is_host_project_fallback_allowed",
+    "is_kb_only_tenant",
     "list_available_tenants",
     "load_registry",
     "load_tenant_config",

@@ -1416,3 +1416,85 @@ def test_switch_active_tenant_and_onboarding_save_delete_clear_dashboard_cache(
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()
+
+
+def test_validate_onboarding_inputs_and_kb_only_dashboard_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify validate_onboarding_inputs rules and render_dashboard KB-only short-circuit."""
+    res_empty = onboarding_view.validate_onboarding_inputs(
+        display_name="",
+        game_id="",
+        edit_game_id="",
+        connection_mode=onboarding_view.CONNECTION_MODE_BQ,
+        gcp_project_id="",
+        require_gcp_project_id=True,
+        static_game_ids=frozenset({"chrono_quest"}),
+    )
+    assert not res_empty.is_valid
+    assert len(res_empty.missing_or_invalid_items) == 3
+
+    res_static_dup = onboarding_view.validate_onboarding_inputs(
+        display_name="Chrono",
+        game_id="chrono_quest",
+        edit_game_id="",
+        connection_mode=onboarding_view.CONNECTION_MODE_KB_ONLY,
+        gcp_project_id="",
+        require_gcp_project_id=False,
+        static_game_ids=frozenset({"chrono_quest"}),
+    )
+    assert not res_static_dup.is_valid
+    assert "組み込みテナント名とは別の識別子を指定してください" in res_static_dup.game_id_error
+    assert res_static_dup.gcp_project_id_error == ""
+
+    res_kb_ok = onboarding_view.validate_onboarding_inputs(
+        display_name="Astral KB",
+        game_id="astral_kb",
+        edit_game_id="",
+        connection_mode=onboarding_view.CONNECTION_MODE_KB_ONLY,
+        gcp_project_id="invalid",
+        require_gcp_project_id=True,
+        static_game_ids=frozenset({"chrono_quest"}),
+    )
+    assert res_kb_ok.is_valid
+
+    monkeypatch.setenv("GCP_PROJECT_ID", "sensitive-host-project")
+    load_fail = MagicMock(side_effect=AssertionError("load_dashboard_bundle_with_cache forbidden"))
+    monkeypatch.setattr(dashboard_view, "load_dashboard_bundle_with_cache", load_fail)
+
+    dyn_cfg = tenant_config.build_dynamic_tenant_config(
+        tenant_registry_store.DynamicTenantRecord(
+            game_id="kb_only_direct",
+            display_name="KB Direct",
+            gcp_project_id="",
+        )
+    )
+
+    class _FakeCtx:
+        def __enter__(self) -> _FakeCtx:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    badges: list[str] = []
+    markdowns: list[str] = []
+    fake_st = type(
+        "_FakeSt",
+        (),
+        {
+            "container": staticmethod(lambda *a, **kw: _FakeCtx()),
+            "badge": staticmethod(lambda label, **kw: badges.append(str(label))),
+            "caption": staticmethod(lambda *a, **kw: None),
+            "markdown": staticmethod(lambda text, **kw: markdowns.append(str(text))),
+        },
+    )()
+    monkeypatch.setattr(dashboard_view, "st", fake_st)
+
+    dashboard_view.render_dashboard(
+        dyn_cfg,
+        allow_host_project_fallback=False,
+    )
+    load_fail.assert_not_called()
+    assert "ナレッジベース専用モード" in badges
+    assert any("BigQuery は未接続のため" in m for m in markdowns)
