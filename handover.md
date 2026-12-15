@@ -21,7 +21,7 @@
 
 ## 阶段产物清单与验证状态
 
-- `[已验证]` **P1 ~ P4 与 Phase 1~3 基础平台闭环（PR #11 ~ #35）**：多租户 dbt 数仓、语义指标层、独立受控只读 MCP Server、多渠道告警通知、Cloud Run IaC、P0 安全与超时加固、P1 上下文裁剪与确定性路由、P2 Token/Cost/Trace 可观测性与 29 条黄金 AI Eval 门禁，均已合入 `main`。
+- `[已验证]` **P1 ~ P4 与 Phase 1~3 基础平台闭环（PR #11 ~ #35，含 PR-2D）**：多租户 dbt 数仓、语义指标层（`metricflow_time_spine`、`semantic_models.yml`、`metrics.yml`）、独立受控只读 MCP Server、多渠道告警通知、Cloud Run IaC、P0 安全与超时加固、P1 上下文裁剪与确定性路由、P2 Token/Cost/Trace 可观测性与 29 条黄金 AI Eval 门禁，均已合入 `main`。
 - `[已验证]` **扁平 SaaS 看板与自助 BYOC 接入（PR #34、PR #36）**：纯日语浅色扁平风 Dashboard（KPI 卡片、7 日 BQML 预测折线、流失分布、关卡失败率、日本 App Store 榜单）与 `ai_demo/tenant_registry_store.py` / `ai_demo/onboarding_view.py` 自助 BYOC 接入向导，已合入 `main`。
 - `[已验证]` **Google OIDC 登录与账号级多租户 RBAC（PR #37 `feat/google-oidc-login-and-tenant-rbac`）**：
   - `pyproject.toml` 升级 `streamlit[auth]`；新增 `ai_demo/auth.py`（`st.login()` / `st.logout()` / `st.user`、`uid_<sha256[:16]>` 不可逆主体 ID、零明文邮箱落盘）；
