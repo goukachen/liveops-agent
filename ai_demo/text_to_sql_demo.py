@@ -1200,6 +1200,74 @@ def summarize_answer(
     ).text
 
 
+def answer_kb_only_with_meta(
+    question: str,
+    provider: str | None = None,
+    game_id: str | None = None,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
+) -> LLMResult:
+    """Answer using only tenant-isolated knowledge base context (zero BigQuery execution)."""
+    tenant_cfg = (
+        tenant_config
+        if tenant_config is not None
+        else _tenant_config.load_tenant_config(game_id=game_id)
+    )
+    tenant_context = format_tenant_context_for_prompt(tenant_cfg)
+    effective_dynamic_docs = (
+        dynamic_kb_docs
+        if dynamic_kb_docs is not None
+        else getattr(tenant_cfg, "kb_docs_override", None)
+    )
+    if getattr(tenant_cfg, "is_dynamic", False) or effective_dynamic_docs is not None:
+        knowledge_base_md = _format_dynamic_knowledge_base(effective_dynamic_docs)
+    else:
+        knowledge_base_md = (
+            load_knowledge_base()
+            if game_id is None and tenant_config is None
+            else load_knowledge_base(game_id=tenant_cfg.game_id)
+        )
+
+    kb_body = (
+        knowledge_base_md
+        if knowledge_base_md
+        else "(No internal knowledge base documents are currently registered for this tenant.)"
+    )
+    masked_question, _ = mask_pii_data(str(question or "").strip())
+
+    prompt = f"""You are a senior LiveOps & Knowledge Assistant for the mobile game
+{tenant_cfg.display_name}.
+{tenant_context}
+
+### Mode Notice: Knowledge Base Only Mode (No BigQuery Connection)
+This tenant is currently running in **Knowledge Base Only Mode (`ナレッジベース専用モード`)**.
+BigQuery is NOT connected (`gcp_project_id` is unset), and NO SQL queries or KPI warehouse scans
+are available.
+
+Strict Rules:
+1. Reply strictly in natural, polished business Japanese ONLY.
+2. Answer based ONLY on the tenant's internal knowledge base documents below and any
+   user-provided attachment context in the question.
+3. NEVER fabricate KPI numbers, DAU/revenue metrics, SQL queries, or BigQuery table results.
+4. If the question requires BigQuery KPI/player data that is not present in the knowledge base,
+   clearly state that this tenant is in ナレッジベース専用モード (BigQuery 未接続) and suggest
+   setting a GCP Project ID in 「ゲーム接続・管理」 if BigQuery analysis is needed.
+5. Naturally cite matching document filenames when referencing knowledge base content.
+
+### Tenant Knowledge Base Documents
+{kb_body}
+
+### User Question
+{masked_question}
+""".strip()
+    extra_kwargs = (
+        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_cfg})
+        if tenant_config is not None
+        else {}
+    )
+    return call_llm_with_meta(prompt, temperature=0.2, provider=provider, **extra_kwargs)
+
+
 def _require_env(name: str) -> str:
     """Read a required environment variable or exit with a clear message."""
     value = os.environ.get(name, "").strip()

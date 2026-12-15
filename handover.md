@@ -9,65 +9,46 @@
 
 ---
 
-## 当前项目基线快照
+## 当前项目基线快照（2026-12-15）
 
-- **主干最新基线**：`main` @ `8125d7a`（已合入 P0~P4 全部阶段、Phase 1 PR #29、Phase 2 PR #30 与 Phase 3 PR #31；当前在 `fix/cloud-run-mcp-ingress-and-error-unwrap` 分支完成真实 Cloud Run 实测问题修复与 Runbook 同步）
-- **生产 GCP 项目**：`<CHRONO_QUEST_PROD_GCP_PROJECT_ID>`（`asia-northeast1`，首款租户 `chrono_quest` 已上线且每日巡检 + Discord 告警 + HITL KB PR 闭环实测跑通，运行时通过 `GCP_PROJECT_ID` / GitHub Environment Secret 注入；第二款演练游戏 `aether_chronicle` 当前处于 `enabled: false` 离线演练状态，尚未创建真实独立 GCP 项目）
+- **主干最新基线**：`main` @ `27e37a7`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由）。
+- **待合并功能分支**：`feat/byoc-onboarding-modal-dialog`（尚未合入 `main`；已完成 `@st.dialog` 原生弹窗重构、3 分区 `運用・FinOps` 精简、非管理员 OIDC 防宿主回退 + 纯知识库模式 KB-only、以及高对比度红色实时必填校验，全量门禁 **521 passed** 且已部署至 Cloud Run Revision `liveops-agent-ui-00018-fkc`）。
+- **生产双游戏 GCP 隔离环境（`asia-northeast1`）**：
+  - 首款租户 `chrono_quest`（`<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）：生产数仓、BQML、Cloud Run 双服务（`liveops-agent-ui` + `liveops-mcp-server`）、Google OIDC 登录（`/etc/liveops/secrets.toml` + `STREAMLIT_SECRETS_FILES`）、`--session-affinity` 与 `TENANT_PROJECT_OVERRIDES` 均已上线实测通过。
+  - 第二款租户 `aether_chronicle`（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）：独立 GCP 项目、TFState 与全套 Terraform 资源（3 GCS 桶 / 4 BigQuery 数据集 / 3 SA / GitHub OIDC WIF）、45 天仿真数据、`dbt build --target prod`（194/194 PASS）、BQML 模型与 27/27 ML 测试、Slim CI `prod/manifest.json`、GitHub Environment Secrets 与跨项目只读 IAM 均已上线验证通过。
+
+---
 
 ## 阶段产物清单与验证状态
 
-- `[已验证]` **P1 数仓生产化与多租户隔离（PR-1A ~ PR-1D）**：`dim_games`、`dim_fx_rates`、`fct_game_events`、`insert_overwrite` 增量分区、SCD Type 2 快照、6 张 Mart 强契约、`games/chrono_quest/config.yaml` 与知识库迁移，已合入 `main` 并在生产环境实测 `dbt build --target prod` 220/220 PASS。
-- `[已验证]` **P2 语义指标层、Agent/UI 集成、AI Eval 与 CI 门禁（PR-2A ~ PR-2D 及 PR #14 工作流加固）**：
-  - `dbt_project/models/marts/metricflow_time_spine.sql`、`semantic_models.yml`、`metrics.yml`、`ai_demo/semantic_layer.py`（PR #11）、Agent/UI 语义与租户联动（PR #12）、24 条黄金评测集与 `evals/run_eval.py`（PR #13）、多 Agent 审阅与 `scripts/pre_review_check.py` 加固（PR #14）、以及 **PR-2D**（`ci_lint_and_unit.yml` 离线 Eval 门禁与 `eval_live_manual.yml` 手动在线评测），均已合入 `main`。
-- `[已验证]` **P3 独立受控 MCP Server、跨租户隔离演练与文档收尾（PR-3A ~ PR-3D，PR #16 ~ #19）**：
-  - `mcp_server/`（6 只读工具 + 3 非敏感资源、`stdio` / `streamable-http`、`StderrAuditLogger`、每会话 100 MB 预算隔离）、`ai_demo/mcp_client.py`（`TOOL_BACKEND=local|mcp`）与 Docker Compose `--profile mcp`；
-  - dbt `var('game_id')` 透传、第二款演练游戏 `aether_chronicle`（`enabled: false`）、`tests/test_multi_tenant_isolation.py` 跨租户隔离套件与 [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md) 5 步接入 Runbook，均已合入 `main`。
-- `[已验证]` **P4 PR-4A 多渠道主动巡检告警推送与长日报超时修复（PR #20 `feat/liveops-alert-notifier` + PR #21 `fix/llm-report-timeout`）**：
-  - 新增 `ai_demo/notifier.py`（零新增依赖，支持 Slack Block Kit / Discord Embed / Microsoft Teams Adaptive Card v1.4 / Generic JSON，全字段强制 `mask_pii_data()` 脱敏、HTTPS + 反 SSRF + 禁用 3xx 重定向、未配置静默跳过与异常脱敏降级）；在 `ai_demo/daily_report_agent.py` 的 `CRITICAL` 鲜度拦截与常规 `Step D` 后接入 `Step E` 推送，并在 `.github/workflows/daily_liveops_report.yml` 透传 `ALERT_WEBHOOK_URL` / `ALERT_CHANNEL`。
-  - 在 `ai_demo/text_to_sql_demo.py` 与 `ai_demo/daily_report_agent.py` 支持可配置 LLM 超时（默认短查询 `20s`，日次长日报 `90s`，Drill-Down / KB 洞察 `45s`，支持 `LLM_TIMEOUT_SECONDS` / `DAILY_REPORT_LLM_TIMEOUT_SECONDS` 覆盖）。已在真实 `chrono_quest` GitHub Actions 环境跑通每日巡检、Discord 告警推送与 HITL KB PR（PR #22）。
-- `[已验证]` **P4 PR-4B 日本区 Cloud Run 生产托管 IaC 与 OIDC 自动部署流（PR #23 `feat/cloud-run-terraform-deploy`，及本次真实 Cloud Run 实测与修复）**：
-  - 在 `infra/terraform/modules/game_project/` 与 `chrono_quest` / `aether_chronicle` 根目录新增默认 `enable_cloud_run = false` 的可选开关；开启后按需创建东京 Artifact Registry、东京 Secret Manager 密钥槽位（无明文值）、`liveops-mcp-server`（默认 `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"` + 严格 `ai-agent-reader` OIDC IAM，仅在配置 Direct VPC Egress + Private Google Access 时启用 `INGRESS_TRAFFIC_INTERNAL_ONLY`）、IAM 鉴权 `liveops-agent-ui`（严禁 `allUsers`、`min_instance_count = 0`）与最小权限 `cloud-run-deployer` SA；新增 `.github/workflows/deploy_cloud_run.yml` 与 `tests/test_cloud_run_terraform.py`。
-  - 已在真实 `chrono_quest` GCP 环境完成 `terraform apply` + `deploy_cloud_run.yml` OIDC 部署与 `gcloud run services proxy` 端到端实测，确认 `liveops-agent-ui` 通过 Cloud Run OIDC ID Token 调用 `liveops-mcp-server`、FinOps 24h Token/USD 成本面板与助手回答 `Trace ID` 正常渲染，并针对实测暴露的 3 项细节在 `fix/cloud-run-mcp-ingress-and-error-unwrap` 完成闭环修复：
-    1. Terraform 新增可配置变量 `mcp_server_ingress`（默认 `INGRESS_TRAFFIC_ALL` + 严格 `ai-agent-reader` OIDC IAM），解决无 Direct VPC Egress 时 `INGRESS_TRAFFIC_INTERNAL_ONLY` 返回 HTTP 404 的问题；
-    2. `ai_demo/mcp_client.py` 新增 `_unwrap_exception_group()` 并在 `_ensure_portal_session()` / `dispatch()` 捕获 `BaseExceptionGroup`，透传 `SecurityViolationError` 并将传输异常脱敏后直接暴露真实异常类型与关键信息（如 `HTTPStatusError: ... 404 Not Found`）；
-    3. [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md) 补充 `mcp_server_ingress` 前置条件与个人 `@gmail.com` 无组织项目原生 IAP `You don't have access` 的 External OAuth / Test users 或 `gcloud run services proxy` 处理指引。
-- `[已验证]` **P4 PR-4C 结构化可观测性与 Streamlit UI FinOps 面板（PR #25 `feat/observability-and-finops-dashboard`）**：
-  - 新增 `ai_demo/observability.py`（线程安全、按 `game_id` 隔离的脱敏 JSONL 遥测存储，兼容本地 `local_ai_workspace/` 与 GCS `ai_workspace`，提供 24h 聚合指标）；在 `ai_demo/react_liveops_agent.py` 无副作用接入遥测与 `SecurityViolationError` 拦截计数；在 `ai_demo/app.py` 侧边栏显示激活租户与 `Tool Backend: local|mcp`，并在主页面新增「FinOps 与可观测性」折叠面板（预算进度条、24h 健康度指标与最近一次工具 Trace 摘要）；新增 `tests/test_observability.py`（含 32 并发写入与 Streamlit `AppTest`），全量离线 `pytest` 达 **388 passed**。
-- `[已验证]` **P4 PR-4D 生产托管 Runbook 与 P4 文档收尾（`docs/p4-production-runbook-and-showcase`）**：
-  - 新增 [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md)（Terraform `enable_cloud_run = true`、Secret Manager 密钥写入、OIDC 部署流、`gcloud run services proxy` IAM 隧道访问与多渠道告警接入 Runbook）；同步更新 [`AGENTS.md`](AGENTS.md)、[`README.md`](README.md) 与 [`handover.md`](handover.md)，并通过 `scripts/pre_review_check.py`、`evals/run_eval.py --mode offline` 与 `pre-commit run --all-files`。
-- `[已验证]` **Phase 1 P0 稳定性、鉴权与安全底座加固（PR #29 `fix/p0-resilience-security-hardening`，已合入 `main` @ `dfdf9eb`）**：
-  - SQL 校验错误分级拆分（`SqlSecurityError` 立即触发 `SecurityViolationError` 熔断，`SqlValidationError` 允许模型自愈重试最多 2 次）与 `LiveOpsToolkit.dispatch()` 统一脱敏异常兜底；
-  - 全链路 `AgentBudget.deadline_seconds`（45s）硬超时与 BigQuery `job_timeout_ms` / `result(timeout=...)`、确定性日文超时降级摘要、`<untrusted_tool_data>` 间接 Prompt 注入隔离与闭合标签中和、跨境 Fallback 开关（`allow_external_llm_fallback` + `ALLOW_EXTERNAL_LLM_FALLBACK`）；
-  - `McpToolAdapter` Cloud Run OIDC ID Token / `MCP_AUTH_TOKEN` Bearer 鉴权与 `read_timeout_seconds` 剩余预算封顶；`mcp_server` LRU+TTL 会话淘汰、进程级 1 小时全局字节上限、BigQuery 超时与可选 HTTP Bearer 鉴权中间件；
-  - `mask_pii_data` 新增 Luhn 校验支付卡号（PAN -> `[MASKED_CARD]`）掩码；Streamlit UI `_resolve_authenticated_actor()`（IAP `X-Goog-Authenticated-User-Email` + `ACTOR_ROLE_MAP` + `REQUIRE_AUTH_HEADER`）及 Terraform 原生 Cloud Run IAP 可选资源（`enable_iap = false` 默认关闭）。
-- `[已验证]` **Phase 2 P1 成本、延迟、上下文瘦身与 Phase 1 遗留加固（PR #30 `feat/p1-context-trimming-and-routing`，已合入 `main` @ `4ccd1ae`）**：
-  - **`get_dbt_schema` 按表裁剪**：`LiveOpsToolkit`、`TOOL_DEFINITIONS` 与 `mcp_server` 均新增可选 `table_names`（上限 8，过 `_VALID_IDENT_RE` 校验），空参数返回 <25% 体积的精简表目录（表名 + 双语描述 + 主键 + JST 时间列），传入表名仅返回目标表完整列定义与 `unknown_tables`/`available_tables`；
-  - **`search_internal_knowledge` 禁止全文倾倒**：空查询或 0 命中时仅返回可用文档标题列表与提示，命中时返回 Top-3 段并设单段/记忆 4000 字符上限，MCP 服务端与本地共用同一核心逻辑；
-  - **LLM SDK 客户端复用与 Token 预算保护**：`_step_gemini` / `_step_deepseek` 模块级线程安全缓存（按 key/base_url 键控并支持 `_reset_llm_client_cache()`）配合每请求 timeout 覆盖；`AgentBudget` 新增 `input_tokens_used` / `output_tokens_used` / `max_input_tokens`（默认 `80_000`，`AGENT_MAX_INPUT_TOKENS` 可调），超限停止工具循环并进入最终合成；
-  - **确定性语义指标轻量路由**：新增 `_try_route_deterministic_metric()`（受 `ENABLE_DETERMINISTIC_ROUTING` 控制），对无多跳关键词/无附件的单一指标查询注入 `### Deterministic Metric Route` 并将 `max_steps` 收紧至 `min(max_steps, 3)`，同时保留全部 `validate_read_only_sql` 与安全护栏；
-  - **Phase 1 遗留小修**：`BearerTokenAuthMiddleware` 使用 UTF-8 bytes 执行 `hmac.compare_digest` 防止非 ASCII 头 500；`ai_demo/app.py` 与 Terraform `enable_iap` 新增 `TRUST_IAP_HEADERS` 开关防止非 IAP 反代伪造身份头。已通过全量离线门禁与 PR #30 合入；真实在线 LLM Token/Cloud Run IAP 行为待部署实测。
-- `[已验证]` **Phase 3 P2 可观测性与评测门禁闭环（PR #31 `feat/p2-token-telemetry-and-eval-grounding`，已合入 `main` @ `8125d7a`）**：
-  - **结构化 Token/Cost/Trace 遥测与 FinOps 看板**：`ai_demo/observability.py` 扩展 `AgentRunTelemetry`（`trace_id`、`input_tokens`、`output_tokens`、`llm_steps`、`failure_category`，全字段 PII 脱敏并保持历史 JSONL 100% 向后兼容 + `from_dict()` 拒绝负数）与 `ObservabilitySummary`（`total_input_tokens`、`total_output_tokens`、`estimated_llm_cost_usd`），新增纯参考单价估算函数 `estimate_llm_cost_usd()`；`run_react_agent()` 与 Streamlit Fast Mode 全面追踪 `trace_id`、`llm_steps` 及 `failure_category`（`""` / `timeout` / `security_violation` / `provider_error`），并在 UI FinOps 面板新增 24h Token/USD 估算指标卡与助手回答底部 `Trace ID` 排障标注；已在真实 Cloud Run UI 实测中验证 OIDC MCP 工具调用与 FinOps Token/Cost/Trace ID 正确落盘展示。
-  - **Numeric Grounding Scorer、故障注入与分级评测**：`evals/run_eval.py` 新增确定性 `score_numeric_grounding()`（支持千分位、货币、小数/百分比等价与舍入容差，跳过日期/关卡编号/步骤号/HTTP 状态码/天数窗口），`evals/datasets/liveops_eval_cases.yaml` 扩充至 **29 条**黄金用例（新增 SQL 漏前缀自愈、Deadline 超时降级与客服工单间接 Prompt 注入隔离），并支持 `--tier {full,smoke}`（精选 **15 条**全类别跨语言核心用例，同步接入 `.github/workflows/eval_live_manual.yml` 可选 `tier` 输入）与 `tests/test_p2_telemetry_and_eval.py`。已通过 GitHub Actions 在线 `eval_live_manual.yml` 实测。
-- `[已编写未验证]` **待云端增量收敛项与未激活演练租户**：
-  - 当前分支 `fix/cloud-run-mcp-ingress-and-error-unwrap` 的 Terraform `mcp_server_ingress` 变量与 `ai_demo/mcp_client.py` 异常展开逻辑已通过全部离线单元测试、`terraform fmt`/`validate`、`pre-commit` 与 `scripts/pre_review_check.py`，待合入 `main` 后在真实 `chrono_quest` 环境同步执行 `terraform apply` 与 `.github/workflows/deploy_cloud_run.yml` 发布最新镜像；
-  - 个人 `@gmail.com` 无组织项目若需启用原生 Cloud Run IAP（`enable_iap = true`），待按 [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md) 配置 External 自定义 OAuth Client + Test users 后实测（当前生产访问已通过 `gcloud run services proxy` 验证）；
-  - 第二款演练游戏 `aether_chronicle` 维持 `enabled: false` 离线演练状态，待具备第二套真实 GCP 项目时按 [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md) 激活。
+- `[已验证]` **P1 ~ P4 与 Phase 1~3 基础平台闭环（PR #11 ~ #35，含 PR-2D）**：多租户 dbt 数仓、语义指标层（`metricflow_time_spine`、`semantic_models.yml`、`metrics.yml`）、独立受控只读 MCP Server、多渠道告警通知、Cloud Run IaC、P0 安全与超时加固、P1 上下文裁剪与确定性路由、P2 Token/Cost/Trace 可观测性与 29 条黄金 AI Eval 门禁，均已合入 `main`。
+- `[已验证]` **扁平 SaaS 看板与自助 BYOC 接入（PR #34、PR #36）**：纯日语浅色扁平风 Dashboard（KPI 卡片、7 日 BQML 预测折线、流失分布、关卡失败率、日本 App Store 榜单）与 `ai_demo/tenant_registry_store.py` / `ai_demo/onboarding_view.py` 自助 BYOC 接入向导，已合入 `main`。
+- `[已验证]` **Google OIDC 登录与账号级多租户 RBAC（PR #37 `feat/google-oidc-login-and-tenant-rbac`）**：
+  - `pyproject.toml` 升级 `streamlit[auth]`；新增 `ai_demo/auth.py`（`st.login()` / `st.logout()` / `st.user`、`uid_<sha256[:16]>` 不可逆主体 ID、零明文邮箱落盘）；
+  - 默认 `STATIC_TENANT_ACCESS_MODE=admin_only`（内置静态租户仅 `ADMIN_EMAILS` 可见）、历史无 `owner_id` 动态租户仅管理员可见并支持 UI 认领/邮箱哈希再分配；存储/配置/UI 三层纵深 RBAC 防御；已在真实 Cloud Run + Google OAuth 2.0 Web Client 实测通过。
+- `[已验证]` **容器裸导入循环修复、Copilot 对话防丢与 Cloud Run Secret 挂载修正（PR #38）**：
+  - 彻底断开 `security_guardrails -> tenant_config -> auth -> security_guardrails` 裸导入循环依赖；
+  - 将 Cloud Run Secret Manager 挂载路径由 `/root/.streamlit` 迁至 `/etc/liveops/secrets.toml` + `STREAMLIT_SECRETS_FILES=/etc/liveops/secrets.toml`，消除 `/root/.streamlit/machine_id_v4` 只读报错与切 Tab DOM 残留；
+  - Copilot 提交问题前即持久化 `user_msg` 并支持中断一键重试。
+- `[已验证]` **Copilot 后台异步执行与跨 Tab 进度同步（PR #39 `feat/copilot-background-execution`）**：
+  - 新增 `ai_demo/background_jobs.py`（有界 `ThreadPoolExecutor(max_workers=4)`、容量/TTL 淘汰、零 `st.*` worker、严格 `actor_id` / `game_id` / `session_id` 隔离、后台直写 `WorkspaceStore`）；
+  - `ai_demo/app.py` 接入按需 `@st.fragment(run_every="2s")` 轮询（空闲零轮询）与非 Copilot Tab 状态条；Terraform `agent_ui` 启用 `session_affinity = true` 并已在 Cloud Run 实测切 Tab 后台持续执行通过。
+- `[已验证]` **第二款游戏 `aether_chronicle` 独立 GCP 项目上线与运行时跨项目路由（PR #40、PR #41）**：
+  - `games/registry.yaml` 与 `dbt_project/seeds/dim_games_seed.csv` 1:1 启用 `aether_chronicle: true`；
+  - `ai_demo/tenant_config.py` 新增运行时环境变量 `TENANT_PROJECT_OVERRIDES`（严格正则校验，优先级 `BYOC > TENANT_PROJECT_OVERRIDES > GCP_PROJECT_ID`），Dashboard / Copilot / ReAct / Fast Mode 全链路透明路由并在跨项目时自动切回本地隔离执行器；已在真实 Cloud Run 切换内置 `Aether Chronicle (組込)` 实测通过。
+- `[已验证]` **弹窗式 BYOC、3 分区 FinOps、非管理员防宿主回退与纯知识库模式（分支 `feat/byoc-onboarding-modal-dialog`，待合并 PR）**：
+  - BYOC 迁入 Streamlit 1.68 原生 `@st.dialog(..., width="large")`（点击左侧栏原地弹出不切走当前视图），`運用・FinOps` 精简为 3 分区（コスト・稼働監視 / セキュリティ・指標辞書 / 長期メモリ管理）；
+  - Step 2 拆分为 `BigQuery 接続モード` 与 `ナレッジベース専用モード（BigQuery クエリなし）`，非管理员 OIDC 用户在 BigQuery 模式强制必填 `GCP Project ID` 且严禁回退宿主 `GCP_PROJECT_ID`，纯知识库模式 Dashboard 与 Copilot 全链路零 BigQuery 调用；
+  - 弹窗全面升级高对比度步骤徽章、红色 `:red[*]` 必填标识与 `live="300ms"` 内联实时校验；全量门禁 **521 passed**，`pre_review_check.py` / `ruff` / `pre-commit` 全绿，已部署至 Cloud Run `liveops-agent-ui-00018-fkc`。
+- `[草稿]` **V2 下一阶段产品化演进（交接至 Claude Code 继续）**：详见 [`docs/claude_code_v2_handoff.md`](docs/claude_code_v2_handoff.md)（1. 用户版/开发者版双视图 + 反谄媚 Prompt & 红队 Eval；2. BQML 用户开关 + 缺失/费用警告 + 后台一键训练/SQL 复制；3. 多厂商自选模型 / BYOK + 每日配额熔断）。
 
 ---
 
 ## Next Step（下次开局直接执行）
 
-1. 完成当前分支 `fix/cloud-run-mcp-ingress-and-error-unwrap` 的审阅合入 `main` 后，在 `chrono_quest` 真实 GCP 环境同步 Terraform `mcp_server_ingress` 默认配置并重新触发 Cloud Run 部署：
+1. **先合并当前待合 PR**：在 GitHub 将 `feat/byoc-onboarding-modal-dialog`（PR #42）合并入 `main`，并在本地同步：
    ```powershell
-   terraform -chdir=infra/terraform/games/chrono_quest plan
-   terraform -chdir=infra/terraform/games/chrono_quest apply
+   git checkout main
+   git pull --ff-only origin main
    ```
-   随后在 GitHub **Actions → Deploy LiveOps Cloud Run Services（[`.github/workflows/deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)）→ Run workflow** 部署最新镜像（`game_id = chrono_quest`），并通过 `gcloud run services proxy liveops-agent-ui --region=asia-northeast1 --project="<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>" --port=8080` 验证。
-2. （按需，在具备 `chrono_quest` 真实 GCP ADC 凭证时）刷新 `chrono_quest` 生产数仓并同步最新 `prod/manifest.json` 至 GCS `dbt_artifacts` 桶（供 Slim CI `--defer` 使用）：
-   ```powershell
-   $env:GCP_PROJECT_ID = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
-   uv run dbt build --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod --exclude tag:raw_mock_seed
-   uv run dbt compile --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod
-   gcloud storage cp dbt_project/target/manifest.json "gs://$($env:GCP_PROJECT_ID)-chrono-quest-dbt-artifacts/prod/manifest.json"
-   ```
+2. **启动 V2 阶段开发（推荐使用 Claude Code）**：阅读 [`AGENTS.md`](AGENTS.md) 与 [`docs/claude_code_v2_handoff.md`](docs/claude_code_v2_handoff.md)，按推荐顺序逐个切出独立功能分支推进（首推 **V2-1：用户版/开发者版双视图 + 反谄媚 Prompt & 红队 Eval**），每个 PR 均须通过 `uv run python scripts/pre_review_check.py`（`exit_code == 0`）与 `uv run pre-commit run --all-files`。

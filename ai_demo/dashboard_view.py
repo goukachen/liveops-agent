@@ -546,8 +546,36 @@ def render_dashboard(
     tenant_cfg: _tenant_config.TenantConfig,
     *,
     on_drilldown: Callable[[str], None] | None = None,
+    allow_host_project_fallback: bool = True,
+    kb_only: bool = False,
 ) -> None:
     """Render the flat light SaaS LiveOps business dashboard for the active game tenant."""
+    project_id = _tenant_config.resolve_effective_project_id(
+        tenant_cfg,
+        allow_host_fallback=allow_host_project_fallback,
+    )
+    is_kb_only_mode = bool(kb_only) or (
+        bool(getattr(tenant_cfg, "is_dynamic", False))
+        and not allow_host_project_fallback
+        and not project_id
+    )
+    if is_kb_only_mode:
+        with st.container(border=True):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.badge(
+                    "ナレッジベース専用モード",
+                    icon=":material/menu_book:",
+                    color="blue",
+                )
+                st.caption(f"有効テナント: {tenant_cfg.display_name} (`{tenant_cfg.game_id}`)")
+            st.markdown(
+                "BigQuery は未接続のため、KPI 集計や BigQuery スキャンは実行されません。"
+                "AI コパイロットで社内ナレッジベースへの質問が可能です。"
+                "後から「ゲーム接続・管理」で GCP Project ID を設定すると"
+                "ダッシュボードが有効になります。"
+            )
+        return
+
     with st.container(horizontal=True, vertical_alignment="center"):
         selected_days = st.segmented_control(
             "集計期間",
@@ -576,7 +604,6 @@ def render_dashboard(
                 clear_dashboard_cache()
                 st.rerun()
 
-    project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
     bq_location = _tenant_config.resolve_effective_bq_location(
         tenant_cfg,
         default_location=DEFAULT_BQ_LOCATION,

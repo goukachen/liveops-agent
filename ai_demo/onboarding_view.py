@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
@@ -58,6 +59,109 @@ except ImportError:
 
 DEFAULT_EXAMPLE_PROJECT_ID = "my-gcp-project"
 DEFAULT_RUNTIME_SA_PLACEHOLDER = "<LIVEOPS_AGENT_RUNTIME_SA>"
+
+CONNECTION_MODE_BQ = "BigQuery 接続モード（GCP Project ID 必須）"
+CONNECTION_MODE_KB_ONLY = "ナレッジベース専用モード（BigQuery クエリなし）"
+CONNECTION_MODES: tuple[str, ...] = (
+    CONNECTION_MODE_BQ,
+    CONNECTION_MODE_KB_ONLY,
+)
+
+
+@dataclass(frozen=True)
+class OnboardingValidationResult:
+    """Real-time validation state for the 3-step BYOC onboarding wizard."""
+
+    display_name_error: str = ""
+    game_id_error: str = ""
+    gcp_project_id_error: str = ""
+
+    @property
+    def missing_or_invalid_items(self) -> tuple[tuple[str, str], ...]:
+        """Return ordered (field_label, reason) pairs for all incomplete or invalid fields."""
+        items: list[tuple[str, str]] = []
+        if self.display_name_error:
+            items.append(("ゲーム表示名", self.display_name_error))
+        if self.game_id_error:
+            items.append(("ゲーム識別子 (game_id)", self.game_id_error))
+        if self.gcp_project_id_error:
+            items.append(("GCP Project ID", self.gcp_project_id_error))
+        return tuple(items)
+
+    @property
+    def is_valid(self) -> bool:
+        """Return True when all required fields pass inline validation."""
+        return not self.missing_or_invalid_items
+
+
+def _resolve_static_game_ids(registry_store: TenantRegistryStore) -> frozenset[str]:
+    """Return built-in static game_ids from games/registry.yaml safely."""
+    getter = getattr(registry_store, "_get_static_game_ids", None)
+    if callable(getter):
+        try:
+            return frozenset(str(gid).strip().lower() for gid in getter())
+        except (OSError, ValueError):
+            return frozenset()
+    return frozenset()
+
+
+def validate_onboarding_inputs(
+    *,
+    display_name: str,
+    game_id: str,
+    edit_game_id: str,
+    connection_mode: str,
+    gcp_project_id: str,
+    require_gcp_project_id: bool,
+    static_game_ids: frozenset[str] = frozenset(),
+) -> OnboardingValidationResult:
+    """Validate onboarding form fields for immediate inline & pre-save feedback."""
+    clean_display = str(display_name or "").strip()
+    display_err = "" if clean_display else "必須項目です：ゲーム表示名を入力してください。"
+
+    target_gid = str(edit_game_id or game_id or "").strip()
+    game_id_err = ""
+    if not str(edit_game_id or "").strip():
+        if not target_gid:
+            game_id_err = (
+                "必須項目です：半角英小文字・数字・アンダースコア（2〜32文字）で入力してください。"
+            )
+        else:
+            try:
+                validated_gid = validate_dynamic_game_id(target_gid)
+                if validated_gid in static_game_ids:
+                    game_id_err = (
+                        f"重複エラー：`{validated_gid}` は既定の組み込みゲームと重複しています。"
+                        "組み込みテナント名とは別の識別子を指定してください。"
+                    )
+            except ValueError:
+                game_id_err = (
+                    "形式エラー：先頭は半角英小文字、全体は半角英小文字・数字・アンダースコア"
+                    "（2〜32文字）で入力してください。"
+                )
+
+    proj_err = ""
+    if connection_mode == CONNECTION_MODE_BQ:
+        clean_proj = str(gcp_project_id or "").strip()
+        if require_gcp_project_id and not clean_proj:
+            proj_err = (
+                "必須項目です：GCP Project ID を入力してください"
+                "（ホスト既定プロジェクトへの自動フォールバックは無効です）。"
+            )
+        elif clean_proj:
+            try:
+                validate_gcp_project_id(clean_proj, allow_empty=False)
+            except ValueError:
+                proj_err = (
+                    "形式エラー：6〜30文字の小文字英数字とハイフンのみ指定できます"
+                    "（先頭は英小文字、末尾は英小文字または数字）。"
+                )
+
+    return OnboardingValidationResult(
+        display_name_error=display_err,
+        game_id_error=game_id_err,
+        gcp_project_id_error=proj_err,
+    )
 
 
 def parse_focus_stages(raw_text: str) -> tuple[str, ...]:
@@ -114,6 +218,7 @@ def _ensure_form_defaults() -> None:
         "onb_focus_stages": "",
         "onb_dau_drop_pct": float(DEFAULT_ALERT_THRESHOLDS["dau_drop_pct"]),
         "onb_allow_fallback": True,
+        "onb_connection_mode": CONNECTION_MODE_BQ,
         "onb_gcp_project_id": "",
         "onb_bq_location": "asia-northeast1",
         "onb_staged_kb": {},
@@ -140,6 +245,7 @@ def reset_onboarding_form() -> None:
     st.session_state["onb_focus_stages"] = ""
     st.session_state["onb_dau_drop_pct"] = float(DEFAULT_ALERT_THRESHOLDS["dau_drop_pct"])
     st.session_state["onb_allow_fallback"] = True
+    st.session_state["onb_connection_mode"] = CONNECTION_MODE_BQ
     st.session_state["onb_gcp_project_id"] = ""
     st.session_state["onb_bq_location"] = "asia-northeast1"
     st.session_state["onb_staged_kb"] = {}
@@ -180,6 +286,11 @@ def _load_record_into_form(
     except (TypeError, ValueError):
         st.session_state["onb_dau_drop_pct"] = float(DEFAULT_ALERT_THRESHOLDS["dau_drop_pct"])
     st.session_state["onb_allow_fallback"] = bool(record.allow_external_llm_fallback)
+    has_project_id = bool(str(record.gcp_project_id or "").strip())
+    if not has_project_id and enforce_ownership and not is_admin:
+        st.session_state["onb_connection_mode"] = CONNECTION_MODE_KB_ONLY
+    else:
+        st.session_state["onb_connection_mode"] = CONNECTION_MODE_BQ
     st.session_state["onb_gcp_project_id"] = record.gcp_project_id
     st.session_state["onb_bq_location"] = (
         record.bq_location if record.bq_location in SUPPORTED_BQ_LOCATIONS else "asia-northeast1"
@@ -290,6 +401,12 @@ def _render_connected_tenants_list(
                                     f"GCP: {rec.gcp_project_id}",
                                     icon=":material/database:",
                                     color="gray",
+                                )
+                            elif enforce_ownership and not is_admin:
+                                st.badge(
+                                    "KB 専用 (BQ 未接続)",
+                                    icon=":material/menu_book:",
+                                    color="green",
                                 )
                             else:
                                 st.badge(
@@ -672,15 +789,17 @@ def render_onboarding_panel(
     is_admin: bool = False,
     enforce_ownership: bool = False,
     static_access_mode: str | None = None,
+    show_header: bool = True,
 ) -> None:
     """Render pure-Japanese 3-step BYOC tenant onboarding & RBAC management console."""
     _ensure_form_defaults()
 
-    st.subheader("ゲーム接続・テナント管理 (BYOC)", anchor=False)
-    st.caption(
-        "新しいゲームの BigQuery プロジェクト接続、設定登録、"
-        "およびテナント専用ナレッジベース管理をセルフサービスで実行できます。"
-    )
+    if show_header:
+        st.subheader("ゲーム接続・テナント管理 (BYOC)", anchor=False)
+        st.caption(
+            "新しいゲームの BigQuery プロジェクト接続、設定登録、"
+            "およびテナント専用ナレッジベース管理をセルフサービスで実行できます。"
+        )
 
     owner_notice = str(st.session_state.get("onb_last_owner_notice", "") or "")
     if owner_notice:
@@ -753,35 +872,52 @@ def render_onboarding_panel(
         else "新規ゲーム接続ウィザード (3 ステップ)"
     )
     st.markdown(f"#### {form_title}")
+    st.info(
+        "赤い :red[*] マークは必須入力項目です。"
+        "未入力や形式エラーがある場合は即座に警告が表示されます。",
+        icon=":material/info:",
+    )
+
+    static_game_ids = _resolve_static_game_ids(registry_store)
+    is_non_admin_oidc = bool(enforce_ownership and not is_admin)
 
     # Step 1: Basic configuration
     with st.container(border=True):
-        st.markdown("**ステップ 1 / 3 · 基本設定**")
-        col1, col2 = st.columns(2)
-        with col1:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.badge("STEP 1 / 3 · 基本設定", color="blue", icon=":material/tune:")
+        st.markdown("### ゲーム基本情報")
+
+        step1_row1_col1, step1_row1_col2 = st.columns(2)
+        with step1_row1_col1:
             display_name = st.text_input(
-                "ゲーム表示名 *",
+                "ゲーム表示名 :red[*]",
                 placeholder="例: Astral Knights",
+                live="300ms",
                 key="onb_display_name",
             )
-            base_currency = st.selectbox(
-                "基準通貨 *",
-                options=list(SUPPORTED_CURRENCIES),
-                key="onb_base_currency",
-            )
-        with col2:
+        with step1_row1_col2:
             game_id_input = st.text_input(
-                "ゲーム識別子 (game_id) *",
+                "ゲーム識別子 (game_id) :red[*]",
                 placeholder="例: astral_knights",
                 disabled=bool(edit_game_id),
                 help=(
                     "先頭は半角英小文字、全体は半角英小文字・数字・アンダースコア "
                     "(2〜32文字) のみ指定できます。"
                 ),
+                live="300ms",
                 key="onb_game_id",
             )
+
+        step1_row2_col1, step1_row2_col2 = st.columns(2)
+        with step1_row2_col1:
+            base_currency = st.selectbox(
+                "基準通貨 :red[*]",
+                options=list(SUPPORTED_CURRENCIES),
+                key="onb_base_currency",
+            )
+        with step1_row2_col2:
             timezone = st.selectbox(
-                "タイムゾーン *",
+                "タイムゾーン :red[*]",
                 options=list(SUPPORTED_TIMEZONES),
                 key="onb_timezone",
             )
@@ -810,74 +946,193 @@ def render_onboarding_panel(
                 ),
             )
 
-    # Step 2: Google Cloud (BYOC) connection
+    # Step 2: Data connection mode & Google Cloud (BYOC) connection
+    if st.session_state.get("onb_connection_mode") not in CONNECTION_MODES:
+        st.session_state["onb_connection_mode"] = CONNECTION_MODE_BQ
+
     with st.container(border=True):
-        st.markdown("**ステップ 2 / 3 · Google Cloud (BYOC) 接続**")
-        st.caption(
-            "対象ゲームの BigQuery プロジェクト ID を入力します。"
-            "未指定時は実行環境の既定 `GCP_PROJECT_ID` を使用します。"
-            "認証鍵 JSON ファイルは保存されず、Workload Identity / ADC のみで接続します。"
+        step2_header = st.container()
+        st.markdown("### Google Cloud / データ接続設定")
+
+        def _format_mode_option(mode: str) -> str:
+            if mode == CONNECTION_MODE_KB_ONLY:
+                return ":material/menu_book: ナレッジベース専用モード（BigQuery クエリなし）"
+            if is_non_admin_oidc:
+                return ":material/database: BigQuery 接続モード（GCP Project ID 必須）"
+            return ":material/database: BigQuery 接続モード（未指定時は既定環境）"
+
+        connection_mode = st.segmented_control(
+            "データ接続モード :red[*]",
+            options=list(CONNECTION_MODES),
+            required=True,
+            format_func=_format_mode_option,
+            key="onb_connection_mode",
         )
-        col_gcp1, col_gcp2 = st.columns([2, 1])
-        with col_gcp1:
-            gcp_project_id = st.text_input(
-                "GCP Project ID (任意)",
-                placeholder=f"例: {DEFAULT_EXAMPLE_PROJECT_ID}",
-                help="6〜30文字の小文字英数字とハイフンで指定してください。",
-                key="onb_gcp_project_id",
-            )
-        with col_gcp2:
-            bq_location = st.selectbox(
-                "BigQuery ロケーション",
-                options=list(SUPPORTED_BQ_LOCATIONS),
-                key="onb_bq_location",
-            )
+        if connection_mode not in CONNECTION_MODES:
+            connection_mode = CONNECTION_MODE_BQ
 
-        st.caption(
-            "BYOC 環境へ付与する読み取り専用 IAM 権限コマンド "
-            "(Cloud Shell 等で一度だけ実行してください):"
-        )
-        st.code(build_iam_command_template(gcp_project_id), language="bash")
+        require_bq_project_id = (connection_mode == CONNECTION_MODE_BQ) and is_non_admin_oidc
 
-        test_col, hint_col = st.columns([1, 2], vertical_alignment="center")
-        with test_col:
-            test_clicked = st.button(
-                "接続テスト",
-                key="onb_bq_test_btn",
-                icon=":material/cable:",
-                width="stretch",
-            )
-        with hint_col:
-            st.caption(
-                f"`analytics_marts` 配下のコアテーブル {len(CORE_ANALYTICS_TABLES)} 種の"
-                "存在を 0 バイトスキャンで検証します。"
-            )
+        with step2_header:
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.badge("STEP 2 / 3 · データ接続", color="orange", icon=":material/database:")
+                if connection_mode == CONNECTION_MODE_KB_ONLY:
+                    st.badge(
+                        "ナレッジベース専用（BQ なし）",
+                        color="green",
+                        icon=":material/menu_book:",
+                    )
+                elif require_bq_project_id:
+                    st.badge(
+                        "BigQuery 接続（必須）",
+                        color="red",
+                        icon=":material/verified_user:",
+                    )
+                else:
+                    st.badge(
+                        "BigQuery 接続（任意）",
+                        color="orange",
+                        icon=":material/database:",
+                    )
 
-        if test_clicked:
-            target_project = gcp_project_id.strip() or default_project_id.strip()
-            if not target_project:
-                st.session_state["onb_bq_test_result"] = {
-                    "ok": False,
-                    "status": "missing_project",
-                    "message": (
-                        "接続テストを実行するには GCP Project ID を入力するか、"
-                        "環境変数 GCP_PROJECT_ID を設定してください。"
-                    ),
-                    "tables": [],
-                }
+        gcp_project_slot = st.container()
+        if connection_mode == CONNECTION_MODE_KB_ONLY:
+            gcp_project_id = ""
+            bq_location = (
+                str(st.session_state.get("onb_bq_location") or "asia-northeast1").strip()
+                or "asia-northeast1"
+            )
+            st.info(
+                "BigQuery への接続・クエリ実行は一切行わず、"
+                "ステップ 3 のナレッジベースのみを使用します。",
+                title="ナレッジベース専用モード",
+                icon=":material/menu_book:",
+            )
+        else:
+            if require_bq_project_id:
+                st.caption(
+                    "対象ゲームの BigQuery プロジェクト ID を入力してください"
+                    "（非管理者アカウントでは必須項目です。ホスト環境の既定 `GCP_PROJECT_ID` "
+                    "へのフォールバックは無効化されています）。"
+                    "認証鍵 JSON ファイルは保存されず、Workload Identity / ADC のみで接続します。"
+                )
             else:
-                st.session_state["onb_bq_test_result"] = test_bigquery_connection(
-                    project_id=target_project,
-                    bq_location=bq_location,
+                st.caption(
+                    "対象ゲームの BigQuery プロジェクト ID を入力します。"
+                    "未指定時は実行環境の既定 `GCP_PROJECT_ID` を使用します。"
+                    "認証鍵 JSON ファイルは保存されず、Workload Identity / ADC のみで接続します。"
                 )
 
-        bq_result = st.session_state.get("onb_bq_test_result")
-        if isinstance(bq_result, dict):
-            _render_bq_test_result(bq_result)
+            col_gcp1, col_gcp2 = st.columns([2, 1])
+            with col_gcp1:
+                gcp_label = (
+                    "GCP Project ID :red[* 必須]"
+                    if require_bq_project_id
+                    else "GCP Project ID (任意)"
+                )
+                gcp_project_id = st.text_input(
+                    gcp_label,
+                    placeholder=f"例: {DEFAULT_EXAMPLE_PROJECT_ID}",
+                    help="6〜30文字の小文字英数字とハイフンで指定してください。",
+                    live="300ms",
+                    key="onb_gcp_project_id",
+                )
+            with col_gcp2:
+                bq_location = st.selectbox(
+                    "BigQuery ロケーション",
+                    options=list(SUPPORTED_BQ_LOCATIONS),
+                    key="onb_bq_location",
+                )
+
+            st.caption(
+                "BYOC 環境へ付与する読み取り専用 IAM 権限コマンド "
+                "(Cloud Shell 等で一度だけ実行してください):"
+            )
+            st.code(build_iam_command_template(gcp_project_id), language="bash")
+
+            test_col, hint_col = st.columns([1, 2], vertical_alignment="center")
+            with test_col:
+                test_clicked = st.button(
+                    "接続テスト",
+                    key="onb_bq_test_btn",
+                    icon=":material/cable:",
+                    width="stretch",
+                )
+            with hint_col:
+                st.caption(
+                    f"`analytics_marts` 配下のコアテーブル {len(CORE_ANALYTICS_TABLES)} 種の"
+                    "存在を 0 バイトスキャンで検証します。"
+                )
+
+            if test_clicked:
+                allow_host_fallback = not is_non_admin_oidc
+                target_project = gcp_project_id.strip() or (
+                    default_project_id.strip() if allow_host_fallback else ""
+                )
+                if not target_project:
+                    missing_msg = (
+                        "非管理者アカウントではホスト既定プロジェクトへのフォールバックが"
+                        "禁止されています。"
+                        "GCP Project ID を入力してから接続テストを実行してください。"
+                        if not allow_host_fallback
+                        else (
+                            "接続テストを実行するには GCP Project ID を入力するか、"
+                            "環境変数 GCP_PROJECT_ID を設定してください。"
+                        )
+                    )
+                    st.session_state["onb_bq_test_result"] = {
+                        "ok": False,
+                        "status": "missing_project",
+                        "message": missing_msg,
+                        "tables": [],
+                    }
+                else:
+                    st.session_state["onb_bq_test_result"] = test_bigquery_connection(
+                        project_id=target_project,
+                        bq_location=bq_location,
+                    )
+
+            bq_result = st.session_state.get("onb_bq_test_result")
+            if isinstance(bq_result, dict):
+                _render_bq_test_result(bq_result)
+
+    validation = validate_onboarding_inputs(
+        display_name=display_name,
+        game_id=game_id_input,
+        edit_game_id=edit_game_id,
+        connection_mode=connection_mode,
+        gcp_project_id=gcp_project_id,
+        require_gcp_project_id=require_bq_project_id,
+        static_game_ids=static_game_ids,
+    )
+
+    if validation.display_name_error:
+        with step1_row1_col1:
+            st.markdown(f":red[:material/error: {validation.display_name_error}]")
+    if validation.game_id_error:
+        with step1_row1_col2:
+            st.markdown(f":red[:material/error: {validation.game_id_error}]")
+
+    if connection_mode == CONNECTION_MODE_BQ:
+        with gcp_project_slot:
+            if validation.gcp_project_id_error:
+                st.markdown(f":red[:material/error: {validation.gcp_project_id_error}]")
+            elif not gcp_project_id.strip() and not is_non_admin_oidc:
+                if default_project_id.strip():
+                    st.caption(
+                        ":material/info: 未入力のため、保存・実行時は実行環境の既定 "
+                        "`GCP_PROJECT_ID` を使用します。"
+                    )
+                else:
+                    st.caption(
+                        ":material/info: 未入力の場合、BigQuery クエリには実行環境の "
+                        "`GCP_PROJECT_ID` 設定が必要になります。"
+                    )
 
     # Step 3: Tenant-isolated Knowledge Base
     with st.container(border=True):
-        st.markdown("**ステップ 3 / 3 · ナレッジベース (.md / .txt)**")
+        step3_header = st.container()
+        st.markdown("### テナント専用ナレッジベース (.md / .txt)")
         allowed_exts_label = ", ".join(sorted(ALLOWED_KB_EXTENSIONS))
         st.caption(
             f"仕様書・障害対応 Runbook を追加できます (許可形式: {allowed_exts_label} / "
@@ -894,6 +1149,18 @@ def render_onboarding_panel(
         staged_kb: dict[str, str] = dict(st.session_state.get("onb_staged_kb") or {})
         staged_kb, upload_errors = _ingest_uploaded_kb_files(uploaded_files, staged_kb)
         st.session_state["onb_staged_kb"] = staged_kb
+        with step3_header:
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.badge(
+                    "STEP 3 / 3 · ナレッジベース",
+                    color="green",
+                    icon=":material/menu_book:",
+                )
+                st.badge(
+                    f"登録予定ドキュメント: {len(staged_kb)} / {MAX_KB_FILES_PER_TENANT} 件",
+                    color="blue" if staged_kb else "gray",
+                    icon=":material/description:",
+                )
         for upload_err in upload_errors:
             st.error(upload_err, icon=":material/error:")
 
@@ -948,6 +1215,37 @@ def render_onboarding_panel(
             enforce_ownership=enforce_ownership,
         )
 
+    # Real-time validation status summary bar right above Save button
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown("**入力チェック状況**")
+            if validation.missing_or_invalid_items:
+                st.badge(
+                    f"要確認: {len(validation.missing_or_invalid_items)} 件",
+                    color="red",
+                    icon=":material/error:",
+                )
+            else:
+                st.badge(
+                    "入力完了",
+                    color="green",
+                    icon=":material/check_circle:",
+                )
+        if validation.missing_or_invalid_items:
+            summary_lines = "\n".join(
+                f"- :red[**{field_label}**]：{reason}"
+                for field_label, reason in validation.missing_or_invalid_items
+            )
+            st.warning(
+                f"以下の必須項目を確認してください：\n{summary_lines}",
+                title="未入力またはエラーのある必須項目があります",
+                icon=":material/warning:",
+            )
+        else:
+            st.markdown(
+                ":green[:material/check_circle: 必須項目はすべて入力済みです。保存できます。]"
+            )
+
     # Save button
     save_clicked = st.button(
         "設定を保存",
@@ -960,10 +1258,25 @@ def render_onboarding_panel(
         target_gid = (edit_game_id or game_id_input).strip()
         cleaned_display = display_name.strip()
         try:
+            if validation.display_name_error:
+                raise ValueError(validation.display_name_error)
+            if validation.game_id_error:
+                raise ValueError(validation.game_id_error)
             validated_gid = validate_dynamic_game_id(target_gid)
+            if not edit_game_id and validated_gid in static_game_ids:
+                raise ValueError("組み込みテナント名とは別の識別子を指定してください。")
             if not cleaned_display:
-                raise ValueError("ゲーム表示名を入力してください。")
-            validated_proj = validate_gcp_project_id(gcp_project_id, allow_empty=True)
+                raise ValueError("必須項目です：ゲーム表示名を入力してください。")
+
+            if connection_mode == CONNECTION_MODE_KB_ONLY:
+                validated_proj = ""
+            else:
+                if validation.gcp_project_id_error:
+                    raise ValueError(validation.gcp_project_id_error)
+                validated_proj = validate_gcp_project_id(
+                    gcp_project_id,
+                    allow_empty=not require_bq_project_id,
+                )
 
             thresholds = dict(DEFAULT_ALERT_THRESHOLDS)
             thresholds["dau_drop_pct"] = float(dau_drop_pct)
@@ -1028,6 +1341,8 @@ def render_onboarding_panel(
                 doc["filename"]: doc["content"] for doc in persisted_docs
             }
             st.session_state["onb_edit_game_id"] = saved_record.game_id
+            if connection_mode == CONNECTION_MODE_KB_ONLY:
+                st.session_state["onb_bq_test_result"] = None
             st.session_state["onb_member_ids"] = list(saved_record.member_ids)
             st.session_state["onb_last_saved_game_id"] = saved_record.game_id
             st.session_state["onb_last_saved_name"] = saved_record.display_name
@@ -1039,8 +1354,13 @@ def render_onboarding_panel(
 
 
 __all__ = [
+    "CONNECTION_MODES",
+    "CONNECTION_MODE_BQ",
+    "CONNECTION_MODE_KB_ONLY",
+    "OnboardingValidationResult",
     "build_iam_command_template",
     "parse_focus_stages",
     "render_onboarding_panel",
     "reset_onboarding_form",
+    "validate_onboarding_inputs",
 ]

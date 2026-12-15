@@ -46,6 +46,7 @@ from text_to_sql_demo import (  # noqa: E402
     SUPPORTED_LLM_PROVIDERS,
     _get_gemini_model,
     _get_llm_provider,
+    answer_kb_only_with_meta,
     extract_sql,
     generate_sql_with_meta,
     load_dbt_metadata,
@@ -87,12 +88,10 @@ VIEW_OPS = "運用・FinOps"
 APP_VIEWS: tuple[str, ...] = (VIEW_DASHBOARD, VIEW_COPILOT, VIEW_OPS)
 
 OPS_SECTION_FINOPS = "コスト・稼働監視"
-OPS_SECTION_BYOC = "ゲーム接続・管理 (BYOC)"
 OPS_SECTION_SECURITY = "セキュリティ・指標辞書"
 OPS_SECTION_MEMORY = "長期メモリ管理"
 OPS_SECTIONS: tuple[str, ...] = (
     OPS_SECTION_FINOPS,
-    OPS_SECTION_BYOC,
     OPS_SECTION_SECURITY,
     OPS_SECTION_MEMORY,
 )
@@ -372,6 +371,7 @@ def _resolve_effective_tool_backend(
     *,
     startup_game_id: str | None = None,
     startup_project_id: str | None = None,
+    allow_host_fallback: bool = True,
 ) -> tuple[str, bool]:
     """Resolve effective tool backend ('local' or 'mcp') and cross-tenant fallback flag.
 
@@ -396,7 +396,10 @@ def _resolve_effective_tool_backend(
         if startup_project_id is not None
         else os.environ.get("GCP_PROJECT_ID", "")
     ).strip()
-    tenant_project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
+    tenant_project_id = _tenant_config.resolve_effective_project_id(
+        tenant_cfg,
+        allow_host_fallback=allow_host_fallback,
+    )
     if tenant_project_id and tenant_project_id != base_project_id:
         return "local", True
 
@@ -471,6 +474,7 @@ def _switch_active_tenant(
     st.session_state["current_session"] = _create_empty_session(actor_id)
     st.session_state.pop("copilot_retry_pending_turn", None)
     st.session_state.pop("copilot_failed_job_notice", None)
+    st.session_state["onboarding_dialog_open"] = False
     _clear_distill_state()
     _dashboard_view.clear_dashboard_cache()
     st.rerun()
@@ -978,10 +982,9 @@ def _format_view_label(view: str) -> str:
 
 
 def _format_ops_section_label(section: str) -> str:
-    """Attach Material Symbols icons to the 4 Ops & FinOps sub-navigation sections."""
+    """Attach Material Symbols icons to the 3 Ops & FinOps sub-navigation sections."""
     icons = {
         OPS_SECTION_FINOPS: ":material/monitoring:",
-        OPS_SECTION_BYOC: ":material/add_business:",
         OPS_SECTION_SECURITY: ":material/verified_user:",
         OPS_SECTION_MEMORY: ":material/psychology:",
     }
@@ -1126,8 +1129,24 @@ def _build_tenant_preset_questions(
 
 def _build_copilot_quick_prompts(
     tenant_cfg: _tenant_config.TenantConfig,
+    *,
+    is_kb_only: bool = False,
 ) -> dict[str, str]:
-    """Return 4 concise quick-start pill labels mapped to personalized Japanese prompts."""
+    """Return concise quick-start pill labels mapped to personalized Japanese prompts."""
+    if is_kb_only:
+        return {
+            ":material/menu_book: ナレッジベース要約": (
+                f"{tenant_cfg.display_name} の登録済みナレッジベース文書の要点を整理して"
+            ),
+            ":material/support_agent: 運用ルール・SOP 確認": (
+                f"{tenant_cfg.display_name} のナレッジベースに記載された"
+                "重要な運用ルール・注意点を教えて"
+            ),
+            ":material/help: このモードでできること": (
+                f"{tenant_cfg.display_name} は現在ナレッジベース専用モードです。"
+                "利用可能な質問・分析範囲を案内して"
+            ),
+        }
     presets = _build_tenant_preset_questions(tenant_cfg)
     return {
         ":material/person_alert: 高リスク離脱・未解決CS": presets[0][1],
@@ -1147,6 +1166,8 @@ def _render_sidebar(
     mcp_fallback: bool = False,
     principal: _auth.Principal | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool | None = None,
+    is_kb_only: bool | None = None,
 ) -> tuple[str, str, str]:
     """Render slim SaaS sidebar with tenant switcher, OIDC/IAP identity, mode, LLM, and history."""
     active_tenant = (
@@ -1154,12 +1175,34 @@ def _render_sidebar(
         if (tenant_cfg is not None or enforce_ownership)
         else _tenant_config.load_tenant_config()
     )
+    is_admin_user = principal.is_admin if principal is not None else False
+    effective_allow_host_fallback = (
+        bool(allow_host_fallback)
+        if allow_host_fallback is not None
+        else _tenant_config.is_host_project_fallback_allowed(
+            active_tenant,
+            is_admin=is_admin_user,
+            enforce_ownership=enforce_ownership,
+        )
+    )
+    effective_is_kb_only = (
+        bool(is_kb_only)
+        if is_kb_only is not None
+        else _tenant_config.is_kb_only_tenant(
+            active_tenant,
+            is_admin=is_admin_user,
+            enforce_ownership=enforce_ownership,
+        )
+    )
     active_auth = auth_actor if auth_actor is not None else _resolve_authenticated_actor()
     if effective_tool_backend is not None:
         tool_backend = effective_tool_backend
         fallback_active = bool(mcp_fallback)
     elif active_tenant is not None:
-        tool_backend, fallback_active = _resolve_effective_tool_backend(active_tenant)
+        tool_backend, fallback_active = _resolve_effective_tool_backend(
+            active_tenant,
+            allow_host_fallback=effective_allow_host_fallback,
+        )
     else:
         tool_backend, fallback_active = "local", False
 
@@ -1242,6 +1285,12 @@ def _render_sidebar(
                         ),
                         color="blue" if active_tenant.is_dynamic else "gray",
                     )
+                    if effective_is_kb_only:
+                        st.badge(
+                            "KB 専用",
+                            icon=":material/menu_book:",
+                            color="green",
+                        )
                     if fallback_active:
                         st.badge(
                             "Local 自動切替",
@@ -1259,7 +1308,9 @@ def _render_sidebar(
                 st.caption(f"**重点ステージ:** `{focus_stages_display}`")
                 if active_tenant.gcp_project_id:
                     st.caption(f"**BYOC Project:** `{active_tenant.gcp_project_id}`")
-                else:
+                elif effective_is_kb_only:
+                    st.caption("**データ接続:** `KB 専用 (BigQuery 未接続)`")
+                elif effective_allow_host_fallback:
                     override_project = _tenant_config.resolve_tenant_project_overrides().get(
                         active_tenant.game_id, ""
                     )
@@ -1267,17 +1318,14 @@ def _render_sidebar(
                         st.caption(f"**GCP Project:** `{override_project}`")
 
         if st.button(
-            "+ 新規ゲーム接続",
+            "ゲーム接続・管理",
             key="sidebar_new_game_btn",
             icon=":material/add_business:",
             width="stretch",
             type="secondary",
         ):
             _onboarding_view.reset_onboarding_form()
-            st.session_state["active_view"] = VIEW_OPS
-            st.session_state["onboarding_panel_expanded"] = True
-            st.session_state["ops_active_section"] = OPS_SECTION_BYOC
-            st.session_state["ops_subtab"] = OPS_SECTION_BYOC
+            st.session_state["onboarding_dialog_open"] = active_tenant is not None
             st.rerun()
 
         if principal is not None:
@@ -1308,7 +1356,7 @@ def _render_sidebar(
                     st.session_state.pop("copilot_failed_job_notice", None)
                     st.session_state.pop("ops_active_section", None)
                     st.session_state.pop("ops_subtab", None)
-                    st.session_state.pop("onboarding_panel_expanded", None)
+                    st.session_state["onboarding_dialog_open"] = False
                     _clear_distill_state()
                     _onboarding_view.reset_onboarding_form()
                     st.logout()
@@ -1446,14 +1494,28 @@ def _validate_runtime_env(
     *,
     project_id_override: str = "",
     bq_location_override: str = "",
+    allow_host_fallback: bool = True,
+    allow_empty_project: bool = False,
 ) -> tuple[str, str] | None:
     """Verify required runtime target project and API keys without exposing secret values."""
-    project_id = (project_id_override or "").strip() or os.environ.get("GCP_PROJECT_ID", "").strip()
-    if not project_id:
-        st.error(
-            "環境変数 `GCP_PROJECT_ID` が設定されていません。"
-            "クエリを実行する前に環境変数または BYOC 接続設定で指定してください。"
-        )
+    cleaned_override = (project_id_override or "").strip()
+    project_id = (
+        cleaned_override
+        if not allow_host_fallback
+        else (cleaned_override or os.environ.get("GCP_PROJECT_ID", "").strip())
+    )
+    if not project_id and not allow_empty_project:
+        if allow_host_fallback:
+            st.error(
+                "環境変数 `GCP_PROJECT_ID` が設定されていません。"
+                "クエリを実行する前に環境変数または BYOC 接続設定で指定してください。"
+            )
+        else:
+            st.error(
+                "このテナントには BigQuery プロジェクトが設定されていません。"
+                "「ゲーム接続・管理」で GCP Project ID を設定するか、"
+                "ナレッジベース専用モードをご利用ください。"
+            )
         return None
 
     if selected_provider == "gemini" and not os.environ.get("GEMINI_API_KEY", "").strip():
@@ -1479,21 +1541,40 @@ def _resolve_turn_runtime_env(
     *,
     tenant_config: _tenant_config.TenantConfig | None = None,
     game_id: str | None = None,
+    allow_host_fallback: bool = True,
 ) -> tuple[str, str] | None:
     """Resolve effective tenant project/location and validate runtime env for one turn."""
     if tenant_config is not None:
-        project_id_override = _tenant_config.resolve_effective_project_id(tenant_config)
+        project_id_override = _tenant_config.resolve_effective_project_id(
+            tenant_config,
+            allow_host_fallback=allow_host_fallback,
+        )
         bq_location_override = (getattr(tenant_config, "bq_location", "") or "").strip()
+        allow_empty_project = (
+            bool(getattr(tenant_config, "is_dynamic", False))
+            and not allow_host_fallback
+            and not project_id_override
+        )
     else:
         active_gid = _resolve_active_game_id(game_id)
-        project_id_override = _tenant_config.resolve_tenant_project_overrides().get(
-            active_gid, ""
-        ) or _tenant_config.resolve_effective_project_id(None)
+        override_map = _tenant_config.resolve_tenant_project_overrides()
+        if allow_host_fallback:
+            project_id_override = override_map.get(
+                active_gid, ""
+            ) or _tenant_config.resolve_effective_project_id(
+                None,
+                allow_host_fallback=True,
+            )
+        else:
+            project_id_override = override_map.get(active_gid, "")
         bq_location_override = ""
+        allow_empty_project = False
     return _validate_runtime_env(
         selected_provider,
         project_id_override=project_id_override,
         bq_location_override=bq_location_override,
+        allow_host_fallback=allow_host_fallback,
+        allow_empty_project=allow_empty_project,
     )
 
 
@@ -1547,6 +1628,24 @@ class _FastTurnError(RuntimeError):
         self.blocked_sql = blocked_sql
 
 
+def _is_effective_kb_only(
+    tenant_config: _tenant_config.TenantConfig | None,
+    *,
+    project_id: str = "",
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
+) -> bool:
+    """Determine whether a turn must execute strictly in KB-only mode (no BigQuery)."""
+    if is_kb_only:
+        return True
+    return (
+        tenant_config is not None
+        and bool(getattr(tenant_config, "is_dynamic", False))
+        and not allow_host_fallback
+        and not str(project_id or "").strip()
+    )
+
+
 def _run_fast_turn_worker(
     question: str,
     selected_provider: str,
@@ -1562,9 +1661,11 @@ def _run_fast_turn_worker(
     bq_client_factory: Callable[[str, str], Any] | None = None,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute single-step Text-to-SQL turn without any Streamlit API calls."""
+    """Execute single-step Text-to-SQL or KB-only turn without any Streamlit API calls."""
     _assert_tenant_allowed(
         tenant_config,
         allowed_game_ids,
@@ -1612,6 +1713,94 @@ def _run_fast_turn_worker(
                 llm_steps=llm_steps,
                 failure_category=failure_category,
             ),
+        )
+
+    effective_kb_only = _is_effective_kb_only(
+        tenant_config,
+        project_id=project_id,
+        allow_host_fallback=allow_host_fallback,
+        is_kb_only=is_kb_only,
+    )
+    if effective_kb_only:
+        _emit_progress("ナレッジベース専用モードで回答を生成中…")
+        if dynamic_kb_docs or attachments:
+            try:
+                optional_kb_kwargs = (
+                    {
+                        "game_id": active_game_id,
+                        "tenant_config": tenant_config,
+                        "dynamic_kb_docs": dynamic_kb_docs,
+                    }
+                    if tenant_config is not None
+                    else {}
+                )
+                kb_result = _call_with_supported_kwargs(
+                    answer_kb_only_with_meta,
+                    optional_kwargs=optional_kb_kwargs,
+                    question=effective_question,
+                    provider=selected_provider,
+                )
+            except Exception as exc:
+                _record_fast_telemetry(
+                    model_used=selected_provider,
+                    fallback_triggered=False,
+                    tool_calls_count=0,
+                    bytes_billed_total=0,
+                    security_violations=0,
+                    llm_steps=1,
+                    failure_category="provider_error",
+                )
+                raise _FastTurnError(f"ナレッジベース回答生成エラー：{exc}") from exc
+
+            answer_text = str(kb_result.text or "").strip()
+            model_used_label = f"{kb_result.provider}/{kb_result.model}"
+            fallback_flag = bool(kb_result.used_fallback)
+            llm_steps_val = 1
+        else:
+            display_label = (
+                tenant_config.display_name if tenant_config is not None else active_game_id
+            )
+            answer_text = (
+                f"{display_label} は現在 **ナレッジベース専用モード（BigQuery 未接続）**"
+                "で動作しているため、BigQuery SQL や KPI 集計は実行されません。\n\n"
+                "現在このテナントにはナレッジ文書がまだ登録されていません。"
+                "「ゲーム接続・管理」のステップ 3 から `.md` / `.txt` 文書をアップロードするか、"
+                "GCP Project ID を設定して BigQuery に接続してください。"
+            )
+            model_used_label = "kb_only/none"
+            fallback_flag = False
+            llm_steps_val = 0
+
+        _, answer_masked = mask_pii_data(answer_text)
+        total_masked_pii += answer_masked
+        elapsed = round(time.monotonic() - started_at, 2)
+        telemetry_payload = _record_fast_telemetry(
+            model_used=model_used_label,
+            fallback_triggered=fallback_flag,
+            tool_calls_count=0,
+            bytes_billed_total=0,
+            security_violations=0,
+            llm_steps=llm_steps_val,
+            failure_category="",
+        )
+        return _build_assistant_message(
+            answer_text,
+            meta={
+                "mode": MODE_FAST,
+                "kb_only": True,
+                "trace_id": trace_id,
+                "model_used": model_used_label,
+                "fallback_triggered": fallback_flag,
+                "sql": "",
+                "rows": [],
+                "row_count": 0,
+                "bytes_processed": 0,
+                "bytes_billed_total": 0,
+                "elapsed_seconds": elapsed,
+                "llm_steps": llm_steps_val,
+                "failure_category": "",
+                "telemetry": telemetry_payload,
+            },
         )
 
     _emit_progress("dbt marts メタデータを読み込み中…")
@@ -1766,20 +1955,35 @@ def _execute_fast_turn(
     *,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
 ) -> dict[str, Any] | None:
-    """Execute single-step Text-to-SQL turn synchronously in UI and return an assistant message."""
+    """Execute single-step Text-to-SQL or KB-only turn synchronously in UI."""
     _assert_tenant_allowed(
         tenant_config,
         allowed_game_ids,
         enforce_ownership=enforce_ownership,
     )
-    try:
-        schema_yml = get_dbt_metadata()
-    except OSError as exc:
-        st.error(f"dbt marts メタデータの読み込みに失敗しました：{exc}")
-        return None
+    effective_kb_only = _is_effective_kb_only(
+        tenant_config,
+        project_id=project_id,
+        allow_host_fallback=allow_host_fallback,
+        is_kb_only=is_kb_only,
+    )
+    schema_yml: str | None = None
+    if not effective_kb_only:
+        try:
+            schema_yml = get_dbt_metadata()
+        except OSError as exc:
+            st.error(f"dbt marts メタデータの読み込みに失敗しました：{exc}")
+            return None
 
-    with st.spinner("読み取り専用 BigQuery SQL を生成・検証・実行中..."):
+    spinner_msg = (
+        "ナレッジベースを参照して回答を生成中..."
+        if effective_kb_only
+        else "読み取り専用 BigQuery SQL を生成・検証・実行中..."
+    )
+    with st.spinner(spinner_msg):
         try:
             return _run_fast_turn_worker(
                 question=question,
@@ -1794,6 +1998,8 @@ def _execute_fast_turn(
                 bq_client_factory=get_bq_client,
                 allowed_game_ids=allowed_game_ids,
                 enforce_ownership=enforce_ownership,
+                allow_host_fallback=allow_host_fallback,
+                is_kb_only=effective_kb_only,
             )
         except _FastTurnError as exc:
             st.error(exc.user_message)
@@ -1822,6 +2028,8 @@ def _run_react_turn_worker(
     bq_client: Any | None = None,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute bounded ReAct turn without any Streamlit API calls."""
@@ -1830,16 +2038,33 @@ def _run_react_turn_worker(
         allowed_game_ids,
         enforce_ownership=enforce_ownership,
     )
+    effective_kb_only = _is_effective_kb_only(
+        tenant_config,
+        project_id=project_id,
+        allow_host_fallback=allow_host_fallback,
+        is_kb_only=is_kb_only,
+    )
     if on_progress is not None:
-        on_progress("自律型 ReAct エージェントの推論を開始しています…")
+        on_progress(
+            "ナレッジベース専用モードで推論を開始しています…"
+            if effective_kb_only
+            else "自律型 ReAct エージェントの推論を開始しています…"
+        )
 
     resolved_bq_client = (
-        bq_client
-        if bq_client is not None
-        else bigquery.Client(project=project_id, location=bq_location)
+        None
+        if effective_kb_only or not str(project_id or "").strip()
+        else (
+            bq_client
+            if bq_client is not None
+            else bigquery.Client(project=project_id, location=bq_location)
+        )
     )
     dynamic_kb_docs = tenant_config.kb_docs_override if tenant_config is not None else None
-    optional_react_kwargs: dict[str, Any] = {}
+    optional_react_kwargs: dict[str, Any] = {
+        "allow_host_fallback": allow_host_fallback,
+        "kb_only": effective_kb_only,
+    }
     if on_progress is not None:
         optional_react_kwargs["on_progress"] = on_progress
 
@@ -1849,7 +2074,7 @@ def _run_react_turn_worker(
         question=question,
         provider=selected_provider,
         bq_client=resolved_bq_client,
-        project_id=project_id,
+        project_id="" if effective_kb_only else project_id,
         bq_location=bq_location,
         chat_history=chat_history,
         attachments=attachments or None,
@@ -1864,6 +2089,7 @@ def _run_react_turn_worker(
 
     meta_payload: dict[str, Any] = {
         "mode": MODE_REACT,
+        "kb_only": effective_kb_only,
         "model_used": str(result.get("model_used") or "unknown"),
         "fallback_triggered": bool(result.get("fallback_triggered")),
         "tool_trace": result.get("tool_trace") or [],
@@ -1905,6 +2131,8 @@ def _execute_react_turn(
     *,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
 ) -> dict[str, Any] | None:
     """Execute bounded ReAct turn synchronously in UI with spinner and error alerts."""
     _assert_tenant_allowed(
@@ -1912,9 +2140,24 @@ def _execute_react_turn(
         allowed_game_ids,
         enforce_ownership=enforce_ownership,
     )
-    with st.spinner("自律型 ReAct エージェントが推論・データ検証を実行中..."):
+    effective_kb_only = _is_effective_kb_only(
+        tenant_config,
+        project_id=project_id,
+        allow_host_fallback=allow_host_fallback,
+        is_kb_only=is_kb_only,
+    )
+    spinner_msg = (
+        "ナレッジベース専用モードで ReAct 推論を実行中..."
+        if effective_kb_only
+        else "自律型 ReAct エージェントが推論・データ検証を実行中..."
+    )
+    with st.spinner(spinner_msg):
         try:
-            bq_client = get_bq_client(project_id, bq_location)
+            bq_client = (
+                None
+                if effective_kb_only or not str(project_id or "").strip()
+                else get_bq_client(project_id, bq_location)
+            )
             return _run_react_turn_worker(
                 question=question,
                 selected_provider=selected_provider,
@@ -1931,6 +2174,8 @@ def _execute_react_turn(
                 bq_client=bq_client,
                 allowed_game_ids=allowed_game_ids,
                 enforce_ownership=enforce_ownership,
+                allow_host_fallback=allow_host_fallback,
+                is_kb_only=effective_kb_only,
             )
         except SecurityViolationError as exc:
             st.error(f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}")
@@ -2396,6 +2641,8 @@ def _submit_background_turn(
     *,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
     retry_existing: bool = False,
 ) -> bool:
     """Validate inputs/env on UI thread, persist user turn, and enqueue background job."""
@@ -2420,10 +2667,17 @@ def _submit_background_turn(
         selected_provider,
         tenant_config=tenant_config,
         game_id=game_id,
+        allow_host_fallback=allow_host_fallback,
     )
     if env_config is None:
         return False
     project_id, bq_location = env_config
+    effective_kb_only = _is_effective_kb_only(
+        tenant_config,
+        project_id=project_id,
+        allow_host_fallback=allow_host_fallback,
+        is_kb_only=is_kb_only,
+    )
 
     active_game_id = (
         tenant_config.game_id if tenant_config is not None else _resolve_active_game_id(game_id)
@@ -2442,20 +2696,27 @@ def _submit_background_turn(
         return False
 
     schema_yml: str | None = None
-    if selected_mode != MODE_REACT:
+    if selected_mode != MODE_REACT and not effective_kb_only:
         try:
             schema_yml = get_dbt_metadata()
         except OSError as exc:
             st.error(f"dbt marts メタデータの読み込みに失敗しました：{exc}")
             return False
 
-    bq_client = get_bq_client(project_id, bq_location)
+    bq_client = (
+        None
+        if effective_kb_only or not str(project_id or "").strip()
+        else get_bq_client(project_id, bq_location)
+    )
     active_telemetry_store = (
         telemetry_store if telemetry_store is not None else _create_telemetry_store(store)
     )
     effective_tool_backend: str | None = None
     if tenant_config is not None:
-        effective_tool_backend, _ = _resolve_effective_tool_backend(tenant_config)
+        effective_tool_backend, _ = _resolve_effective_tool_backend(
+            tenant_config,
+            allow_host_fallback=allow_host_fallback,
+        )
 
     if retry_existing:
         persisted_session = (
@@ -2510,6 +2771,8 @@ def _submit_background_turn(
                     bq_client=bq_client,
                     allowed_game_ids=allowed_game_ids,
                     enforce_ownership=enforce_ownership,
+                    allow_host_fallback=allow_host_fallback,
+                    is_kb_only=effective_kb_only,
                     on_progress=on_progress,
                 )
             except SecurityViolationError as exc:
@@ -2532,6 +2795,8 @@ def _submit_background_turn(
             bq_client=bq_client,
             allowed_game_ids=allowed_game_ids,
             enforce_ownership=enforce_ownership,
+            allow_host_fallback=allow_host_fallback,
+            is_kb_only=effective_kb_only,
             on_progress=on_progress,
         )
 
@@ -2567,6 +2832,8 @@ def _run_submitted_turn(
     *,
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
     retry_existing: bool = False,
 ) -> bool:
     """Persist the user message immediately, run one assistant turn, and save the reply."""
@@ -2626,10 +2893,17 @@ def _run_submitted_turn(
         selected_provider,
         tenant_config=tenant_config,
         game_id=game_id,
+        allow_host_fallback=allow_host_fallback,
     )
     if env_config is None:
         return False
     project_id, bq_location = env_config
+    effective_kb_only = _is_effective_kb_only(
+        tenant_config,
+        project_id=project_id,
+        allow_host_fallback=allow_host_fallback,
+        is_kb_only=is_kb_only,
+    )
 
     active_telemetry_store = (
         telemetry_store if telemetry_store is not None else _create_telemetry_store(store)
@@ -2639,7 +2913,10 @@ def _run_submitted_turn(
     )
     effective_tool_backend: str | None = None
     if tenant_config is not None:
-        effective_tool_backend, _ = _resolve_effective_tool_backend(tenant_config)
+        effective_tool_backend, _ = _resolve_effective_tool_backend(
+            tenant_config,
+            allow_host_fallback=allow_host_fallback,
+        )
 
     with st.chat_message("assistant"):
         empty_factory = getattr(st, "empty", None)
@@ -2669,6 +2946,8 @@ def _run_submitted_turn(
                     tool_backend=effective_tool_backend,
                     allowed_game_ids=allowed_game_ids,
                     enforce_ownership=enforce_ownership,
+                    allow_host_fallback=allow_host_fallback,
+                    is_kb_only=effective_kb_only,
                 )
             else:
                 assistant_msg = _execute_fast_turn(
@@ -2682,6 +2961,8 @@ def _run_submitted_turn(
                     tenant_config=tenant_config,
                     allowed_game_ids=allowed_game_ids,
                     enforce_ownership=enforce_ownership,
+                    allow_host_fallback=allow_host_fallback,
+                    is_kb_only=effective_kb_only,
                 )
         finally:
             if generating_notice is not None:
@@ -2715,8 +2996,22 @@ def _render_copilot_view(
     current_session: dict[str, Any],
     allowed_game_ids: set[str] | frozenset[str] | None = None,
     enforce_ownership: bool = False,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool | None = None,
 ) -> None:
     """Render the clean AI Copilot multi-turn workspace with pills suggestions and HITL."""
+    effective_kb_only = (
+        bool(is_kb_only)
+        if is_kb_only is not None
+        else (
+            bool(getattr(tenant_cfg, "is_dynamic", False))
+            and not allow_host_fallback
+            and not _tenant_config.resolve_effective_project_id(
+                tenant_cfg,
+                allow_host_fallback=allow_host_fallback,
+            )
+        )
+    )
     flash_success = st.session_state.pop("distill_flash_success", None)
     if flash_success:
         st.success(str(flash_success))
@@ -2794,11 +3089,17 @@ def _render_copilot_view(
         _render_chat_history(history_messages)
 
     suggestions_slot = st.empty()
-    quick_prompts = _build_copilot_quick_prompts(tenant_cfg)
+    quick_prompts = _build_copilot_quick_prompts(tenant_cfg, is_kb_only=effective_kb_only)
     selected_pill: str | None = None
     if not history_messages and active_session_job is None:
         with suggestions_slot.container():
-            st.caption(f"{tenant_cfg.display_name} のデータ分析・離脱要因調査を開始できます。")
+            if effective_kb_only:
+                st.caption(
+                    f"{tenant_cfg.display_name} はナレッジベース専用モード（BigQuery 未接続）です。"
+                    "登録済みナレッジ文書および添付ファイルに基づいて回答します。"
+                )
+            else:
+                st.caption(f"{tenant_cfg.display_name} のデータ分析・離脱要因調査を開始できます。")
             selected_pill = st.pills(
                 "クイック分析",
                 options=list(quick_prompts.keys()),
@@ -2892,6 +3193,8 @@ def _render_copilot_view(
                     tenant_config=tenant_cfg,
                     allowed_game_ids=allowed_game_ids,
                     enforce_ownership=enforce_ownership,
+                    allow_host_fallback=allow_host_fallback,
+                    is_kb_only=effective_kb_only,
                     retry_existing=retry_existing,
                 )
                 if turn_submitted:
@@ -2911,6 +3214,8 @@ def _render_copilot_view(
                     tenant_config=tenant_cfg,
                     allowed_game_ids=allowed_game_ids,
                     enforce_ownership=enforce_ownership,
+                    allow_host_fallback=allow_host_fallback,
+                    is_kb_only=effective_kb_only,
                     retry_existing=retry_existing,
                 )
                 if turn_saved:
@@ -2925,6 +3230,66 @@ def _render_copilot_view(
         )
 
 
+def _close_onboarding_dialog() -> None:
+    """Close the BYOC onboarding modal dialog."""
+    st.session_state["onboarding_dialog_open"] = False
+
+
+@st.dialog(
+    "ゲーム接続・テナント管理 (BYOC)",
+    width="large",
+    icon=":material/add_business:",
+    on_dismiss=_close_onboarding_dialog,
+)
+def _open_onboarding_dialog(
+    *,
+    registry_store: _tenant_registry_store.TenantRegistryStore,
+    active_game_id: str,
+    actor_id: str,
+    default_project_id: str = "",
+    principal_id: str | None = None,
+    is_admin: bool = False,
+    enforce_ownership: bool = False,
+    allowed_game_ids: set[str] | frozenset[str] | None = None,
+) -> None:
+    """Render the self-service BYOC onboarding & tenant management modal dialog."""
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(
+            "新しいゲームの BigQuery プロジェクト接続、設定登録、"
+            "およびテナント専用ナレッジベース管理をセルフサービスで実行できます。"
+        )
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="right",
+            width="content",
+            vertical_alignment="center",
+        ):
+            if st.button(
+                "閉じる",
+                key="onb_close_dialog_btn",
+                icon=":material/close:",
+                type="secondary",
+                width="content",
+            ):
+                _close_onboarding_dialog()
+                st.rerun()
+
+    _onboarding_view.render_onboarding_panel(
+        registry_store,
+        active_game_id=active_game_id,
+        on_switch_tenant=lambda gid: _switch_active_tenant(
+            gid,
+            actor_id=actor_id,
+            allowed_game_ids=allowed_game_ids if enforce_ownership else None,
+        ),
+        default_project_id=default_project_id,
+        principal_id=principal_id,
+        is_admin=is_admin,
+        enforce_ownership=enforce_ownership,
+        show_header=False,
+    )
+
+
 def _render_ops_view(
     *,
     tenant_cfg: _tenant_config.TenantConfig,
@@ -2933,26 +3298,21 @@ def _render_ops_view(
     actor_id: str,
     selected_provider: str,
     current_session: dict[str, Any],
-    registry_store: _tenant_registry_store.TenantRegistryStore | None = None,
-    principal: _auth.Principal | None = None,
-    enforce_ownership: bool = False,
-    allowed_game_ids: set[str] | frozenset[str] | None = None,
+    allow_host_fallback: bool = True,
+    is_kb_only: bool = False,
 ) -> None:
-    """Render sectioned Ops & FinOps workspace: FinOps, BYOC, Guardrails/Metrics, Memory."""
+    """Render sectioned Ops & FinOps workspace: FinOps, Guardrails/Metrics, Memory."""
     st.caption(
-        "AI エージェントの稼働・コスト監視、ゲーム (BYOC) の接続管理、"
-        "セキュリティ設定・指標辞書、および長期メモリを領域別に管理します。"
+        "AI エージェントの稼働・コスト監視、セキュリティ設定・指標辞書、"
+        "および長期メモリを領域別に管理します。"
     )
 
-    st.session_state.setdefault("ops_active_section", OPS_SECTION_FINOPS)
-    if st.session_state.pop("onboarding_panel_expanded", False):
-        st.session_state["ops_active_section"] = OPS_SECTION_BYOC
-        st.session_state["ops_subtab"] = OPS_SECTION_BYOC
-    elif "ops_subtab" not in st.session_state:
-        saved_section = st.session_state.get("ops_active_section", OPS_SECTION_FINOPS)
-        st.session_state["ops_subtab"] = (
-            saved_section if saved_section in OPS_SECTIONS else OPS_SECTION_FINOPS
-        )
+    saved_section = st.session_state.get("ops_active_section", OPS_SECTION_FINOPS)
+    if saved_section not in OPS_SECTIONS:
+        saved_section = OPS_SECTION_FINOPS
+    st.session_state["ops_active_section"] = saved_section
+    if st.session_state.get("ops_subtab") not in OPS_SECTIONS:
+        st.session_state["ops_subtab"] = saved_section
 
     selected_section = st.segmented_control(
         "運用・FinOps セクション切替",
@@ -2968,7 +3328,10 @@ def _render_ops_view(
     st.session_state["ops_active_section"] = selected_section
 
     if selected_section == OPS_SECTION_FINOPS:
-        tool_backend, mcp_fallback = _resolve_effective_tool_backend(tenant_cfg)
+        tool_backend, mcp_fallback = _resolve_effective_tool_backend(
+            tenant_cfg,
+            allow_host_fallback=allow_host_fallback,
+        )
         with st.container(horizontal=True, vertical_alignment="center"):
             st.caption(
                 "直近 24 時間のエージェント稼働指標、BigQuery 課金予算の消化状況、"
@@ -2980,6 +3343,12 @@ def _render_ops_view(
                 width="content",
                 vertical_alignment="center",
             ):
+                if is_kb_only:
+                    st.badge(
+                        "KB 専用",
+                        icon=":material/menu_book:",
+                        color="green",
+                    )
                 st.badge(
                     f"Storage: {'GCS' if store.backend_name == 'gcs' else 'Local'}",
                     icon=":material/cloud:" if store.backend_name == "gcs" else ":material/folder:",
@@ -2997,45 +3366,11 @@ def _render_ops_view(
                         color="orange",
                     )
         _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
-    elif selected_section == OPS_SECTION_BYOC:
-        active_registry = registry_store or _create_tenant_registry_store(store)
-        effective_default_project = os.environ.get("GCP_PROJECT_ID", "").strip()
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.caption(
-                "新しいゲームの BigQuery (BYOC) 接続、ナレッジベース登録、"
-                "および共有メンバー権限を直接管理できます。"
-            )
-            with st.container(
-                horizontal=True,
-                horizontal_alignment="right",
-                width="content",
-                vertical_alignment="center",
-            ):
-                st.badge(
-                    f"対象: {tenant_cfg.display_name}",
-                    icon=":material/sports_esports:",
-                    color="blue",
-                )
-                st.badge(
-                    "BYOC" if tenant_cfg.is_dynamic else "組み込み",
-                    icon=":material/cloud_done:" if tenant_cfg.is_dynamic else ":material/lock:",
-                    color="blue" if tenant_cfg.is_dynamic else "gray",
-                )
-        _onboarding_view.render_onboarding_panel(
-            active_registry,
-            active_game_id=tenant_cfg.game_id,
-            on_switch_tenant=lambda gid: _switch_active_tenant(
-                gid,
-                actor_id=actor_id,
-                allowed_game_ids=allowed_game_ids if enforce_ownership else None,
-            ),
-            default_project_id=effective_default_project,
-            principal_id=principal.principal_id if principal is not None else None,
-            is_admin=principal.is_admin if principal is not None else False,
-            enforce_ownership=enforce_ownership,
-        )
     elif selected_section == OPS_SECTION_SECURITY:
-        effective_project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
+        effective_project_id = _tenant_config.resolve_effective_project_id(
+            tenant_cfg,
+            allow_host_fallback=allow_host_fallback,
+        )
         has_project = bool(effective_project_id)
         has_project_override = bool(
             tenant_cfg.gcp_project_id
@@ -3099,7 +3434,11 @@ def _render_ops_view(
                     "GCP_PROJECT_ID": (
                         f"設定済み (`{effective_project_id}`)"
                         if has_project_override
-                        else ("設定済み" if has_project else "未設定")
+                        else (
+                            "設定済み"
+                            if has_project
+                            else ("未設定（ナレッジベース専用モード）" if is_kb_only else "未設定")
+                        )
                     ),
                     "GEMINI_API_KEY": "設定済み" if has_gemini_key else "未設定",
                     "DEEPSEEK_API_KEY": "設定済み" if has_deepseek_key else "未設定",
@@ -3232,10 +3571,12 @@ def _render_empty_tenant_onboarding(
             width="content",
         ):
             _onboarding_view.reset_onboarding_form()
-            st.session_state["onboarding_panel_expanded"] = True
+            st.session_state["onboarding_dialog_open"] = False
             st.rerun()
 
-    effective_default_project = os.environ.get("GCP_PROJECT_ID", "").strip()
+    effective_default_project = (
+        os.environ.get("GCP_PROJECT_ID", "").strip() if principal.is_admin else ""
+    )
     with st.container(border=True):
         _onboarding_view.render_onboarding_panel(
             registry_store,
@@ -3254,6 +3595,7 @@ def _render_empty_tenant_onboarding(
 
 def main() -> None:
     """Render the Streamlit multi-tenant LiveOps SaaS workspace."""
+    st.session_state.setdefault("onboarding_dialog_open", False)
     oidc_enabled = _auth.is_oidc_login_enabled()
     principal: _auth.Principal | None = None
 
@@ -3285,7 +3627,7 @@ def main() -> None:
             st.session_state.pop("copilot_failed_job_notice", None)
             st.session_state.pop("ops_active_section", None)
             st.session_state.pop("ops_subtab", None)
-            st.session_state.pop("onboarding_panel_expanded", None)
+            st.session_state["onboarding_dialog_open"] = False
             _clear_distill_state()
             _onboarding_view.reset_onboarding_form()
             _dashboard_view.clear_dashboard_cache()
@@ -3356,8 +3698,29 @@ def main() -> None:
                 game_id=tenant_cfg.game_id,
                 current_session=st.session_state["current_session"],
             )
+        allow_host_fallback = (
+            _tenant_config.is_host_project_fallback_allowed(
+                tenant_cfg,
+                is_admin=principal.is_admin,
+                enforce_ownership=True,
+            )
+            if tenant_cfg is not None
+            else True
+        )
+        is_kb_only = (
+            _tenant_config.is_kb_only_tenant(
+                tenant_cfg,
+                is_admin=principal.is_admin,
+                enforce_ownership=True,
+            )
+            if tenant_cfg is not None
+            else False
+        )
         tool_backend, mcp_fallback = (
-            _resolve_effective_tool_backend(tenant_cfg)
+            _resolve_effective_tool_backend(
+                tenant_cfg,
+                allow_host_fallback=allow_host_fallback,
+            )
             if tenant_cfg is not None
             else ("local", False)
         )
@@ -3371,6 +3734,8 @@ def main() -> None:
             mcp_fallback=mcp_fallback,
             principal=principal,
             enforce_ownership=True,
+            allow_host_fallback=allow_host_fallback,
+            is_kb_only=is_kb_only,
         )
 
         if tenant_cfg is None:
@@ -3457,8 +3822,21 @@ def main() -> None:
             ensure_game_id=tenant_cfg.game_id,
         )
         allowed_ids = {str(item["game_id"]) for item in available_tenants}
-        tool_backend, mcp_fallback = _resolve_effective_tool_backend(tenant_cfg)
         enforce_ownership = False
+        allow_host_fallback = _tenant_config.is_host_project_fallback_allowed(
+            tenant_cfg,
+            is_admin=False,
+            enforce_ownership=False,
+        )
+        is_kb_only = _tenant_config.is_kb_only_tenant(
+            tenant_cfg,
+            is_admin=False,
+            enforce_ownership=False,
+        )
+        tool_backend, mcp_fallback = _resolve_effective_tool_backend(
+            tenant_cfg,
+            allow_host_fallback=allow_host_fallback,
+        )
 
         selected_provider, selected_mode, actor_id = _render_sidebar(
             store,
@@ -3468,6 +3846,8 @@ def main() -> None:
             available_tenants=available_tenants,
             effective_tool_backend=tool_backend,
             mcp_fallback=mcp_fallback,
+            allow_host_fallback=allow_host_fallback,
+            is_kb_only=is_kb_only,
         )
 
     assert tenant_cfg is not None
@@ -3489,6 +3869,12 @@ def main() -> None:
                     "BYOC",
                     icon=":material/cloud_done:",
                     color="blue",
+                )
+            if is_kb_only:
+                st.badge(
+                    "KB 専用",
+                    icon=":material/menu_book:",
+                    color="green",
                 )
             st.badge(
                 f"Backend: {tool_backend.upper()}",
@@ -3538,6 +3924,8 @@ def main() -> None:
         _dashboard_view.render_dashboard(
             tenant_cfg=tenant_cfg,
             on_drilldown=_queue_copilot_drilldown,
+            allow_host_project_fallback=allow_host_fallback,
+            kb_only=is_kb_only,
         )
     elif selected_view == VIEW_COPILOT:
         _render_copilot_view(
@@ -3550,6 +3938,8 @@ def main() -> None:
             current_session=current_session,
             allowed_game_ids=allowed_ids,
             enforce_ownership=enforce_ownership,
+            allow_host_fallback=allow_host_fallback,
+            is_kb_only=is_kb_only,
         )
     elif selected_view == VIEW_OPS:
         _render_ops_view(
@@ -3559,8 +3949,23 @@ def main() -> None:
             actor_id=actor_id,
             selected_provider=selected_provider,
             current_session=current_session,
-            registry_store=registry_store,
-            principal=principal,
+            allow_host_fallback=allow_host_fallback,
+            is_kb_only=is_kb_only,
+        )
+
+    if st.session_state.get("onboarding_dialog_open"):
+        dialog_default_project = (
+            os.environ.get("GCP_PROJECT_ID", "").strip()
+            if (not enforce_ownership or (principal is not None and principal.is_admin))
+            else ""
+        )
+        _open_onboarding_dialog(
+            registry_store=registry_store or _create_tenant_registry_store(store),
+            active_game_id=tenant_cfg.game_id,
+            actor_id=actor_id,
+            default_project_id=dialog_default_project,
+            principal_id=principal.principal_id if principal is not None else None,
+            is_admin=principal.is_admin if principal is not None else False,
             enforce_ownership=enforce_ownership,
             allowed_game_ids=allowed_ids,
         )

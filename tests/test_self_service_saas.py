@@ -879,10 +879,21 @@ def test_streamlit_apptest_e2e_byoc_onboarding_switch_edit_delete(
         assert not at.error
         assert any("Chrono Quest" in t.value for t in at.title)
 
-        # Click sidebar '+ 新規ゲーム接続' button -> opens BYOC wizard in VIEW_OPS
+        # Initially on Dashboard: dialog is closed and no BYOC controls render inline
+        assert at.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
+        assert "onb_save_btn" not in {b.key for b in at.button}
+
+        # Click sidebar 'ゲーム接続・管理' button -> opens BYOC modal dialog in-place
         at.sidebar.button(key="sidebar_new_game_btn").click().run()
         assert not at.exception
-        assert at.segmented_control(key="active_view").value == app.VIEW_OPS
+        assert at.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
+        assert at.session_state["onboarding_dialog_open"] is True
+        dialogs = at.get("dialog")
+        assert len(dialogs) == 1
+        assert dialogs[0].proto.dialog.is_open is True
+        assert dialogs[0].proto.dialog.title == "ゲーム接続・テナント管理 (BYOC)"
 
         # Static built-in tenants must have neither edit nor delete buttons
         all_btn_keys = {b.key for b in at.button}
@@ -901,18 +912,22 @@ def test_streamlit_apptest_e2e_byoc_onboarding_switch_edit_delete(
         at.text_input(key="onb_gcp_project_id").set_value("eval-dummy-project").run()
         at.selectbox(key="onb_bq_location").set_value("US").run()
 
-        # Run BigQuery zero-scan connectivity test
+        # Run BigQuery zero-scan connectivity test (dialog stays open)
         at.button(key="onb_bq_test_btn").click().run()
         assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is True
+        assert len(at.get("dialog")) == 1
         assert any("6/6" in s.value for s in at.success)
 
-        # Stage a KB file (simulating upload into Step 3) containing PII, then Save
+        # Stage a KB file (simulating upload) containing PII, then Save (dialog stays open)
         at.session_state["onb_staged_kb"] = {
             "boss_guide.md": "BOSS_X drop spec. Contact lead@example.com for hotfixes."
         }
         at.button(key="onb_save_btn").click().run()
         assert not at.exception
         assert not at.error
+        assert at.session_state["onboarding_dialog_open"] is True
+        assert len(at.get("dialog")) == 1
 
         # Verify persisted config + PII-masked KB file under local workspace
         saved_cfg_path = tmp_path / "ws" / "tenants" / "astral_knights" / "config.json"
@@ -926,24 +941,36 @@ def test_streamlit_apptest_e2e_byoc_onboarding_switch_edit_delete(
         assert "[MASKED_EMAIL]" in kb_disk_text
         assert "BOSS_X" in kb_disk_text
 
-        # Click one-click switch button -> instantly switches active game to Astral Knights
+        # Click one-click switch button -> switches active game to Astral Knights and closes dialog
+        captured_bq_projects.clear()
         at.button(key="onb_switch_saved_btn").click().run()
         assert not at.exception
         assert at.session_state["active_game_id"] == "astral_knights"
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
+        assert at.segmented_control(key="active_view").value == app.VIEW_DASHBOARD
         assert any("Astral Knights" in t.value for t in at.title)
+        assert "eval-dummy-project" in captured_bq_projects
 
         # Under TOOL_BACKEND=mcp, dynamic tenant safely falls back to local backend
         sidebar_caps = "\n".join(c.value for c in at.sidebar.caption)
         assert "`astral_knights`" in sidebar_caps
         assert "**Tool Backend:** `local`" in sidebar_caps
         assert "eval-dummy-project" in sidebar_caps
+
+        # Ops view has exactly 3 sections (no inline BYOC) and Security shows BYOC project
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        assert len(at.segmented_control(key="ops_subtab").options) == 3
+        assert "onb_save_btn" not in {b.key for b in at.button}
         at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_SECURITY).run()
         assert not at.exception
         assert any("eval-dummy-project" in str(tbl.value) for tbl in at.table)
-        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_BYOC).run()
 
-        # Switch to Dashboard -> uses BYOC project eval-dummy-project
+        # Switch back to Dashboard -> uses BYOC project after cache clear
         captured_bq_projects.clear()
+        plain_dashboard_view.clear_dashboard_cache()
+        dashboard_view.clear_dashboard_cache()
         at.segmented_control(key="active_view").set_value(app.VIEW_DASHBOARD).run()
         assert not at.exception
         assert "eval-dummy-project" in captured_bq_projects
@@ -954,22 +981,43 @@ def test_streamlit_apptest_e2e_byoc_onboarding_switch_edit_delete(
         copilot_caps = "\n".join(c.value for c in at.main.caption)
         assert "Astral Knights" in copilot_caps
 
+        # Open BYOC modal from AI Copilot -> stays on AI Copilot, then close via 閉じる
+        at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert not at.exception
+        assert at.segmented_control(key="active_view").value == app.VIEW_COPILOT
+        assert at.session_state["onboarding_dialog_open"] is True
+        assert len(at.get("dialog")) == 1
+        at.button(key="onb_close_dialog_btn").click().run()
+        assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
+        assert at.segmented_control(key="active_view").value == app.VIEW_COPILOT
+
         # Use sidebar menu_button to switch back to Chrono Quest, then edit & delete Astral Knights
         at.sidebar.get("menu_button")[0].click("chrono_quest").run()
         assert at.session_state["active_game_id"] == "chrono_quest"
+        assert at.session_state["onboarding_dialog_open"] is False
         assert any("Chrono Quest" in t.value for t in at.title)
 
-        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
         at.button(key="onb_edit_astral_knights").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
         assert at.text_input(key="onb_game_id").disabled is True
         at.text_input(key="onb_display_name").set_value("Astral Knights DX").run()
         at.button(key="onb_save_btn").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
         assert json.loads(saved_cfg_path.read_text(encoding="utf-8"))["display_name"] == (
             "Astral Knights DX"
         )
 
         at.button(key="onb_del_astral_knights").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
         assert not saved_cfg_path.exists()
+
+        at.button(key="onb_close_dialog_btn").click().run()
+        assert at.session_state["onboarding_dialog_open"] is False
+        assert len(at.get("dialog")) == 0
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()
@@ -1294,6 +1342,7 @@ def test_switch_active_tenant_and_onboarding_save_delete_clear_dashboard_cache(
             "active_game_id": "chrono_quest",
             "current_session": {"session_id": "old", "messages": [{"role": "user"}]},
             "distill_candidates": ["x"],
+            "onboarding_dialog_open": True,
         }
 
         @staticmethod
@@ -1308,6 +1357,7 @@ def test_switch_active_tenant_and_onboarding_save_delete_clear_dashboard_cache(
 
     assert _FakeSt.session_state["active_game_id"] == "astral_knights"
     assert _FakeSt.session_state["current_session"]["messages"] == []
+    assert _FakeSt.session_state["onboarding_dialog_open"] is False
     assert clear_calls == ["pkg"]
 
     # 2. AppTest verification of clear_dashboard_cache on Save & Delete + stable KB delete key
@@ -1335,11 +1385,13 @@ def test_switch_active_tenant_and_onboarding_save_delete_clear_dashboard_cache(
     try:
         at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15).run()
         at.sidebar.button(key="sidebar_new_game_btn").click().run()
+        assert at.session_state["onboarding_dialog_open"] is True
         at.text_input(key="onb_display_name").set_value("Cache Test Game").run()
         at.text_input(key="onb_game_id").set_value("cache_test_game").run()
         at.session_state["onb_staged_kb"] = {"notes.md": "Cache KB doc"}
         at.button(key="onb_save_btn").click().run()
         assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is True
         assert len(app_clear_calls) == 1
 
         # Verify filename-based stable KB delete button key & working delete
@@ -1347,6 +1399,7 @@ def test_switch_active_tenant_and_onboarding_save_delete_clear_dashboard_cache(
         assert expected_kb_key in {b.key for b in at.button}
         at.button(key=expected_kb_key).click().run()
         assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is True
         assert not (
             tmp_path / "ws2" / "tenants" / "cache_test_game" / "knowledge_base" / "notes.md"
         ).exists()
@@ -1354,7 +1407,94 @@ def test_switch_active_tenant_and_onboarding_save_delete_clear_dashboard_cache(
         app_clear_calls.clear()
         at.button(key="onb_del_cache_test_game").click().run()
         assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is True
         assert len(app_clear_calls) == 1
+
+        at.button(key="onb_close_dialog_btn").click().run()
+        assert not at.exception
+        assert at.session_state["onboarding_dialog_open"] is False
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()
+
+
+def test_validate_onboarding_inputs_and_kb_only_dashboard_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify validate_onboarding_inputs rules and render_dashboard KB-only short-circuit."""
+    res_empty = onboarding_view.validate_onboarding_inputs(
+        display_name="",
+        game_id="",
+        edit_game_id="",
+        connection_mode=onboarding_view.CONNECTION_MODE_BQ,
+        gcp_project_id="",
+        require_gcp_project_id=True,
+        static_game_ids=frozenset({"chrono_quest"}),
+    )
+    assert not res_empty.is_valid
+    assert len(res_empty.missing_or_invalid_items) == 3
+
+    res_static_dup = onboarding_view.validate_onboarding_inputs(
+        display_name="Chrono",
+        game_id="chrono_quest",
+        edit_game_id="",
+        connection_mode=onboarding_view.CONNECTION_MODE_KB_ONLY,
+        gcp_project_id="",
+        require_gcp_project_id=False,
+        static_game_ids=frozenset({"chrono_quest"}),
+    )
+    assert not res_static_dup.is_valid
+    assert "組み込みテナント名とは別の識別子を指定してください" in res_static_dup.game_id_error
+    assert res_static_dup.gcp_project_id_error == ""
+
+    res_kb_ok = onboarding_view.validate_onboarding_inputs(
+        display_name="Astral KB",
+        game_id="astral_kb",
+        edit_game_id="",
+        connection_mode=onboarding_view.CONNECTION_MODE_KB_ONLY,
+        gcp_project_id="invalid",
+        require_gcp_project_id=True,
+        static_game_ids=frozenset({"chrono_quest"}),
+    )
+    assert res_kb_ok.is_valid
+
+    monkeypatch.setenv("GCP_PROJECT_ID", "sensitive-host-project")
+    load_fail = MagicMock(side_effect=AssertionError("load_dashboard_bundle_with_cache forbidden"))
+    monkeypatch.setattr(dashboard_view, "load_dashboard_bundle_with_cache", load_fail)
+
+    dyn_cfg = tenant_config.build_dynamic_tenant_config(
+        tenant_registry_store.DynamicTenantRecord(
+            game_id="kb_only_direct",
+            display_name="KB Direct",
+            gcp_project_id="",
+        )
+    )
+
+    class _FakeCtx:
+        def __enter__(self) -> _FakeCtx:
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    badges: list[str] = []
+    markdowns: list[str] = []
+    fake_st = type(
+        "_FakeSt",
+        (),
+        {
+            "container": staticmethod(lambda *a, **kw: _FakeCtx()),
+            "badge": staticmethod(lambda label, **kw: badges.append(str(label))),
+            "caption": staticmethod(lambda *a, **kw: None),
+            "markdown": staticmethod(lambda text, **kw: markdowns.append(str(text))),
+        },
+    )()
+    monkeypatch.setattr(dashboard_view, "st", fake_st)
+
+    dashboard_view.render_dashboard(
+        dyn_cfg,
+        allow_host_project_fallback=False,
+    )
+    load_fail.assert_not_called()
+    assert "ナレッジベース専用モード" in badges
+    assert any("BigQuery は未接続のため" in m for m in markdowns)

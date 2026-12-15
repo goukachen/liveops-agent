@@ -40,6 +40,7 @@ from text_to_sql_demo import (  # noqa: E402
     SUPPORTED_LLM_PROVIDERS,
     SqlSecurityError,
     SqlValidationError,
+    _filter_supported_kwargs,
     _get_gemini_model,
     _get_llm_provider,
     _is_gemini_fallback_error,
@@ -359,7 +360,7 @@ class LiveOpsToolkit:
 
     def __init__(
         self,
-        bq_client: bigquery.Client,
+        bq_client: bigquery.Client | None,
         project_id: str,
         bq_location: str = DEFAULT_BQ_LOCATION,
         budget: AgentBudget | None = None,
@@ -369,9 +370,12 @@ class LiveOpsToolkit:
         project_root: Path | None = None,
         tenant_config: _tenant_config.TenantConfig | None = None,
         dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
+        *,
+        kb_only: bool = False,
     ) -> None:
         self.bq_client = bq_client
-        self.project_id = project_id
+        self.project_id = str(project_id or "").strip()
+        self.kb_only = bool(kb_only) or not bool(self.project_id)
         self.bq_location = bq_location
         self.budget = budget or AgentBudget()
         self.memory_store = memory_store
@@ -478,6 +482,13 @@ class LiveOpsToolkit:
 
     def execute_readonly_bigquery(self, sql: str) -> str:
         """Execute a validated read-only BigQuery query within cumulative budget caps."""
+        if self.kb_only or not self.project_id or self.bq_client is None:
+            return (
+                "Knowledge Base Only Mode: BigQuery is not connected for this tenant "
+                "(no GCP Project ID configured). Do NOT execute or fabricate SQL queries; "
+                "use search_internal_knowledge or explain that BigQuery is unavailable in "
+                "ナレッジベース専用モード."
+            )
         try:
             safe_sql = validate_read_only_sql(sql, self.project_id)
         except SqlSecurityError as exc:
@@ -696,6 +707,19 @@ class LiveOpsToolkit:
 
     def check_platform_health(self) -> str:
         """Check data freshness and 24-hour BigQuery security/cost anomalies."""
+        if self.kb_only or not self.project_id or self.bq_client is None:
+            return json.dumps(
+                {
+                    "mode": "kb_only",
+                    "bigquery_connected": False,
+                    "message": (
+                        "現在このテナントはナレッジベース専用モード（BigQuery 未接続）のため、"
+                        "BigQuery ヘルスチェックは実行されません。"
+                    ),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
         freshness_params = inspect.signature(check_data_freshness).parameters
         freshness_kwargs: dict[str, Any] = {"dataset": ALLOWED_DATASET}
         if "dau_drop_pct" in freshness_params:
@@ -743,24 +767,33 @@ def _build_system_prompt(
     memory_index: str = "",
     tenant_config: _tenant_config.TenantConfig | None = None,
     game_id: str | None = None,
+    *,
+    kb_only: bool = False,
 ) -> str:
     """Build the tenant-aware Senior Japanese Mobile Game LiveOps Lead system prompt."""
     active_tenant = tenant_config or _tenant_config.load_tenant_config(game_id=game_id)
     tenant_context = format_tenant_context_for_prompt(active_tenant)
-    semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
+    is_kb_only = bool(kb_only) or not bool(str(project_id or "").strip())
 
-    focus_stages_note = (
-        ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "target stages"
-    )
-
-    prompt = f"""You are a Senior LiveOps Lead with 10 years of experience operating hit Japanese
-mobile RPGs, currently leading live operations for {active_tenant.display_name}
-(`game_id={active_tenant.game_id}`, base currency `{active_tenant.base_currency}`,
-timezone `{active_tenant.timezone}`).
-
-{tenant_context}
-
-### Planning & Tool Routing Strategy
+    if is_kb_only:
+        planning_and_data_section = """### Knowledge Base Only Mode (BigQuery Disconnected)
+This tenant is currently operating in **Knowledge Base Only Mode (`ナレッジベース専用モード`)**.
+- BigQuery is NOT connected (`gcp_project_id` is not set). Do NOT call `execute_readonly_bigquery`
+  or `check_platform_health`, and NEVER fabricate SQL queries, KPI numbers, DAU/revenue figures,
+  or player warehouse rows.
+- Use `search_internal_knowledge` to search the tenant's uploaded internal knowledge base documents
+  and durable workspace memories, and use `get_jp_appstore_ranking` only when market/competitor
+  ranking information is relevant.
+- If the knowledge base does not contain the requested information (or is empty), clearly inform
+  the user in natural Japanese that the tenant is currently in ナレッジベース専用モード
+  (BigQuery 未接続) and guide them to upload relevant knowledge documents or configure a
+  GCP Project ID in 「ゲーム接続・管理」."""
+    else:
+        semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
+        focus_stages_note = (
+            ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "target stages"
+        )
+        planning_and_data_section = f"""### Planning & Tool Routing Strategy
 1. First plan which information you actually need before calling tools:
    - For pure SOP, compensation policy, roadmap, or platform health questions, call
      `search_internal_knowledge` and/or `check_platform_health` directly — do NOT waste
@@ -805,7 +838,16 @@ timezone `{active_tenant.timezone}`).
 - For relative date ranges ("last N days", "最近 N 天", "直近 N 日"), NEVER use
   `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`; anchor to `ORDER BY metric_date_jst DESC LIMIT N`
   or `MAX(metric_date_jst)`.
-- Never query or expose PII (`user_id` only).
+- Never query or expose PII (`user_id` only)."""
+
+    prompt = f"""You are a Senior LiveOps Lead with 10 years of experience operating hit Japanese
+mobile RPGs, currently leading live operations for {active_tenant.display_name}
+(`game_id={active_tenant.game_id}`, base currency `{active_tenant.base_currency}`,
+timezone `{active_tenant.timezone}`).
+
+{tenant_context}
+
+{planning_and_data_section}
 
 ### Response Style & Factuality Rules
 - **Output Language (Japanese ONLY)**: Regardless of the language of the user's question
@@ -856,7 +898,17 @@ timezone `{active_tenant.timezone}`).
     return prompt.strip()
 
 
-def _build_gemini_tools() -> list[Any]:
+_KB_ONLY_DISABLED_TOOLS = frozenset({"execute_readonly_bigquery", "check_platform_health"})
+
+
+def _iter_enabled_tool_definitions(*, kb_only: bool = False) -> tuple[dict[str, Any], ...]:
+    """Return tool definitions active for the current mode."""
+    if not kb_only:
+        return TOOL_DEFINITIONS
+    return tuple(tool for tool in TOOL_DEFINITIONS if tool["name"] not in _KB_ONLY_DISABLED_TOOLS)
+
+
+def _build_gemini_tools(*, kb_only: bool = False) -> list[Any]:
     """Build google-genai FunctionDeclaration tools using JSON Schema."""
     declarations = [
         genai.types.FunctionDeclaration(
@@ -864,12 +916,12 @@ def _build_gemini_tools() -> list[Any]:
             description=tool["description"],
             parameters_json_schema=tool["parameters"],
         )
-        for tool in TOOL_DEFINITIONS
+        for tool in _iter_enabled_tool_definitions(kb_only=kb_only)
     ]
     return [genai.types.Tool(function_declarations=declarations)]
 
 
-def _build_openai_tools() -> list[dict[str, Any]]:
+def _build_openai_tools(*, kb_only: bool = False) -> list[dict[str, Any]]:
     """Build OpenAI-compatible tool schemas for DeepSeek Function Calling."""
     return [
         {
@@ -880,7 +932,7 @@ def _build_openai_tools() -> list[dict[str, Any]]:
                 "parameters": tool["parameters"],
             },
         }
-        for tool in TOOL_DEFINITIONS
+        for tool in _iter_enabled_tool_definitions(kb_only=kb_only)
     ]
 
 
@@ -986,6 +1038,8 @@ def _step_gemini(
     timeout_seconds: float,
     allow_tools: bool,
     step_idx: int,
+    *,
+    kb_only: bool = False,
 ) -> _ModelTurnOutput:
     """Execute one manual Gemini function-calling turn using a cached SDK client."""
     timeout_ms = max(1000, int(timeout_seconds * 1000))
@@ -996,7 +1050,7 @@ def _step_gemini(
         "http_options": genai.types.HttpOptions(timeout=timeout_ms),
     }
     if allow_tools:
-        config_kwargs["tools"] = _build_gemini_tools()
+        config_kwargs["tools"] = _build_gemini_tools(kb_only=kb_only)
         config_kwargs["automatic_function_calling"] = genai.types.AutomaticFunctionCallingConfig(
             disable=True
         )
@@ -1051,6 +1105,8 @@ def _step_deepseek(
     timeout_seconds: float,
     allow_tools: bool,
     force_final_instruction: str | None = None,
+    *,
+    kb_only: bool = False,
 ) -> _ModelTurnOutput:
     """Execute one manual DeepSeek function-calling turn using a cached OpenAI SDK client."""
     api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
@@ -1072,7 +1128,7 @@ def _step_deepseek(
         "timeout": timeout_seconds,
     }
     if allow_tools:
-        create_kwargs["tools"] = _build_openai_tools()
+        create_kwargs["tools"] = _build_openai_tools(kb_only=kb_only)
         create_kwargs["tool_choice"] = "auto"
 
     response = client.chat.completions.create(**create_kwargs)
@@ -1346,6 +1402,8 @@ def run_react_agent(
     tenant_config: _tenant_config.TenantConfig | None = None,
     dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
     on_progress: Callable[[str], None] | None = None,
+    allow_host_fallback: bool = True,
+    kb_only: bool = False,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
 
@@ -1392,9 +1450,18 @@ def run_react_agent(
             resolved_tenant_hint = None
 
     resolved_project_id = (project_id or "").strip() or _tenant_config.resolve_effective_project_id(
-        resolved_tenant_hint
+        resolved_tenant_hint,
+        allow_host_fallback=allow_host_fallback,
     )
-    if not resolved_project_id:
+    effective_kb_only = bool(kb_only) or (
+        not resolved_project_id
+        and resolved_tenant_hint is not None
+        and bool(getattr(resolved_tenant_hint, "is_dynamic", False))
+        and not allow_host_fallback
+    )
+    if effective_kb_only:
+        resolved_project_id = ""
+    elif not resolved_project_id:
         resolved_project_id = _require_env("GCP_PROJECT_ID")
 
     if active_provider == "gemini":
@@ -1430,7 +1497,11 @@ def run_react_agent(
             or tenant_config
             or _tenant_config.load_tenant_config(game_id=game_id)
         )
-    elif active_backend == "mcp" and not (tenant_config is not None and tenant_config.is_dynamic):
+    elif (
+        active_backend == "mcp"
+        and not effective_kb_only
+        and not (tenant_config is not None and tenant_config.is_dynamic)
+    ):
         resolved_tenant_config = tenant_config or _tenant_config.load_tenant_config(game_id=game_id)
         active_executor = McpToolAdapter(
             server_url=mcp_server_url,
@@ -1444,9 +1515,16 @@ def run_react_agent(
     else:
         if active_backend == "mcp":
             active_backend = "local"
-        client = bq_client or bigquery.Client(
-            project=resolved_project_id,
-            location=resolved_location,
+        client = (
+            None
+            if effective_kb_only
+            else (
+                bq_client
+                or bigquery.Client(
+                    project=resolved_project_id,
+                    location=resolved_location,
+                )
+            )
         )
         toolkit = LiveOpsToolkit(
             bq_client=client,
@@ -1458,6 +1536,7 @@ def run_react_agent(
             game_id=game_id,
             tenant_config=tenant_config,
             dynamic_kb_docs=dynamic_kb_docs,
+            kb_only=effective_kb_only,
         )
         active_executor = toolkit
         resolved_tenant_config = toolkit.tenant_config
@@ -1476,13 +1555,18 @@ def run_react_agent(
         resolved_project_id,
         memory_index=memory_index,
         tenant_config=tenant_config,
+        kb_only=effective_kb_only,
     )
 
     masked_question, question_masked_count = mask_pii_data(clean_question)
-    routed_metric_obj = _try_route_deterministic_metric(
-        clean_question,
-        _semantic_layer.load_semantic_catalog(),
-        has_attachments=bool(attachments),
+    routed_metric_obj = (
+        None
+        if effective_kb_only
+        else _try_route_deterministic_metric(
+            clean_question,
+            _semantic_layer.load_semantic_catalog(),
+            has_attachments=bool(attachments),
+        )
     )
     routing_mode = "deterministic_metric" if routed_metric_obj is not None else "react"
     routed_metric_name = routed_metric_obj.metric.name if routed_metric_obj is not None else None
@@ -1543,6 +1627,11 @@ def run_react_agent(
 
         if active_provider == "deepseek":
             llm_steps += 1
+            ds_optional = (
+                _filter_supported_kwargs(_step_deepseek, {"kb_only": effective_kb_only})
+                if effective_kb_only
+                else {}
+            )
             turn_result = _step_deepseek(
                 system_prompt=system_prompt,
                 question=deepseek_user_prompt,
@@ -1550,6 +1639,7 @@ def run_react_agent(
                 timeout_seconds=step_timeout,
                 allow_tools=allow_tools,
                 force_final_instruction=force_final_instruction,
+                **ds_optional,
             )
         else:
             try:
@@ -1562,12 +1652,18 @@ def run_react_agent(
                         )
                     ]
                 llm_steps += 1
+                gm_optional = (
+                    _filter_supported_kwargs(_step_gemini, {"kb_only": effective_kb_only})
+                    if effective_kb_only
+                    else {}
+                )
                 turn_result = _step_gemini(
                     system_prompt=system_prompt,
                     gemini_contents=call_contents,
                     timeout_seconds=step_timeout,
                     allow_tools=allow_tools,
                     step_idx=step_idx,
+                    **gm_optional,
                 )
             except Exception as exc:
                 if _is_gemini_fallback_error(exc):
@@ -1594,6 +1690,11 @@ def run_react_agent(
                         fallback_triggered = True
                         ds_timeout = min(LLM_TIMEOUT_SECONDS, remaining_after)
                         llm_steps += 1
+                        ds_fb_optional = (
+                            _filter_supported_kwargs(_step_deepseek, {"kb_only": effective_kb_only})
+                            if effective_kb_only
+                            else {}
+                        )
                         turn_result = _step_deepseek(
                             system_prompt=system_prompt,
                             question=deepseek_user_prompt,
@@ -1601,6 +1702,7 @@ def run_react_agent(
                             timeout_seconds=ds_timeout,
                             allow_tools=allow_tools,
                             force_final_instruction=force_final_instruction,
+                            **ds_fb_optional,
                         )
                     else:
                         print(
