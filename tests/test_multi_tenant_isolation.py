@@ -172,7 +172,7 @@ def test_cross_tenant_config_and_threshold_isolation(
     assert cq.base_currency == ac.base_currency == "JPY"
     assert cq.timezone == ac.timezone == "Asia/Tokyo"
     assert cq.enabled is True
-    assert ac.enabled is False
+    assert ac.enabled is True
 
     assert cq.focus_stages == ("STG_08", "STG_10", "STG_12")
     assert ac.focus_stages == ("RAID_03", "RAID_05", "ABYSS_07")
@@ -290,7 +290,7 @@ def test_cross_tenant_knowledge_base_zero_leak_across_toolkit_mcp_and_adapter() 
     assert ac_cfg_json["display_name"] == "Aether Chronicle"
     assert ac_cfg_json["focus_stages"] == ["RAID_03", "RAID_05", "ABYSS_07"]
     assert ac_cfg_json["alert_thresholds"]["dau_drop_pct"] == 12.0
-    assert ac_cfg_json["enabled"] is False
+    assert ac_cfg_json["enabled"] is True
 
     for raw_cfg in (cq_cfg_raw, ac_cfg_raw):
         assert DUMMY_PROJECT_ID not in raw_cfg

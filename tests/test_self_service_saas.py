@@ -532,6 +532,31 @@ def test_unified_tenant_config_and_effective_project_resolution(
     assert tenant_config.resolve_effective_bq_location(dyn_cfg) == "us-central1"
 
 
+def test_list_available_tenants_filters_disabled_static_tenant_by_default(
+    tmp_path: Path,
+) -> None:
+    """Disabled static tenants in registry.yaml must be filtered out unless opted in."""
+    _write_minimal_static_registry(tmp_path, static_ids=["chrono_quest", "disabled_preview"])
+    reg_path = tmp_path / "games" / "registry.yaml"
+    reg_text = reg_path.read_text(encoding="utf-8").replace(
+        "  - game_id: disabled_preview\n    display_name: Disabled Preview\n    enabled: true",
+        "  - game_id: disabled_preview\n    display_name: Disabled Preview\n    enabled: false",
+    )
+    reg_path.write_text(reg_text, encoding="utf-8")
+
+    default_list = tenant_config.list_available_tenants(
+        project_root=tmp_path,
+        include_disabled_static=False,
+    )
+    assert [entry["game_id"] for entry in default_list] == ["chrono_quest"]
+
+    included_list = tenant_config.list_available_tenants(
+        project_root=tmp_path,
+        include_disabled_static=True,
+    )
+    assert [entry["game_id"] for entry in included_list] == ["chrono_quest", "disabled_preview"]
+
+
 def test_dynamic_tenant_kb_strict_isolation_in_toolkit_and_react_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -859,10 +884,12 @@ def test_streamlit_apptest_e2e_byoc_onboarding_switch_edit_delete(
         assert not at.exception
         assert at.segmented_control(key="active_view").value == app.VIEW_OPS
 
-        # Static built-in chrono_quest must have neither edit nor delete buttons
+        # Static built-in tenants must have neither edit nor delete buttons
         all_btn_keys = {b.key for b in at.button}
         assert "onb_edit_chrono_quest" not in all_btn_keys
         assert "onb_del_chrono_quest" not in all_btn_keys
+        assert "onb_edit_aether_chronicle" not in all_btn_keys
+        assert "onb_del_aether_chronicle" not in all_btn_keys
 
         # Fill Step 1 & Step 2
         at.text_input(key="onb_display_name").set_value("Astral Knights").run()

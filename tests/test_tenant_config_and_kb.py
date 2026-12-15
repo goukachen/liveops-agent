@@ -548,7 +548,7 @@ def test_aether_chronicle_real_tenant_onboarding_zero_code_isolation(
     registry = tenant_config.load_registry(REGISTRY_PATH)
     assert "aether_chronicle" in registry
     reg_entry = registry["aether_chronicle"]
-    assert reg_entry["enabled"] is False
+    assert reg_entry["enabled"] is True
     assert reg_entry["region"] == "asia-northeast1"
 
     assert cfg_raw["game_id"] == "aether_chronicle"

@@ -640,7 +640,11 @@ def test_resolve_tenant_script_validates_registry_and_blocks_injection(tmp_path:
     script_src = _extract_resolve_tenant_python(workflow)
 
     def _run_validator(
-        game_id: str, image_tag: str, sha: str = "abcdef1234567890"
+        game_id: str,
+        image_tag: str,
+        sha: str = "abcdef1234567890",
+        *,
+        cwd: Path = PROJECT_ROOT,
     ) -> tuple[int, dict[str, str], str]:
         gh_out = tmp_path / "github_output.txt"
         gh_out.write_text("", encoding="utf-8")
@@ -651,7 +655,7 @@ def test_resolve_tenant_script_validates_registry_and_blocks_injection(tmp_path:
         env["GITHUB_OUTPUT"] = str(gh_out)
         proc = subprocess.run(
             [sys.executable, "-c", script_src],
-            cwd=PROJECT_ROOT,
+            cwd=cwd,
             env=env,
             capture_output=True,
             text=True,
@@ -677,13 +681,43 @@ def test_resolve_tenant_script_validates_registry_and_blocks_injection(tmp_path:
         "resolved_tag": "1a2b3c4",
     }
 
-    # 2. Valid enabled tenant with explicit safe image_tag
+    # 2. Valid enabled tenant with explicit safe image_tag (including aether_chronicle)
     rc, outputs, stderr = _run_validator("chrono_quest", "v1.4.0-rc_2")
     assert rc == 0, stderr
     assert outputs["resolved_tag"] == "v1.4.0-rc_2"
 
-    # 3. Disabled tenant in registry must be rejected
-    rc, _, stderr = _run_validator("aether_chronicle", "v1.0.0")
+    rc, outputs, stderr = _run_validator("aether_chronicle", "v1.0.0")
+    assert rc == 0, stderr
+    assert outputs == {
+        "game_id": "aether_chronicle",
+        "display_name": "Aether Chronicle",
+        "region": "asia-northeast1",
+        "github_environment": "aether_chronicle",
+        "game_slug": "aether-chronicle",
+        "resolved_tag": "v1.0.0",
+    }
+
+    # 3. Disabled tenant in registry must be rejected (verified via isolated tmp_path registry)
+    disabled_ws = tmp_path / "disabled_registry_ws"
+    (disabled_ws / "games").mkdir(parents=True, exist_ok=True)
+    (disabled_ws / "games" / "registry.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "games": [
+                    {
+                        "game_id": "staging_preview_game",
+                        "display_name": "Staging Preview Game",
+                        "region": "asia-northeast1",
+                        "enabled": False,
+                        "github_environment": "staging_preview_game",
+                    }
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    rc, _, stderr = _run_validator("staging_preview_game", "v1.0.0", cwd=disabled_ws)
     assert rc != 0
     assert "disabled" in stderr.lower()
 
