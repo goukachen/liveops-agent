@@ -11,5 +11,5 @@ games:
   - game_id: aether_chronicle
     display_name: "Aether Chronicle"
     region: asia-northeast1
-    enabled: false
+    enabled: true
     github_environment: aether_chronicle

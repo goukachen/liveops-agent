@@ -209,22 +209,22 @@
 
 ---
 
-## 2. 第二款演练游戏 `aether_chronicle` 状态对照与精确激活操作
+## 2. 第二款游戏 `aether_chronicle` 状态对照与云端激活记录
 
-平台已内置第二款日本区跨平台动作 RPG **《Aether Chronicle》（`aether_chronicle`）** 作为离线零代码侵入接入演练租户，当前状态对照如下：
+平台内置的第二款日本区跨平台动作 RPG **《Aether Chronicle》（`aether_chronicle`）** 已完成独立 GCP 项目基础设施、数仓冷启动、BigQuery ML 模型、Slim CI `manifest.json` 基线及 GitHub Environment `aether_chronicle` Secrets 就绪，并已正式开启双游戏矩阵调度（`enabled: true`），当前状态对照如下：
 
 | 阶段 / 维度 | `aether_chronicle` 当前状态 | 具体落盘产物与差异说明 |
 | :--- | :--- | :--- |
-| **租户注册与数仓维表** | `[已验证]` 离线演练就绪（`enabled: false`） | [`games/registry.yaml`](../games/registry.yaml) 与 [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) 已 1:1 登记 `aether_chronicle`（`asia-northeast1`, `JPY`, `Asia/Tokyo`） |
+| **租户注册与数仓维表** | `[已验证]` 已激活（`enabled: true`） | [`games/registry.yaml`](../games/registry.yaml) 与 [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) 已 1:1 登记并启用 `aether_chronicle`（`asia-northeast1`, `JPY`, `Asia/Tokyo`），已纳入双游戏 CI/CD 与日次巡检调度矩阵 |
 | **独立配置与知识库** | `[已验证]` 完全隔离 | [`games/aether_chronicle/config.yaml`](../games/aether_chronicle/config.yaml) 定义 `focus_stages: [RAID_03, RAID_05, ABYSS_07]`、`dau_drop_pct: 12.0`、`revenue_drop_pct: 18.0`；[`games/aether_chronicle/knowledge_base/`](../games/aether_chronicle/knowledge_base/) 包含 `AETHER_VIP_TIER_S` / `星晶石` 专属文档 |
-| **Terraform 模块根目录** | `[已验证]` 离线 `init -backend=false` + `validate` | [`infra/terraform/games/aether_chronicle/`](../infra/terraform/games/aether_chronicle/) 复用 `modules/game_project`；`bootstrap_state_bucket.{ps1,sh}` 已支持 `-GameId` / `--game-id` |
-| **dbt 变量与 CI 透传** | `[已验证]` 离线 `dbt parse` 通过 | `dbt parse --target ci --vars '{"game_id": "aether_chronicle"}'` 通过；`ci_dbt_slim.yml` 与 `daily_liveops_report.yml` 已支持 `discover-games` 矩阵与 `GAME_ID` / `--vars` 透传 |
+| **Terraform 模块根目录** | `[已验证]` 离线校验 + 真实云端就绪 | [`infra/terraform/games/aether_chronicle/`](../infra/terraform/games/aether_chronicle/) 复用 `modules/game_project`；`bootstrap_state_bucket.{ps1,sh}` 已支持 `-GameId` / `--game-id`；独立 GCP 项目（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）基础设施与 WIF 已部署就绪 |
+| **dbt 变量与 CI 透传** | `[已验证]` `dbt parse` + Slim CI 基线就绪 | `dbt parse --target ci --vars '{"game_id": "aether_chronicle"}'` 通过；生产数仓冷启动、BQML 模型与 `gs://<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>-aether-chronicle-dbt-artifacts/prod/manifest.json` 已就绪；`ci_dbt_slim.yml`、`ci_dbt_cleanup.yml` 与 `daily_liveops_report.yml` 自动通过 `discover-games` 矩阵并行调度 `chrono_quest` 与 `aether_chronicle` |
 | **跨租户与 MCP 隔离测试** | `[已验证]` 100% 离线通过 | [`tests/test_multi_tenant_isolation.py`](../tests/test_multi_tenant_isolation.py) 验证了 `LiveOpsToolkit` + `mcp_server` + `McpToolAdapter` 知识库零泄漏、13.5% DAU 下跌触发 `chrono_quest=OK` vs `aether_chronicle=WARNING`、以及安全护栏/100MB 预算/PII 脱敏一致性 |
-| **真实 GCP 云端环境** | `[已编写未验证]` 尚未创建第 2 个云端项目 | **尚未**创建真实 GCP 项目，也**未**执行在线 `terraform apply` 或生产 `dbt build`（因此在 `registry.yaml` 中保持 `enabled: false`） |
+| **真实 GCP 云端环境** | `[已验证]` 真实云端环境已激活（`enabled: true`） | 独立 GCP 项目（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）、数仓冷启动、BQML 模型、`prod/manifest.json` 与 GitHub Environment `aether_chronicle` Secrets（`GCP_PROJECT_ID`、`GCP_WIF_PROVIDER`、最小权限 Service Account 及 LLM Secrets 均托管于 GitHub Environment）已全部就绪并激活双游戏矩阵调度 |
 
-### 精确激活 `aether_chronicle` 真实云端环境的 4 步命令
+### 激活与重跑 `aether_chronicle` 真实云端环境的 4 步参考命令
 
-当准备好为 `aether_chronicle` 创建真实 GCP 项目（假设 Project ID 存入 `$AETHER_PROJECT_ID`）时，仅需依次执行：
+上述真实云端环境已完成激活；如需在新环境重建或审计复现，可依次执行（所有云端标识符均使用占位符或环境变量注入）：
 
 1. **冷启动 TFState 并应用 Terraform**：
    ```bash

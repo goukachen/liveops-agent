@@ -238,6 +238,7 @@ def test_apptest_oidc_login_gate_blocks_before_data_load_and_handles_login_logou
         )
         assert "Google アカウントでログイン" in all_text
         assert "Chrono Quest" not in all_text
+        assert "Aether Chronicle" not in all_text
         assert "Star Odyssey" not in all_text
         assert "star_odyssey" not in all_text
         assert len(at.sidebar.button) == 0
@@ -711,6 +712,7 @@ def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protec
         assert "Secret Game B" not in all_main_text
         assert "Legacy Star Odyssey" not in all_main_text
         assert "Chrono Quest" not in all_main_text
+        assert "Aether Chronicle" not in all_main_text
 
         # Create User A's first game via the inline onboarding wizard
         at.text_input(key="onb_display_name").set_value("Alpha Quest").run()
@@ -760,6 +762,7 @@ def test_apptest_e2e_zero_tenant_empty_state_onboarding_and_stale_session_protec
         assert "onb_switch_alpha_quest" in btn_keys_b
         assert "onb_switch_star_odyssey" not in btn_keys_b
         assert "onb_switch_chrono_quest" not in btn_keys_b
+        assert "onb_switch_aether_chronicle" not in btn_keys_b
     finally:
         st.cache_data.clear()
         st.cache_resource.clear()
@@ -801,7 +804,7 @@ def test_apptest_e2e_admin_claims_and_reassigns_legacy_unowned_tenant(
         assert not at.exception
         assert not at.error
 
-        # Admin sees chrono_quest & star_odyssey; opens Ops -> edits star_odyssey
+        # Admin sees chrono_quest, aether_chronicle & star_odyssey; opens Ops -> edits star_odyssey
         at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
         at.sidebar.button(key="sidebar_new_game_btn").click().run()
         assert "onb_edit_star_odyssey" in {b.key for b in at.button}

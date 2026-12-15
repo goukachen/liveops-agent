@@ -159,7 +159,7 @@ def test_registry_contains_chrono_quest() -> None:
 
 
 def test_registry_contains_aether_chronicle() -> None:
-    """Verify the second onboarded tenant aether_chronicle has safe disabled defaults."""
+    """Verify the second onboarded tenant aether_chronicle is enabled with expected settings."""
     parsed, _ = _load_registry()
     games = parsed["games"]
 
@@ -171,7 +171,7 @@ def test_registry_contains_aether_chronicle() -> None:
     entry = aether_entries[0]
     assert entry["display_name"] == "Aether Chronicle"
     assert entry["region"] == "asia-northeast1"
-    assert entry["enabled"] is False
+    assert entry["enabled"] is True
     assert entry["github_environment"] == "aether_chronicle"
 
 
