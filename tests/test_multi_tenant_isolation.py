@@ -6,15 +6,25 @@ import asyncio
 import csv
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import pandas as pd
 import pytest
+import streamlit as st
 import yaml
 from google.cloud import bigquery
 from mcp.shared.memory import create_connected_server_and_client_session
+from streamlit.testing.v1 import AppTest
 
+import ai_demo.app as app
+import ai_demo.background_jobs as background_jobs
+import ai_demo.dashboard_data as dashboard_data
+import ai_demo.dashboard_view as dashboard_view
+import ai_demo.memory_store as memory_store
+import ai_demo.observability as observability
 import ai_demo.react_liveops_agent as react_liveops_agent
 import ai_demo.tenant_config as tenant_config
 import ai_demo.text_to_sql_demo as text_to_sql_demo
@@ -145,10 +155,15 @@ def _isolate_env_and_caches(monkeypatch: pytest.MonkeyPatch) -> None:
     for env_key in (
         "GAME_ID",
         "GCP_PROJECT_ID",
+        "TENANT_PROJECT_OVERRIDES",
         "BQ_LOCATION",
         "TOOL_BACKEND",
         "MCP_TRANSPORT",
         "MCP_SERVER_URL",
+        "ENABLE_OIDC_LOGIN",
+        "REQUIRE_AUTH_HEADER",
+        "TRUST_IAP_HEADERS",
+        "AI_WORKSPACE_BUCKET",
     ):
         monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-gemini-key")
@@ -728,3 +743,454 @@ def test_multi_game_ci_workflows_seed_and_zero_sensitive_audit() -> None:
     aether_cfg = yaml.safe_load((aether_game_dir / "config.yaml").read_text(encoding="utf-8"))
     for key in aether_cfg:
         assert not any(tok in str(key).lower() for tok in FORBIDDEN_TENANT_RESOURCE_KEYS)
+
+
+def _sample_dashboard_bundle() -> dashboard_data.DashboardBundle:
+    """Build a minimal OK DashboardBundle for cross-project UI routing tests."""
+    return dashboard_data.DashboardBundle(
+        status="ok",
+        status_message="",
+        game_id="aether_chronicle",
+        days=7,
+        latest_metric_date="2026-12-10",
+        total_bytes_billed=1024,
+        kpi_daily_df=pd.DataFrame(
+            [
+                {
+                    "metric_date_jst": "2026-12-09",
+                    "dau": 8000,
+                    "total_revenue_jpy": 1_200_000,
+                    "arppu_jpy": 3000,
+                    "total_cs_ticket_count": 10,
+                },
+                {
+                    "metric_date_jst": "2026-12-10",
+                    "dau": 8500,
+                    "total_revenue_jpy": 1_350_000,
+                    "arppu_jpy": 3200,
+                    "total_cs_ticket_count": 8,
+                },
+            ]
+        ),
+        kpi_forecast_df=pd.DataFrame(),
+        stage_metrics_df=pd.DataFrame(
+            [
+                {
+                    "stage_id": "RAID_03",
+                    "attempt_count": 200,
+                    "stage_fail_rate": 0.42,
+                }
+            ]
+        ),
+        churn_distribution_df=pd.DataFrame(
+            [
+                {"churn_risk_level": "High", "player_count": 12},
+                {"churn_risk_level": "Medium", "player_count": 30},
+                {"churn_risk_level": "Low", "player_count": 100},
+            ]
+        ),
+        appstore_ranking_df=pd.DataFrame(
+            [
+                {
+                    "ranking_date_jst": "2026-12-10",
+                    "rank": 1,
+                    "has_prev_day_baseline": True,
+                    "is_new_entry": False,
+                    "rank_delta": 1,
+                    "app_name": "Aether Chronicle",
+                    "publisher": "Studio",
+                    "category": "RPG",
+                }
+            ]
+        ),
+        high_risk_players_df=pd.DataFrame(
+            [
+                {
+                    "user_id": "u_ac_vip_01",
+                    "platform": "iOS",
+                    "lifetime_value_jpy": 150000,
+                    "churn_risk_level": "High",
+                    "churn_probability": 0.88,
+                    "open_ticket_count": 2,
+                }
+            ]
+        ),
+    )
+
+
+def test_cross_project_tool_backend_dashboard_and_copilot_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TENANT_PROJECT_OVERRIDES routes tool backend, Dashboard, Fast Mode, and ReAct cleanly."""
+    import react_liveops_agent as plain_react_liveops_agent
+    import text_to_sql_demo as plain_text_to_sql_demo
+
+    monkeypatch.setenv("TOOL_BACKEND", "mcp")
+    monkeypatch.setenv("GAME_ID", "chrono_quest")
+    monkeypatch.setenv("GCP_PROJECT_ID", DUMMY_PROJECT_ID)
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps({"aether_chronicle": "example-project-id"}),
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-gemini-key")
+
+    cq_cfg = tenant_config.load_tenant_config("chrono_quest")
+    ac_cfg = tenant_config.load_tenant_config("aether_chronicle")
+
+    # 1. _resolve_effective_tool_backend falls back to local when effective project differs
+    assert app._resolve_effective_tool_backend(cq_cfg) == ("mcp", False)
+    assert app._resolve_effective_tool_backend(ac_cfg) == ("local", True)
+
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps(
+            {
+                "chrono_quest": "example-project-id",
+                "aether_chronicle": "example-project-id",
+            }
+        ),
+    )
+    assert app._resolve_effective_tool_backend(cq_cfg) == ("local", True)
+
+    monkeypatch.setenv("GAME_ID", "aether_chronicle")
+    monkeypatch.setenv("GCP_PROJECT_ID", "example-project-id")
+    assert app._resolve_effective_tool_backend(ac_cfg) == ("mcp", False)
+
+    # Restore split-project setup: chrono_quest=ci-dummy-project, aether=example-project-id
+    monkeypatch.setenv("GAME_ID", "chrono_quest")
+    monkeypatch.setenv("GCP_PROJECT_ID", DUMMY_PROJECT_ID)
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps({"aether_chronicle": "example-project-id"}),
+    )
+
+    # 2. dashboard_view.render_dashboard passes overridden project_id for aether_chronicle
+    dashboard_calls: list[tuple[str, str, str, int]] = []
+    monkeypatch.setattr(
+        dashboard_view,
+        "load_dashboard_bundle_with_cache",
+        lambda project_id, bq_location, game_id, days: (
+            dashboard_calls.append((project_id, bq_location, game_id, days))
+            or _sample_dashboard_bundle()
+        ),
+    )
+
+    class _StubCtx:
+        def __enter__(self) -> _StubCtx:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def container(self, *args: Any, **kwargs: Any) -> _StubCtx:
+            return self
+
+        def button(self, *args: Any, **kwargs: Any) -> bool:
+            return False
+
+        def segmented_control(self, *args: Any, **kwargs: Any) -> Any:
+            return kwargs.get("default")
+
+        def metric(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def markdown(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    class _StubDashSt:
+        column_config = st.column_config
+
+        def __init__(self) -> None:
+            self.session_state: dict[str, Any] = {}
+
+        def container(self, *args: Any, **kwargs: Any) -> _StubCtx:
+            return _StubCtx()
+
+        def segmented_control(self, *args: Any, **kwargs: Any) -> Any:
+            return kwargs.get("default")
+
+        def button(self, *args: Any, **kwargs: Any) -> bool:
+            return False
+
+        def caption(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def markdown(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def columns(self, n: int, *args: Any, **kwargs: Any) -> list[_StubCtx]:
+            return [_StubCtx() for _ in range(n)]
+
+        def echarts_chart(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def dataframe(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def info(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    monkeypatch.setattr(dashboard_view, "st", _StubDashSt())
+    dashboard_view.render_dashboard(ac_cfg)
+    assert dashboard_calls == [("example-project-id", "asia-northeast1", "aether_chronicle", 7)]
+
+    # 3. Copilot sync (_run_submitted_turn) & background (_submit_background_turn) routing
+    class _StubAppSt:
+        def __init__(self) -> None:
+            self.session_state: dict[str, Any] = {}
+
+        def spinner(self, *args: Any, **kwargs: Any) -> _StubCtx:
+            return _StubCtx()
+
+        def chat_message(self, *args: Any, **kwargs: Any) -> _StubCtx:
+            return _StubCtx()
+
+        def empty(self) -> Any:
+            return type(
+                "_Empty",
+                (),
+                {"caption": lambda *a, **k: None, "empty": lambda *a, **k: None},
+            )()
+
+        def markdown(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def caption(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def error(self, msg: Any, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError(f"Unexpected st.error: {msg}")
+
+        def warning(self, msg: Any, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError(f"Unexpected st.warning: {msg}")
+
+    monkeypatch.setattr(app, "st", _StubAppSt())
+    monkeypatch.setattr(app, "_render_assistant_details", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app, "get_dbt_metadata", lambda: "models: []")
+
+    bq_projects: list[str] = []
+    monkeypatch.setattr(
+        app,
+        "get_bq_client",
+        lambda project_id, location: bq_projects.append(project_id) or MagicMock(),
+    )
+    monkeypatch.setattr(
+        app,
+        "run_safe_query",
+        lambda client, sql: ([{"metric_date_jst": "2026-12-10", "dau": 8500}], 1024, 1024),
+    )
+
+    for mod in (text_to_sql_demo, plain_text_to_sql_demo):
+        monkeypatch.setattr(
+            mod,
+            "fetch_jp_appstore_top_grossing_games",
+            lambda limit=20: "1. **Aether Chronicle** — Studio (`Games`)",
+        )
+
+    def _fake_llm(
+        prompt: str,
+        temperature: float = 0.0,
+        provider: str | None = None,
+        timeout_seconds: float | None = None,
+        tenant_config: tenant_config.TenantConfig | None = None,
+    ) -> text_to_sql_demo.LLMResult:
+        del temperature, provider, timeout_seconds, tenant_config
+        if "Convert the user's operations question" in prompt:
+            assert "example-project-id.analytics_marts" in prompt
+            return text_to_sql_demo.LLMResult(
+                text=(
+                    "SELECT metric_date_jst, dau "
+                    "FROM `example-project-id.analytics_marts.fct_daily_kpi_summary` LIMIT 5"
+                ),
+                provider="gemini",
+                model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+                used_fallback=False,
+            )
+        return text_to_sql_demo.LLMResult(
+            text="Aether Chronicle の DAU は 8,500 名です。",
+            provider="gemini",
+            model=text_to_sql_demo.DEFAULT_GEMINI_MODEL,
+            used_fallback=False,
+        )
+
+    monkeypatch.setattr(text_to_sql_demo, "call_llm_with_meta", _fake_llm)
+    monkeypatch.setattr(plain_text_to_sql_demo, "call_llm_with_meta", _fake_llm)
+
+    ws = memory_store.WorkspaceStore(local_dir=tmp_path / "ws")
+    t_store = observability.TelemetryStore(workspace_store=ws)
+
+    fast_ok = app._run_submitted_turn(
+        question_text="Check DAU",
+        raw_files=[],
+        selected_provider="gemini",
+        selected_mode=app.MODE_FAST,
+        store=ws,
+        actor_id="default_operator",
+        current_session=app._create_empty_session("default_operator"),
+        history_messages=[],
+        telemetry_store=t_store,
+        game_id="aether_chronicle",
+        tenant_config=ac_cfg,
+    )
+    assert fast_ok is True
+    assert bq_projects == ["example-project-id"]
+
+    react_calls: list[tuple[str, str | None, str | None]] = []
+
+    def _fake_run_react_agent(**kwargs: Any) -> dict[str, Any]:
+        react_calls.append(
+            (
+                str(kwargs.get("project_id") or ""),
+                kwargs.get("tool_backend"),
+                kwargs.get("game_id"),
+            )
+        )
+        return {
+            "trace_id": "ac_override_01",
+            "answer": "Aether Chronicle の分析が完了しました。",
+            "model_used": "gemini/gemini-3.8-flash",
+            "fallback_triggered": False,
+            "tool_trace": [],
+            "bytes_billed_total": 0,
+            "elapsed_seconds": 0.1,
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "llm_steps": 1,
+        }
+
+    monkeypatch.setattr(app, "run_react_agent", _fake_run_react_agent)
+    monkeypatch.setattr(react_liveops_agent, "run_react_agent", _fake_run_react_agent)
+    monkeypatch.setattr(plain_react_liveops_agent, "run_react_agent", _fake_run_react_agent)
+
+    react_ok = app._run_submitted_turn(
+        question_text="Aether Chronicle の離脱リスクは？",
+        raw_files=[],
+        selected_provider="gemini",
+        selected_mode=app.MODE_REACT,
+        store=ws,
+        actor_id="default_operator",
+        current_session=app._create_empty_session("default_operator"),
+        history_messages=[],
+        telemetry_store=t_store,
+        game_id="aether_chronicle",
+        tenant_config=ac_cfg,
+    )
+    assert react_ok is True
+    assert bq_projects == ["example-project-id", "example-project-id"]
+    assert react_calls == [("example-project-id", "local", "aether_chronicle")]
+
+    background_jobs.reset_copilot_job_manager(wait=True)
+    bg_manager = background_jobs.get_copilot_job_manager()
+    try:
+        bg_session = ws.save_session(
+            "default_operator",
+            app._create_empty_session("default_operator"),
+        )
+        bg_ok = app._submit_background_turn(
+            question_text="Aether Chronicle の売上推移は？",
+            raw_files=[],
+            selected_provider="gemini",
+            selected_mode=app.MODE_REACT,
+            store=ws,
+            actor_id="default_operator",
+            current_session=bg_session,
+            history_messages=[],
+            telemetry_store=t_store,
+            game_id="aether_chronicle",
+            tenant_config=ac_cfg,
+        )
+        assert bg_ok is True
+
+        jobs = bg_manager.list_jobs_for_actor(
+            actor_id="default_operator",
+            game_id="aether_chronicle",
+        )
+        assert len(jobs) == 1
+        bg_job = bg_manager.wait_for_job(
+            jobs[0].job_id,
+            actor_id="default_operator",
+            timeout=3.0,
+        )
+        assert bg_job is not None
+        assert bg_job.status == "completed", bg_job.error_message
+    finally:
+        background_jobs.reset_copilot_job_manager(wait=True)
+
+    assert bq_projects == ["example-project-id", "example-project-id", "example-project-id"]
+    assert react_calls == [
+        ("example-project-id", "local", "aether_chronicle"),
+        ("example-project-id", "local", "aether_chronicle"),
+    ]
+
+
+def test_apptest_aether_chronicle_cross_project_dashboard_sidebar_and_ops_view(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AppTest switching to aether_chronicle routes Dashboard, Backend, and Ops view to override."""
+    import memory_store as plain_memory_store
+
+    monkeypatch.setenv("ENABLE_OIDC_LOGIN", "false")
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setenv("GCP_PROJECT_ID", DUMMY_PROJECT_ID)
+    monkeypatch.setenv("GAME_ID", "chrono_quest")
+    monkeypatch.setenv("TOOL_BACKEND", "mcp")
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps({"aether_chronicle": "example-project-id"}),
+    )
+
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_apptest")
+    monkeypatch.setattr(plain_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path / "ws_apptest")
+
+    load_calls: list[tuple[str, str, int]] = []
+
+    def _fake_load_bundle(
+        *,
+        project_id: str,
+        bq_location: str,
+        game_id: str,
+        days: int,
+        client_factory: Any = None,
+        query_runner: Any = None,
+    ) -> dashboard_data.DashboardBundle:
+        del bq_location, client_factory, query_runner
+        load_calls.append((project_id, game_id, days))
+        bundle = _sample_dashboard_bundle()
+        return replace(bundle, game_id=game_id)
+
+    monkeypatch.setattr(dashboard_data, "load_dashboard_bundle", _fake_load_bundle)
+
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=15).run()
+        assert not at.exception
+        assert not at.error
+        assert load_calls[0] == (DUMMY_PROJECT_ID, "chrono_quest", 7)
+        assert "**Tool Backend:** `mcp`" in "\n".join(c.value for c in at.sidebar.caption)
+
+        # Switch static tenant to aether_chronicle via sidebar menu_button
+        at.sidebar.get("menu_button")[0].click("aether_chronicle").run()
+        assert not at.exception
+        assert not at.error
+        assert at.session_state["active_game_id"] == "aether_chronicle"
+        assert load_calls[-1] == ("example-project-id", "aether_chronicle", 7)
+
+        sidebar_caps = "\n".join(c.value for c in at.sidebar.caption)
+        assert "`aether_chronicle`" in sidebar_caps
+        assert "**Tool Backend:** `local`" in sidebar_caps
+        assert "**GCP Project:** `example-project-id`" in sidebar_caps
+
+        # Switch to Ops -> Security & Metrics table and confirm effective project is shown
+        at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
+        assert not at.exception
+        at.segmented_control(key="ops_subtab").set_value(app.OPS_SECTION_SECURITY).run()
+        assert not at.exception
+        table_text = "\n".join(str(tbl.value) for tbl in at.table)
+        assert "設定済み" in table_text
+        assert "example-project-id" in table_text
+    finally:
+        st.cache_data.clear()
+        st.cache_resource.clear()

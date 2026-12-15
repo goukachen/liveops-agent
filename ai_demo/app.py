@@ -387,7 +387,7 @@ def _resolve_effective_tool_backend(
         startup_game_id
         if startup_game_id is not None
         else os.environ.get("GAME_ID", _tenant_config.DEFAULT_GAME_ID)
-    ).strip() or _tenant_config.DEFAULT_GAME_ID
+    ).strip().lower() or _tenant_config.DEFAULT_GAME_ID
     if tenant_cfg.is_dynamic or tenant_cfg.game_id != base_game_id:
         return "local", True
 
@@ -396,7 +396,7 @@ def _resolve_effective_tool_backend(
         if startup_project_id is not None
         else os.environ.get("GCP_PROJECT_ID", "")
     ).strip()
-    tenant_project_id = (getattr(tenant_cfg, "gcp_project_id", "") or "").strip()
+    tenant_project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
     if tenant_project_id and tenant_project_id != base_project_id:
         return "local", True
 
@@ -1259,6 +1259,12 @@ def _render_sidebar(
                 st.caption(f"**重点ステージ:** `{focus_stages_display}`")
                 if active_tenant.gcp_project_id:
                     st.caption(f"**BYOC Project:** `{active_tenant.gcp_project_id}`")
+                else:
+                    override_project = _tenant_config.resolve_tenant_project_overrides().get(
+                        active_tenant.game_id, ""
+                    )
+                    if override_project:
+                        st.caption(f"**GCP Project:** `{override_project}`")
 
         if st.button(
             "+ 新規ゲーム接続",
@@ -1466,6 +1472,29 @@ def _validate_runtime_env(
         or DEFAULT_BQ_LOCATION
     )
     return project_id, bq_location
+
+
+def _resolve_turn_runtime_env(
+    selected_provider: str,
+    *,
+    tenant_config: _tenant_config.TenantConfig | None = None,
+    game_id: str | None = None,
+) -> tuple[str, str] | None:
+    """Resolve effective tenant project/location and validate runtime env for one turn."""
+    if tenant_config is not None:
+        project_id_override = _tenant_config.resolve_effective_project_id(tenant_config)
+        bq_location_override = (getattr(tenant_config, "bq_location", "") or "").strip()
+    else:
+        active_gid = _resolve_active_game_id(game_id)
+        project_id_override = _tenant_config.resolve_tenant_project_overrides().get(
+            active_gid, ""
+        ) or _tenant_config.resolve_effective_project_id(None)
+        bq_location_override = ""
+    return _validate_runtime_env(
+        selected_provider,
+        project_id_override=project_id_override,
+        bq_location_override=bq_location_override,
+    )
 
 
 def _validate_distill_provider_env(selected_provider: str) -> bool:
@@ -2387,20 +2416,10 @@ def _submit_background_turn(
         st.warning("質問を入力するか、有効なファイルを添付してください。")
         return False
 
-    project_id_override = (
-        (getattr(tenant_config, "gcp_project_id", "") or "").strip()
-        if tenant_config is not None
-        else ""
-    )
-    bq_location_override = (
-        (getattr(tenant_config, "bq_location", "") or "").strip()
-        if tenant_config is not None
-        else ""
-    )
-    env_config = _validate_runtime_env(
+    env_config = _resolve_turn_runtime_env(
         selected_provider,
-        project_id_override=project_id_override,
-        bq_location_override=bq_location_override,
+        tenant_config=tenant_config,
+        game_id=game_id,
     )
     if env_config is None:
         return False
@@ -2603,20 +2622,10 @@ def _run_submitted_turn(
             if user_msg["attachments"]:
                 _render_attachment_summary_tags(user_msg["attachments"])
 
-    project_id_override = (
-        (getattr(tenant_config, "gcp_project_id", "") or "").strip()
-        if tenant_config is not None
-        else ""
-    )
-    bq_location_override = (
-        (getattr(tenant_config, "bq_location", "") or "").strip()
-        if tenant_config is not None
-        else ""
-    )
-    env_config = _validate_runtime_env(
+    env_config = _resolve_turn_runtime_env(
         selected_provider,
-        project_id_override=project_id_override,
-        bq_location_override=bq_location_override,
+        tenant_config=tenant_config,
+        game_id=game_id,
     )
     if env_config is None:
         return False
@@ -3028,6 +3037,10 @@ def _render_ops_view(
     elif selected_section == OPS_SECTION_SECURITY:
         effective_project_id = _tenant_config.resolve_effective_project_id(tenant_cfg)
         has_project = bool(effective_project_id)
+        has_project_override = bool(
+            tenant_cfg.gcp_project_id
+            or _tenant_config.resolve_tenant_project_overrides().get(tenant_cfg.game_id, "")
+        )
         has_gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
         has_deepseek_key = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
 
@@ -3085,7 +3098,7 @@ def _render_ops_view(
                     "フォールバック": fallback_status,
                     "GCP_PROJECT_ID": (
                         f"設定済み (`{effective_project_id}`)"
-                        if tenant_cfg.gcp_project_id
+                        if has_project_override
                         else ("設定済み" if has_project else "未設定")
                     ),
                     "GEMINI_API_KEY": "設定済み" if has_gemini_key else "未設定",

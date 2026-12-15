@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import sys
@@ -17,6 +18,7 @@ DEFAULT_GAME_ID = "chrono_quest"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _SNAKE_CASE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
 _DYNAMIC_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+_GCP_PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 _PRINCIPAL_ID_RE = re.compile(r"^uid_[0-9a-f]{16}$")
 
 StaticTenantAccessMode = Literal["admin_only", "all_readonly"]
@@ -519,6 +521,7 @@ def list_available_tenants(
     seen_ids: set[str] = set()
 
     if can_access_static:
+        project_overrides = resolve_tenant_project_overrides()
         for gid, reg_entry in static_registry.items():
             is_enabled = bool(reg_entry.get("enabled", False))
             if (
@@ -547,7 +550,7 @@ def list_available_tenants(
                     "bq_location": region or "asia-northeast1",
                     "base_currency": base_currency,
                     "timezone": timezone,
-                    "gcp_project_id": "",
+                    "gcp_project_id": project_overrides.get(gid, ""),
                     "enabled": is_enabled,
                     "is_dynamic": False,
                     "owner_id": "",
@@ -658,12 +661,73 @@ def load_unified_tenant_config(
     )
 
 
+def resolve_tenant_project_overrides() -> dict[str, str]:
+    """Parse TENANT_PROJECT_OVERRIDES JSON env var into validated game_id -> project_id map."""
+    raw = os.environ.get("TENANT_PROJECT_OVERRIDES", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(
+            f"[Tenant Config Warning] Invalid TENANT_PROJECT_OVERRIDES JSON: {exc}",
+            file=sys.stderr,
+        )
+        return {}
+    if not isinstance(parsed, dict):
+        print(
+            "[Tenant Config Warning] TENANT_PROJECT_OVERRIDES must be a JSON object.",
+            file=sys.stderr,
+        )
+        return {}
+
+    overrides: dict[str, str] = {}
+    for raw_key, raw_val in parsed.items():
+        if not isinstance(raw_key, str):
+            print(
+                "[Tenant Config Warning] Skipping TENANT_PROJECT_OVERRIDES entry with "
+                f"non-string game_id {raw_key!r}.",
+                file=sys.stderr,
+            )
+            continue
+        game_id = raw_key.strip()
+        if not _SNAKE_CASE_GAME_ID_RE.fullmatch(game_id):
+            print(
+                "[Tenant Config Warning] Skipping invalid game_id "
+                f"{raw_key!r} in TENANT_PROJECT_OVERRIDES.",
+                file=sys.stderr,
+            )
+            continue
+        if not isinstance(raw_val, str):
+            print(
+                "[Tenant Config Warning] Skipping TENANT_PROJECT_OVERRIDES entry for "
+                f"{game_id!r}: expected string GCP Project ID.",
+                file=sys.stderr,
+            )
+            continue
+        project_id = raw_val.strip()
+        if not _GCP_PROJECT_ID_RE.fullmatch(project_id):
+            print(
+                "[Tenant Config Warning] Skipping invalid GCP Project ID "
+                f"{raw_val!r} for {game_id!r} in TENANT_PROJECT_OVERRIDES.",
+                file=sys.stderr,
+            )
+            continue
+        overrides[game_id] = project_id
+    return overrides
+
+
 def resolve_effective_project_id(tenant_config: TenantConfig | None = None) -> str:
-    """Return tenant BYOC gcp_project_id if configured, else GCP_PROJECT_ID env var."""
+    """Return tenant BYOC gcp_project_id, TENANT_PROJECT_OVERRIDES, or GCP_PROJECT_ID."""
     if tenant_config is not None:
         custom_proj = str(getattr(tenant_config, "gcp_project_id", "") or "").strip()
         if custom_proj:
             return custom_proj
+        game_id = str(getattr(tenant_config, "game_id", "") or "").strip().lower()
+        if game_id:
+            override_proj = resolve_tenant_project_overrides().get(game_id, "").strip()
+            if override_proj:
+                return override_proj
     return os.environ.get("GCP_PROJECT_ID", "").strip()
 
 
@@ -698,4 +762,5 @@ __all__ = [
     "resolve_effective_project_id",
     "resolve_game_id",
     "resolve_static_tenant_access_mode",
+    "resolve_tenant_project_overrides",
 ]

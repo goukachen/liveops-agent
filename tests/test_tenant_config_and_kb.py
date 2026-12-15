@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ import yaml
 import ai_demo.daily_report_agent as daily_report_agent
 import ai_demo.react_liveops_agent as react_liveops_agent
 import ai_demo.tenant_config as tenant_config
+import ai_demo.tenant_registry_store as tenant_registry_store
 import ai_demo.text_to_sql_demo as text_to_sql_demo
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -638,3 +640,183 @@ def test_aether_chronicle_real_tenant_onboarding_zero_code_isolation(
     assert "Aether Chronicle" in captured_prompts[0]
     assert "RAID_03" in captured_prompts[0]
     assert "Chrono Quest" not in captured_prompts[0]
+
+
+def test_resolve_tenant_project_overrides_parsing_and_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify TENANT_PROJECT_OVERRIDES parses valid entries and safely skips invalid ones."""
+    monkeypatch.delenv("TENANT_PROJECT_OVERRIDES", raising=False)
+    assert tenant_config.resolve_tenant_project_overrides() == {}
+    assert capsys.readouterr().err == ""
+
+    monkeypatch.setenv("TENANT_PROJECT_OVERRIDES", "   ")
+    assert tenant_config.resolve_tenant_project_overrides() == {}
+    assert capsys.readouterr().err == ""
+
+    # Valid JSON object (with surrounding whitespace)
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps(
+            {
+                " aether_chronicle ": " example-project-id ",
+                "chrono_quest": "sample-project-id",
+            }
+        ),
+    )
+    assert tenant_config.resolve_tenant_project_overrides() == {
+        "aether_chronicle": "example-project-id",
+        "chrono_quest": "sample-project-id",
+    }
+    assert capsys.readouterr().err == ""
+
+    # Invalid JSON -> empty dict + warning to stderr
+    monkeypatch.setenv("TENANT_PROJECT_OVERRIDES", "{not-valid-json")
+    assert tenant_config.resolve_tenant_project_overrides() == {}
+    err_json = capsys.readouterr().err
+    assert "TENANT_PROJECT_OVERRIDES" in err_json
+
+    # Non-dict JSON -> empty dict + warning to stderr
+    monkeypatch.setenv("TENANT_PROJECT_OVERRIDES", '["example-project-id"]')
+    assert tenant_config.resolve_tenant_project_overrides() == {}
+    err_non_dict = capsys.readouterr().err
+    assert "TENANT_PROJECT_OVERRIDES" in err_non_dict
+
+    # Mixed valid and invalid entries -> invalid keys/values skipped with warnings, valid preserved
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps(
+            {
+                "BadGame": "example-project-id",
+                "bad-key": "example-project-id",
+                "123_game": "example-project-id",
+                "bad_value_type": 12345,
+                "bad_project_chars": "Bad_Project!",
+                "too_short": "abc12",
+                "trailing_hyphen": "example-proj-",
+                "aether_chronicle": "example-project-id",
+            }
+        ),
+    )
+    parsed = tenant_config.resolve_tenant_project_overrides()
+    assert parsed == {"aether_chronicle": "example-project-id"}
+    err_entries = capsys.readouterr().err
+    assert err_entries.count("TENANT_PROJECT_OVERRIDES") >= 7
+
+
+def test_resolve_effective_project_id_precedence_and_list_available_tenants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify precedence BYOC gcp_project_id > TENANT_PROJECT_OVERRIDES > GCP_PROJECT_ID."""
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps(
+            {
+                "aether_chronicle": "example-project-id",
+                "astral_knights": "sample-project-id",
+            }
+        ),
+    )
+
+    store = tenant_registry_store.TenantRegistryStore(
+        local_dir=tmp_path / "ws",
+        project_root=PROJECT_ROOT,
+    )
+    store.upsert_tenant(
+        game_id="astral_knights",
+        display_name="Astral Knights",
+        gcp_project_id="eval-dummy-project",
+    )
+    store.upsert_tenant(
+        game_id="nebula_blade",
+        display_name="Nebula Blade",
+        gcp_project_id="",
+    )
+
+    cq_cfg = tenant_config.load_tenant_config("chrono_quest")
+    ac_cfg = tenant_config.load_tenant_config("aether_chronicle")
+    byoc_cfg = tenant_config.load_unified_tenant_config("astral_knights", registry_store=store)
+    byoc_empty_cfg = tenant_config.load_unified_tenant_config("nebula_blade", registry_store=store)
+
+    # 1. Dynamic BYOC gcp_project_id beats TENANT_PROJECT_OVERRIDES and GCP_PROJECT_ID
+    assert tenant_config.resolve_effective_project_id(byoc_cfg) == "eval-dummy-project"
+    # 2. Static tenant matching TENANT_PROJECT_OVERRIDES beats GCP_PROJECT_ID
+    assert tenant_config.resolve_effective_project_id(ac_cfg) == "example-project-id"
+    # 3. Unmatched static / dynamic without override falls back to GCP_PROJECT_ID
+    assert tenant_config.resolve_effective_project_id(cq_cfg) == "ci-dummy-project"
+    assert tenant_config.resolve_effective_project_id(byoc_empty_cfg) == "ci-dummy-project"
+    assert tenant_config.resolve_effective_project_id(None) == "ci-dummy-project"
+
+    # list_available_tenants populates runtime gcp_project_id for static tenants without disk writes
+    available = {
+        entry["game_id"]: entry
+        for entry in tenant_config.list_available_tenants(registry_store=store)
+    }
+    assert available["chrono_quest"]["gcp_project_id"] == ""
+    assert available["aether_chronicle"]["gcp_project_id"] == "example-project-id"
+    assert available["aether_chronicle"]["is_dynamic"] is False
+    assert available["astral_knights"]["gcp_project_id"] == "eval-dummy-project"
+
+    # Non-sensitive YAML on disk remains untouched
+    assert "example-project-id" not in (GAMES_DIR / "aether_chronicle" / "config.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "example-project-id" not in REGISTRY_PATH.read_text(encoding="utf-8")
+
+
+def test_react_agent_and_text_to_sql_cli_use_tenant_project_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct run_react_agent and text_to_sql_demo.main resolve project via overrides."""
+    monkeypatch.setenv("GAME_ID", "aether_chronicle")
+    monkeypatch.setenv("GCP_PROJECT_ID", "ci-dummy-project")
+    monkeypatch.setenv(
+        "TENANT_PROJECT_OVERRIDES",
+        json.dumps({"aether_chronicle": "example-project-id"}),
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+
+    captured_projects: list[str] = []
+
+    class _RecordingToolkit:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_projects.append(str(kwargs["project_id"]))
+            self.tenant_config = tenant_config.load_tenant_config("aether_chronicle")
+            self.budget = react_liveops_agent.AgentBudget()
+            self.masked_pii_count = 0
+
+        def dispatch(self, name: str, arguments: dict[str, Any]) -> str:
+            return f"{name}:{arguments}"
+
+    monkeypatch.setattr(react_liveops_agent, "LiveOpsToolkit", _RecordingToolkit)
+    monkeypatch.setattr(react_liveops_agent.bigquery, "Client", lambda **kwargs: MagicMock())
+    monkeypatch.setattr(
+        react_liveops_agent,
+        "_step_gemini",
+        lambda **kwargs: react_liveops_agent._ModelTurnOutput(
+            text="Aether Chronicle の確認完了。",
+            tool_calls=[],
+        ),
+    )
+
+    res = react_liveops_agent.run_react_agent(
+        question="Aether Chronicle の最新 DAU は？",
+        provider="gemini",
+        game_id="aether_chronicle",
+    )
+    assert "Aether Chronicle" in res["answer"]
+    assert captured_projects == ["example-project-id"]
+
+    # Also verify text_to_sql_demo.main() resolves TENANT_PROJECT_OVERRIDES before bigquery.Client
+    cli_projects: list[str] = []
+    monkeypatch.setattr(
+        text_to_sql_demo.bigquery,
+        "Client",
+        lambda project, location: cli_projects.append(project) or MagicMock(),
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "exit")
+    text_to_sql_demo.main()
+    assert cli_projects == ["example-project-id"]
