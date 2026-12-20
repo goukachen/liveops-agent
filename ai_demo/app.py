@@ -86,6 +86,34 @@ VIEW_DASHBOARD = "ダッシュボード"
 VIEW_COPILOT = "AI コパイロット"
 VIEW_OPS = "運用・FinOps"
 APP_VIEWS: tuple[str, ...] = (VIEW_DASHBOARD, VIEW_COPILOT, VIEW_OPS)
+USER_EDITION_VIEWS: tuple[str, ...] = (VIEW_DASHBOARD, VIEW_COPILOT)
+
+
+def _resolve_allowed_views(effective_edition: str) -> tuple[str, ...]:
+    """Return top-level workspace views permitted for the active UI edition."""
+    return USER_EDITION_VIEWS if effective_edition == "user" else APP_VIEWS
+
+
+def _resolve_session_app_edition(
+    principal: _auth.Principal | None,
+    *,
+    oidc_enabled: bool,
+) -> tuple[_auth.AppEdition, bool]:
+    """Resolve (effective_edition, can_preview_user_edition) for the active session."""
+    can_preview = _auth.can_toggle_user_edition_preview(
+        principal,
+        oidc_enabled=oidc_enabled,
+    )
+    preview_flag = (
+        bool(st.session_state.get("preview_user_edition", False)) if can_preview else False
+    )
+    edition = _auth.resolve_app_edition(
+        principal,
+        oidc_enabled=oidc_enabled,
+        preview_user_edition=preview_flag,
+    )
+    return edition, can_preview
+
 
 OPS_SECTION_FINOPS = "コスト・稼働監視"
 OPS_SECTION_SECURITY = "セキュリティ・指標辞書"
@@ -1087,7 +1115,11 @@ def _render_assistant_details(meta: dict[str, Any]) -> None:
         st.caption(" | ".join(footer_parts))
 
 
-def _render_chat_history(messages: list[dict[str, Any]]) -> None:
+def _render_chat_history(
+    messages: list[dict[str, Any]],
+    *,
+    show_execution_details: bool = True,
+) -> None:
     """Render persisted user and assistant turns inside st.chat_message blocks."""
     for msg in messages:
         if not isinstance(msg, dict):
@@ -1104,7 +1136,7 @@ def _render_chat_history(messages: list[dict[str, Any]]) -> None:
             with st.chat_message("assistant"):
                 st.markdown(content)
                 meta = msg.get("meta")
-                if isinstance(meta, dict) and meta:
+                if show_execution_details and isinstance(meta, dict) and meta:
                     _render_assistant_details(meta)
 
 
@@ -1168,8 +1200,11 @@ def _render_sidebar(
     enforce_ownership: bool = False,
     allow_host_fallback: bool | None = None,
     is_kb_only: bool | None = None,
+    effective_edition: _auth.AppEdition = "developer",
+    can_preview_user_edition: bool = False,
 ) -> tuple[str, str, str]:
     """Render slim SaaS sidebar with tenant switcher, OIDC/IAP identity, mode, LLM, and history."""
+    is_user_edition = effective_edition == "user"
     active_tenant = (
         tenant_cfg
         if (tenant_cfg is not None or enforce_ownership)
@@ -1291,7 +1326,7 @@ def _render_sidebar(
                             icon=":material/menu_book:",
                             color="green",
                         )
-                    if fallback_active:
+                    if fallback_active and not is_user_edition:
                         st.badge(
                             "Local 自動切替",
                             icon=":material/security:",
@@ -1300,17 +1335,18 @@ def _render_sidebar(
                 st.caption(
                     f"**有効テナント:** `{active_tenant.game_id}` ({active_tenant.display_name})"
                 )
-                st.caption(f"**Tool Backend:** `{tool_backend}`")
+                if not is_user_edition:
+                    st.caption(f"**Tool Backend:** `{tool_backend}`")
                 st.caption(
                     f"**基準通貨:** `{active_tenant.base_currency}` | "
                     f"**TZ:** `{active_tenant.timezone}`"
                 )
                 st.caption(f"**重点ステージ:** `{focus_stages_display}`")
-                if active_tenant.gcp_project_id:
+                if active_tenant.gcp_project_id and not is_user_edition:
                     st.caption(f"**BYOC Project:** `{active_tenant.gcp_project_id}`")
                 elif effective_is_kb_only:
                     st.caption("**データ接続:** `KB 専用 (BigQuery 未接続)`")
-                elif effective_allow_host_fallback:
+                elif effective_allow_host_fallback and not is_user_edition:
                     override_project = _tenant_config.resolve_tenant_project_overrides().get(
                         active_tenant.game_id, ""
                     )
@@ -1356,6 +1392,7 @@ def _render_sidebar(
                     st.session_state.pop("copilot_failed_job_notice", None)
                     st.session_state.pop("ops_active_section", None)
                     st.session_state.pop("ops_subtab", None)
+                    st.session_state.pop("preview_user_edition", None)
                     st.session_state["onboarding_dialog_open"] = False
                     _clear_distill_state()
                     _onboarding_view.reset_onboarding_form()
@@ -1384,32 +1421,43 @@ def _render_sidebar(
             st.session_state.pop("copilot_failed_job_notice", None)
             _clear_distill_state()
 
-        selected_mode = st.segmented_control(
-            "実行モード",
-            options=list(AGENT_MODES),
-            default=MODE_REACT,
-            required=True,
-            format_func=lambda m: "ReAct 推論" if m == MODE_REACT else "高速 SQL",
-            key="execution_mode_control",
-        )
-        if selected_mode not in AGENT_MODES:
-            selected_mode = MODE_REACT
+        if can_preview_user_edition:
+            st.toggle(
+                "ユーザー版プレビュー",
+                key="preview_user_edition",
+                help="管理者向け開発者ツールを非表示にし、一般ユーザー向けの表示を確認します。",
+            )
 
         default_provider = _resolve_default_provider()
-        gemini_model = _get_gemini_model()
-
-        selected_provider = st.segmented_control(
-            "LLM プロバイダー",
-            options=list(SUPPORTED_LLM_PROVIDERS),
-            default=default_provider,
-            required=True,
-            format_func=lambda p: "Gemini" if p == "gemini" else "DeepSeek",
-            key="llm_provider_control",
-        )
-        if selected_provider not in SUPPORTED_LLM_PROVIDERS:
+        if is_user_edition:
+            selected_mode = MODE_REACT
             selected_provider = default_provider
-        active_model_name = gemini_model if selected_provider == "gemini" else DEEPSEEK_MODEL
-        st.caption(f"モデル: `{active_model_name}`")
+        else:
+            selected_mode = st.segmented_control(
+                "実行モード",
+                options=list(AGENT_MODES),
+                default=MODE_REACT,
+                required=True,
+                format_func=lambda m: "ReAct 推論" if m == MODE_REACT else "高速 SQL",
+                key="execution_mode_control",
+            )
+            if selected_mode not in AGENT_MODES:
+                selected_mode = MODE_REACT
+
+            gemini_model = _get_gemini_model()
+
+            selected_provider = st.segmented_control(
+                "LLM プロバイダー",
+                options=list(SUPPORTED_LLM_PROVIDERS),
+                default=default_provider,
+                required=True,
+                format_func=lambda p: "Gemini" if p == "gemini" else "DeepSeek",
+                key="llm_provider_control",
+            )
+            if selected_provider not in SUPPORTED_LLM_PROVIDERS:
+                selected_provider = default_provider
+            active_model_name = gemini_model if selected_provider == "gemini" else DEEPSEEK_MODEL
+            st.caption(f"モデル: `{active_model_name}`")
 
         st.markdown("**会話履歴**")
         current_session = st.session_state.get("current_session") or _create_empty_session(
@@ -1957,6 +2005,7 @@ def _execute_fast_turn(
     enforce_ownership: bool = False,
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
+    show_execution_details: bool = True,
 ) -> dict[str, Any] | None:
     """Execute single-step Text-to-SQL or KB-only turn synchronously in UI."""
     _assert_tenant_allowed(
@@ -2003,7 +2052,7 @@ def _execute_fast_turn(
             )
         except _FastTurnError as exc:
             st.error(exc.user_message)
-            if exc.blocked_sql:
+            if show_execution_details and exc.blocked_sql:
                 with st.expander("エージェント思考・ツール実行ログ", expanded=False):
                     if "ガードレール" in exc.user_message:
                         st.markdown("**ブロックされた出力（未実行）**")
@@ -2835,6 +2884,7 @@ def _run_submitted_turn(
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
     retry_existing: bool = False,
+    show_execution_details: bool = True,
 ) -> bool:
     """Persist the user message immediately, run one assistant turn, and save the reply."""
     _assert_tenant_allowed(
@@ -2963,6 +3013,7 @@ def _run_submitted_turn(
                     enforce_ownership=enforce_ownership,
                     allow_host_fallback=allow_host_fallback,
                     is_kb_only=effective_kb_only,
+                    show_execution_details=show_execution_details,
                 )
         finally:
             if generating_notice is not None:
@@ -2972,7 +3023,7 @@ def _run_submitted_turn(
             return False
 
         st.markdown(assistant_msg["content"])
-        if assistant_msg.get("meta"):
+        if show_execution_details and assistant_msg.get("meta"):
             _render_assistant_details(assistant_msg["meta"])
 
     saved_session = _append_message_and_save_session(
@@ -2998,6 +3049,7 @@ def _render_copilot_view(
     enforce_ownership: bool = False,
     allow_host_fallback: bool = True,
     is_kb_only: bool | None = None,
+    show_execution_details: bool = True,
 ) -> None:
     """Render the clean AI Copilot multi-turn workspace with pills suggestions and HITL."""
     effective_kb_only = (
@@ -3086,7 +3138,10 @@ def _render_copilot_view(
     retry_requested = bool(st.session_state.pop("copilot_retry_pending_turn", False))
 
     if history_messages:
-        _render_chat_history(history_messages)
+        _render_chat_history(
+            history_messages,
+            show_execution_details=show_execution_details,
+        )
 
     suggestions_slot = st.empty()
     quick_prompts = _build_copilot_quick_prompts(tenant_cfg, is_kb_only=effective_kb_only)
@@ -3217,6 +3272,7 @@ def _render_copilot_view(
                     allow_host_fallback=allow_host_fallback,
                     is_kb_only=effective_kb_only,
                     retry_existing=retry_existing,
+                    show_execution_details=show_execution_details,
                 )
                 if turn_saved:
                     st.rerun()
@@ -3627,6 +3683,7 @@ def main() -> None:
             st.session_state.pop("copilot_failed_job_notice", None)
             st.session_state.pop("ops_active_section", None)
             st.session_state.pop("ops_subtab", None)
+            st.session_state.pop("preview_user_edition", None)
             st.session_state["onboarding_dialog_open"] = False
             _clear_distill_state()
             _onboarding_view.reset_onboarding_form()
@@ -3724,6 +3781,10 @@ def main() -> None:
             if tenant_cfg is not None
             else ("local", False)
         )
+        effective_edition, can_preview_user_edition = _resolve_session_app_edition(
+            principal,
+            oidc_enabled=True,
+        )
         selected_provider, selected_mode, actor_id = _render_sidebar(
             store,
             tenant_cfg=tenant_cfg,
@@ -3736,6 +3797,8 @@ def main() -> None:
             enforce_ownership=True,
             allow_host_fallback=allow_host_fallback,
             is_kb_only=is_kb_only,
+            effective_edition=effective_edition,
+            can_preview_user_edition=can_preview_user_edition,
         )
 
         if tenant_cfg is None:
@@ -3838,6 +3901,10 @@ def main() -> None:
             allow_host_fallback=allow_host_fallback,
         )
 
+        effective_edition, can_preview_user_edition = _resolve_session_app_edition(
+            None,
+            oidc_enabled=False,
+        )
         selected_provider, selected_mode, actor_id = _render_sidebar(
             store,
             tenant_cfg=tenant_cfg,
@@ -3848,9 +3915,12 @@ def main() -> None:
             mcp_fallback=mcp_fallback,
             allow_host_fallback=allow_host_fallback,
             is_kb_only=is_kb_only,
+            effective_edition=effective_edition,
+            can_preview_user_edition=can_preview_user_edition,
         )
 
     assert tenant_cfg is not None
+    is_user_edition = effective_edition == "user"
     with st.container(horizontal=True, vertical_alignment="center"):
         st.title(f"{tenant_cfg.display_name}", anchor=False)
         with st.container(
@@ -3876,33 +3946,37 @@ def main() -> None:
                     icon=":material/menu_book:",
                     color="green",
                 )
-            st.badge(
-                f"Backend: {tool_backend.upper()}",
-                icon=":material/hub:",
-                color="green" if tool_backend == "mcp" else "gray",
-            )
-            if mcp_fallback:
+            if not is_user_edition:
                 st.badge(
-                    "MCP→Local 安全切替",
-                    icon=":material/security:",
-                    color="orange",
+                    f"Backend: {tool_backend.upper()}",
+                    icon=":material/hub:",
+                    color="green" if tool_backend == "mcp" else "gray",
                 )
+                if mcp_fallback:
+                    st.badge(
+                        "MCP→Local 安全切替",
+                        icon=":material/security:",
+                        color="orange",
+                    )
             st.badge(
                 f"{tenant_cfg.base_currency} · {tenant_cfg.timezone}",
                 icon=":material/schedule:",
                 color="gray",
             )
 
+    allowed_views = _resolve_allowed_views(effective_edition)
     st.session_state.setdefault("active_view", VIEW_DASHBOARD)
+    if st.session_state.get("active_view") not in allowed_views:
+        st.session_state["active_view"] = VIEW_DASHBOARD
     selected_view = st.segmented_control(
         "ビュー切替",
-        options=list(APP_VIEWS),
+        options=list(allowed_views),
         required=True,
         format_func=_format_view_label,
         key="active_view",
         label_visibility="collapsed",
     )
-    if selected_view not in APP_VIEWS:
+    if selected_view not in allowed_views:
         selected_view = VIEW_DASHBOARD
 
     telemetry_store = _create_telemetry_store(store)
@@ -3940,8 +4014,9 @@ def main() -> None:
             enforce_ownership=enforce_ownership,
             allow_host_fallback=allow_host_fallback,
             is_kb_only=is_kb_only,
+            show_execution_details=not is_user_edition,
         )
-    elif selected_view == VIEW_OPS:
+    elif selected_view == VIEW_OPS and not is_user_edition:
         _render_ops_view(
             tenant_cfg=tenant_cfg,
             store=store,

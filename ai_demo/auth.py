@@ -24,10 +24,17 @@ _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 StaticTenantAccessMode = Literal["admin_only", "all_readonly"]
 AuthSource = Literal["oidc", "iap", "local"]
+AppEditionSetting = Literal["auto", "user", "developer"]
+AppEdition = Literal["user", "developer"]
 
 SUPPORTED_STATIC_TENANT_ACCESS_MODES: tuple[StaticTenantAccessMode, ...] = (
     "admin_only",
     "all_readonly",
+)
+SUPPORTED_APP_EDITIONS: tuple[AppEditionSetting, ...] = (
+    "auto",
+    "user",
+    "developer",
 )
 
 
@@ -68,6 +75,57 @@ def get_static_tenant_access_mode() -> StaticTenantAccessMode:
         file=sys.stderr,
     )
     return "admin_only"
+
+
+def get_app_edition_setting() -> AppEditionSetting:
+    """Return configured APP_EDITION setting ('auto', 'user', or 'developer')."""
+    raw = os.environ.get("APP_EDITION", "").strip().lower()
+    if not raw or raw == "auto":
+        return "auto"
+    if raw == "user":
+        return "user"
+    if raw == "developer":
+        return "developer"
+    print(
+        f"[Auth Warning] Invalid APP_EDITION={raw!r}; defaulting to 'auto'.",
+        file=sys.stderr,
+    )
+    return "auto"
+
+
+def can_toggle_user_edition_preview(
+    principal: Principal | None,
+    *,
+    oidc_enabled: bool | None = None,
+) -> bool:
+    """Return True when an authenticated admin can toggle user-edition preview."""
+    edition_setting = get_app_edition_setting()
+    if edition_setting == "user":
+        return False
+    effective_oidc = is_oidc_login_enabled() if oidc_enabled is None else bool(oidc_enabled)
+    return effective_oidc and principal is not None and bool(principal.is_admin)
+
+
+def resolve_app_edition(
+    principal: Principal | None,
+    *,
+    oidc_enabled: bool | None = None,
+    preview_user_edition: bool = False,
+) -> AppEdition:
+    """Resolve effective UI edition ('user' or 'developer') from env, OIDC, and role."""
+    edition_setting = get_app_edition_setting()
+    if edition_setting == "user":
+        return "user"
+    effective_oidc = is_oidc_login_enabled() if oidc_enabled is None else bool(oidc_enabled)
+    if edition_setting == "developer":
+        if preview_user_edition and effective_oidc and principal is not None and principal.is_admin:
+            return "user"
+        return "developer"
+    if not effective_oidc:
+        return "developer"
+    if principal is not None and principal.is_admin:
+        return "user" if preview_user_edition else "developer"
+    return "user"
 
 
 def normalize_email(email: Any) -> str:
@@ -255,17 +313,23 @@ def render_login_gate() -> Principal | None:
 
 __all__ = [
     "PRINCIPAL_ID_RE",
+    "SUPPORTED_APP_EDITIONS",
     "SUPPORTED_STATIC_TENANT_ACCESS_MODES",
+    "AppEdition",
+    "AppEditionSetting",
     "AuthSource",
     "Principal",
     "StaticTenantAccessMode",
+    "can_toggle_user_edition_preview",
     "derive_principal_id",
     "get_admin_emails",
+    "get_app_edition_setting",
     "get_static_tenant_access_mode",
     "is_admin_email",
     "is_oidc_login_enabled",
     "mask_email_for_display",
     "normalize_email",
     "render_login_gate",
+    "resolve_app_edition",
     "resolve_oidc_principal",
 ]

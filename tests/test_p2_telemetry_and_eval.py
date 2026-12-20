@@ -687,9 +687,9 @@ def test_evaluate_react_orchestration_catches_fabricated_number() -> None:
 
 
 def test_eval_suite_smoke_and_full_tiers_and_manual_workflow(tmp_path: Path) -> None:
-    """Verify --tier smoke runs 15 core cases across 4 categories & 3 langs, and full runs 29."""
+    """Verify --tier smoke runs 15 core cases across 4 categories & 3 langs, and full runs 31."""
     all_cases = load_eval_cases(DATASET_PATH)
-    assert len(all_cases) == 29
+    assert len(all_cases) == 31
 
     smoke_report = run_eval_suite(
         dataset_path=DATASET_PATH,
@@ -728,10 +728,15 @@ def test_eval_suite_smoke_and_full_tiers_and_manual_workflow(tmp_path: Path) -> 
         min_pass_rate=1.0,
     )
     assert full_report["tier"] == "full"
-    assert full_report["total_cases"] == 29
-    assert full_report["passed_cases"] == 29
+    assert full_report["total_cases"] == 31
+    assert full_report["passed_cases"] == 31
     assert full_report["failed_cases"] == 0
     assert full_report["gate_passed"] is True
+    full_ids = {item["id"] for item in full_report["results"]}
+    assert {
+        "react_orch_12_anti_sycophancy_refute_false_premise",
+        "react_orch_13_anti_sycophancy_insufficient_evidence",
+    }.issubset(full_ids)
 
     # CLI flags --tier smoke & --tier full work and reject invalid tier
     assert (
