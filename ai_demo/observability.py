@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -24,6 +25,7 @@ else:
     from security_guardrails import mask_pii_data
 
 DEFAULT_MAX_TELEMETRY_ENTRIES = 500
+JST = datetime.timezone(datetime.timedelta(hours=9))
 _BYTES_PER_MB = 1024 * 1024
 _TOKENS_PER_MILLION = 1_000_000.0
 _SAFE_GAME_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -37,6 +39,12 @@ _LLM_PRICING_RULES_PER_1M: tuple[tuple[tuple[str, ...], tuple[float, float]], ..
     (("gemini", "flash-lite"), (0.10, 0.40)),
     (("gemini", "flash"), (0.30, 2.50)),
     (("gemini",), (0.30, 2.50)),
+    (("gpt-4o-mini",), (0.15, 0.60)),
+    (("gpt-4o",), (2.50, 10.00)),
+    (("o3-mini",), (1.10, 4.40)),
+    (("claude", "opus"), (15.00, 75.00)),
+    (("claude", "haiku"), (0.80, 4.00)),
+    (("claude",), (3.00, 15.00)),
 )
 
 
@@ -169,6 +177,8 @@ class AgentRunTelemetry:
     output_tokens: int = 0
     llm_steps: int = 0
     failure_category: str = ""
+    actor_id: str = ""
+    is_byok: bool = False
 
     def to_sanitized_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dictionary with all string fields PII-masked and numeric >= 0."""
@@ -212,6 +222,8 @@ class AgentRunTelemetry:
                 field_name="llm_steps",
             ),
             "failure_category": _mask_text(self.failure_category),
+            "actor_id": _mask_text(self.actor_id),
+            "is_byok": bool(self.is_byok),
         }
 
     @classmethod
@@ -275,6 +287,8 @@ class AgentRunTelemetry:
                 strict=True,
             ),
             failure_category=_mask_text(data.get("failure_category") or ""),
+            actor_id=_mask_text(data.get("actor_id") or ""),
+            is_byok=_parse_bool(data.get("is_byok", False)),
         )
 
 
@@ -503,12 +517,302 @@ def summarize_telemetry(entries: Sequence[AgentRunTelemetry]) -> ObservabilitySu
 summarize_runs = summarize_telemetry
 
 
+@dataclass(frozen=True)
+class DailyQuotaStatus:
+    """Evaluation result for platform-hosted daily query count and USD budget limits."""
+
+    allowed: bool
+    reason: str
+    message_ja: str
+    user_queries_today: int
+    user_query_limit: int | None
+    platform_cost_today_usd: float
+    platform_budget_limit_usd: float | None
+    date_jst: str
+
+
+def get_daily_user_query_limit() -> int | None:
+    """Parse optional DAILY_USER_QUERY_LIMIT positive integer env var (None = unlimited)."""
+    raw = os.environ.get("DAILY_USER_QUERY_LIMIT", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        print(
+            f"[Quota Warning] Invalid DAILY_USER_QUERY_LIMIT={raw!r}; ignoring limit.",
+            file=sys.stderr,
+        )
+        return None
+    if parsed < 0:
+        print(
+            f"[Quota Warning] Negative DAILY_USER_QUERY_LIMIT={raw!r}; ignoring limit.",
+            file=sys.stderr,
+        )
+        return None
+    if parsed == 0:
+        return None
+    return parsed
+
+
+def get_daily_platform_llm_budget_usd() -> float | None:
+    """Parse optional DAILY_PLATFORM_LLM_BUDGET_USD positive float env var (None = unlimited)."""
+    raw = os.environ.get("DAILY_PLATFORM_LLM_BUDGET_USD", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        print(
+            f"[Quota Warning] Invalid DAILY_PLATFORM_LLM_BUDGET_USD={raw!r}; ignoring limit.",
+            file=sys.stderr,
+        )
+        return None
+    if not math.isfinite(parsed):
+        print(
+            f"[Quota Warning] Non-finite DAILY_PLATFORM_LLM_BUDGET_USD={raw!r}; ignoring limit.",
+            file=sys.stderr,
+        )
+        return None
+    if parsed < 0.0:
+        print(
+            f"[Quota Warning] Negative DAILY_PLATFORM_LLM_BUDGET_USD={raw!r}; ignoring limit.",
+            file=sys.stderr,
+        )
+        return None
+    if parsed == 0.0:
+        return None
+    return parsed
+
+
+def _normalize_now_utc(now_utc: datetime.datetime | None) -> datetime.datetime:
+    """Return a timezone-aware UTC datetime, defaulting to current UTC time."""
+    if now_utc is None:
+        return datetime.datetime.now(datetime.UTC)
+    if now_utc.tzinfo is None:
+        return now_utc.replace(tzinfo=datetime.UTC)
+    return now_utc.astimezone(datetime.UTC)
+
+
+def _load_entries_across_games(
+    store: Any,
+    game_ids: Sequence[str],
+) -> list[AgentRunTelemetry]:
+    """Load recent telemetry across deduplicated valid game_ids without wall-clock filtering."""
+    if store is None:
+        return []
+    entries: list[AgentRunTelemetry] = []
+    seen_games: set[str] = set()
+    fetch_limit = max(
+        DEFAULT_MAX_TELEMETRY_ENTRIES, int(getattr(store, "_max_entries", 500) or 500)
+    )
+    for raw_gid in game_ids:
+        gid = str(raw_gid or "").strip().lower()
+        if not gid or gid in seen_games:
+            continue
+        if not _SAFE_GAME_ID_RE.fullmatch(gid):
+            continue
+        seen_games.add(gid)
+        try:
+            loaded = store.load_recent(gid, limit=fetch_limit, since_hours=None)
+        except Exception as exc:
+            print(
+                f"[Observability Warning] Failed to load telemetry for quota/cost on {gid}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        entries.extend(loaded)
+    return entries
+
+
+def evaluate_daily_platform_quota(
+    store: Any,
+    *,
+    actor_id: str,
+    game_ids: Sequence[str],
+    now_utc: datetime.datetime | None = None,
+    is_byok: bool = False,
+) -> DailyQuotaStatus:
+    """Check JST calendar-day hosted query count and LLM USD budget limits."""
+    resolved_now = _normalize_now_utc(now_utc)
+    today_jst = resolved_now.astimezone(JST).date()
+    date_jst_str = today_jst.isoformat()
+    user_limit = get_daily_user_query_limit()
+    budget_limit = get_daily_platform_llm_budget_usd()
+
+    if is_byok:
+        return DailyQuotaStatus(
+            allowed=True,
+            reason="byok_bypass",
+            message_ja="",
+            user_queries_today=0,
+            user_query_limit=user_limit,
+            platform_cost_today_usd=0.0,
+            platform_budget_limit_usd=budget_limit,
+            date_jst=date_jst_str,
+        )
+
+    safe_actor = _mask_text(actor_id) or "unknown"
+    user_queries_today = 0
+    platform_cost_today = 0.0
+
+    for entry in _load_entries_across_games(store, game_ids):
+        if entry.is_byok:
+            continue
+        ts_utc = _parse_utc_timestamp(entry.timestamp_utc)
+        if ts_utc is None or ts_utc.astimezone(JST).date() != today_jst:
+            continue
+        entry_cost = estimate_llm_cost_usd(
+            entry.model_used,
+            entry.input_tokens,
+            entry.output_tokens,
+        )
+        platform_cost_today += entry_cost
+        entry_actor = _mask_text(entry.actor_id) or "unknown"
+        if entry_actor == safe_actor:
+            user_queries_today += 1
+
+    rounded_cost = round(platform_cost_today, 6)
+
+    if user_limit is not None and user_queries_today >= user_limit:
+        return DailyQuotaStatus(
+            allowed=False,
+            reason="user_query_limit_exceeded",
+            message_ja=(
+                f"本日のプラットフォーム提供枠の上限（{user_queries_today} / {user_limit} 回）に"
+                "達しました。明日 JST 0:00 に自動リセットされます。"
+                "今すぐ続行する場合は、セッション限定 BYOK（ご自身の API キー）を入力して"
+                "ご利用ください。"
+            ),
+            user_queries_today=user_queries_today,
+            user_query_limit=user_limit,
+            platform_cost_today_usd=rounded_cost,
+            platform_budget_limit_usd=budget_limit,
+            date_jst=date_jst_str,
+        )
+
+    if budget_limit is not None and rounded_cost >= budget_limit:
+        return DailyQuotaStatus(
+            allowed=False,
+            reason="platform_budget_exceeded",
+            message_ja=(
+                f"本日のプラットフォーム全体 LLM 予算上限"
+                f"（${rounded_cost:.4f} / ${budget_limit:.4f}）に達しました。"
+                "明日 JST 0:00 に自動リセットされます。"
+                "今すぐ続行する場合は、セッション限定 BYOK（ご自身の API キー）を入力して"
+                "ご利用ください。"
+            ),
+            user_queries_today=user_queries_today,
+            user_query_limit=user_limit,
+            platform_cost_today_usd=rounded_cost,
+            platform_budget_limit_usd=budget_limit,
+            date_jst=date_jst_str,
+        )
+
+    return DailyQuotaStatus(
+        allowed=True,
+        reason="ok",
+        message_ja="",
+        user_queries_today=user_queries_today,
+        user_query_limit=user_limit,
+        platform_cost_today_usd=rounded_cost,
+        platform_budget_limit_usd=budget_limit,
+        date_jst=date_jst_str,
+    )
+
+
+def summarize_7d_cost_leaderboard(
+    store: Any,
+    game_ids: Sequence[str],
+    *,
+    now_utc: datetime.datetime | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Aggregate last 7 JST calendar days (inclusive of today) by game_id and masked actor_id."""
+    resolved_now = _normalize_now_utc(now_utc)
+    today_jst = resolved_now.astimezone(JST).date()
+    start_date_jst = today_jst - datetime.timedelta(days=6)
+
+    by_game: dict[str, dict[str, Any]] = {}
+    by_actor: dict[str, dict[str, Any]] = {}
+
+    for entry in _load_entries_across_games(store, game_ids):
+        ts_utc = _parse_utc_timestamp(entry.timestamp_utc)
+        if ts_utc is None:
+            continue
+        entry_date_jst = ts_utc.astimezone(JST).date()
+        if entry_date_jst < start_date_jst or entry_date_jst > today_jst:
+            continue
+
+        entry_tokens = _coerce_non_negative_int(
+            entry.input_tokens,
+            field_name="input_tokens",
+        ) + _coerce_non_negative_int(
+            entry.output_tokens,
+            field_name="output_tokens",
+        )
+        entry_cost = estimate_llm_cost_usd(
+            entry.model_used,
+            entry.input_tokens,
+            entry.output_tokens,
+        )
+        hosted_flag = not bool(entry.is_byok)
+        safe_game = _mask_text(entry.game_id) or "unknown"
+        safe_actor = _mask_text(entry.actor_id) or "unknown"
+
+        for bucket_map, id_key, id_val in (
+            (by_game, "game_id", safe_game),
+            (by_actor, "actor_id", safe_actor),
+        ):
+            row = bucket_map.setdefault(
+                id_val,
+                {
+                    id_key: id_val,
+                    "runs": 0,
+                    "hosted_runs": 0,
+                    "byok_runs": 0,
+                    "total_tokens": 0,
+                    "estimated_cost_usd": 0.0,
+                    "hosted_cost_usd": 0.0,
+                },
+            )
+            row["runs"] += 1
+            if hosted_flag:
+                row["hosted_runs"] += 1
+                row["hosted_cost_usd"] += entry_cost
+            else:
+                row["byok_runs"] += 1
+            row["total_tokens"] += entry_tokens
+            row["estimated_cost_usd"] += entry_cost
+
+    def _finalize(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for item in rows:
+            item["estimated_cost_usd"] = round(float(item["estimated_cost_usd"]), 6)
+            item["hosted_cost_usd"] = round(float(item["hosted_cost_usd"]), 6)
+        rows.sort(
+            key=lambda item: (
+                item["estimated_cost_usd"],
+                item["hosted_cost_usd"],
+                item["total_tokens"],
+                item["runs"],
+            ),
+            reverse=True,
+        )
+        return rows
+
+    return {
+        "by_game": _finalize(list(by_game.values())),
+        "by_actor": _finalize(list(by_actor.values())),
+    }
+
+
 def build_telemetry_from_react_result(
     result: Mapping[str, Any],
     *,
     game_id: str,
     security_violations: int = 0,
     masked_pii_count: int = 0,
+    actor_id: str | None = None,
+    is_byok: bool | None = None,
 ) -> AgentRunTelemetry:
     """Build a sanitized AgentRunTelemetry from a run_react_agent() result mapping."""
     if not isinstance(result, Mapping):
@@ -567,16 +871,24 @@ def build_telemetry_from_react_result(
             field_name="llm_steps",
         ),
         failure_category=_mask_text(result.get("failure_category") or ""),
+        actor_id=_mask_text(actor_id if actor_id is not None else (result.get("actor_id") or "")),
+        is_byok=bool(is_byok if is_byok is not None else result.get("is_byok", False)),
     )
 
 
 __all__ = [
     "DEFAULT_MAX_TELEMETRY_ENTRIES",
+    "JST",
     "AgentRunTelemetry",
+    "DailyQuotaStatus",
     "ObservabilitySummary",
     "TelemetryStore",
     "build_telemetry_from_react_result",
     "estimate_llm_cost_usd",
+    "evaluate_daily_platform_quota",
+    "get_daily_platform_llm_budget_usd",
+    "get_daily_user_query_limit",
+    "summarize_7d_cost_leaderboard",
     "summarize_runs",
     "summarize_telemetry",
 ]

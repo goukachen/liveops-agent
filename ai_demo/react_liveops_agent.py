@@ -33,15 +33,18 @@ from security_guardrails import (  # noqa: E402
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
     BQML_DISABLED_ERROR_MESSAGE,
-    DEEPSEEK_BASE_URL,
     DEEPSEEK_MODEL,
     DEFAULT_BQ_LOCATION,
+    LLM_PROVIDER_REGISTRY,
     LLM_TIMEOUT_SECONDS,
     MAX_ANALYTICAL_TEMPERATURE,
     MAX_PREVIEW_ROWS,
     SUPPORTED_LLM_PROVIDERS,
+    LlmByokConfig,
     SqlSecurityError,
     SqlValidationError,
+    _accepts_kwarg,
+    _create_safe_openai_http_client,
     _filter_supported_kwargs,
     _get_gemini_model,
     _get_llm_provider,
@@ -50,10 +53,14 @@ from text_to_sql_demo import (  # noqa: E402
     _to_json_safe,
     fetch_jp_appstore_top_grossing_games,
     format_tenant_context_for_prompt,
+    is_server_provider_configured,
     load_dbt_metadata,
     load_dbt_schema_catalog,
     load_dbt_schema_for_tables,
     load_knowledge_base,
+    resolve_openai_compat_config,
+    resolve_provider_model,
+    validate_llm_base_url,
     validate_read_only_sql,
 )
 
@@ -123,6 +130,13 @@ _OPENAI_CLIENT_CACHE: dict[tuple[str, str], tuple[Any, Any]] = {}
 def _reset_llm_client_cache() -> None:
     """Clear module-level cached Gemini and OpenAI SDK client instances (for tests)."""
     with _LLM_CLIENT_CACHE_LOCK:
+        for _, client in _OPENAI_CLIENT_CACHE.values():
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         _GEMINI_CLIENT_CACHE.clear()
         _OPENAI_CLIENT_CACHE.clear()
 
@@ -161,7 +175,10 @@ def _get_cached_openai_client(api_key: str, base_url: str) -> Any:
         cached = _OPENAI_CLIENT_CACHE.get(cache_key)
         if cached is not None and cached[0] is client_cls:
             return cached[1]
-        client = client_cls(base_url=base_url, api_key=api_key)
+        client_kwargs: dict[str, Any] = {"base_url": base_url, "api_key": api_key}
+        if _accepts_kwarg(client_cls, "http_client"):
+            client_kwargs["http_client"] = _create_safe_openai_http_client()
+        client = client_cls(**client_kwargs)
         _OPENAI_CLIENT_CACHE[cache_key] = (client_cls, client)
         return client
 
@@ -1112,10 +1129,16 @@ def _step_gemini(
     step_idx: int,
     *,
     kb_only: bool = False,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> _ModelTurnOutput:
-    """Execute one manual Gemini function-calling turn using a cached SDK client."""
+    """Execute one manual Gemini function-calling turn (never caching BYOK keys globally)."""
     timeout_ms = max(1000, int(timeout_seconds * 1000))
-    client = _get_cached_gemini_client()
+    if byok_config is not None:
+        # Explicitly disable Vertex AI inheritance when GOOGLE_GENAI_USE_VERTEXAI=true is set.
+        client = genai.Client(api_key=byok_config.api_key, vertexai=False)
+    else:
+        client = _get_cached_gemini_client()
     config_kwargs: dict[str, Any] = {
         "system_instruction": system_prompt,
         "temperature": MAX_ANALYTICAL_TEMPERATURE if not allow_tools else 0.0,
@@ -1126,7 +1149,13 @@ def _step_gemini(
         config_kwargs["automatic_function_calling"] = genai.types.AutomaticFunctionCallingConfig(
             disable=True
         )
-    model_name = _get_gemini_model() if allow_tools else _get_synthesis_gemini_model()
+    explicit_model = str(model_override or "").strip() or (
+        byok_config.model.strip() if byok_config is not None else ""
+    )
+    if explicit_model:
+        model_name = explicit_model
+    else:
+        model_name = _get_gemini_model() if allow_tools else _get_synthesis_gemini_model()
     response = client.models.generate_content(
         model=model_name,
         contents=gemini_contents,
@@ -1170,7 +1199,7 @@ def _step_gemini(
     )
 
 
-def _step_deepseek(
+def _step_openai_compatible(
     system_prompt: str,
     question: str,
     canonical_turns: list[CanonicalToolTurn],
@@ -1178,21 +1207,41 @@ def _step_deepseek(
     allow_tools: bool,
     force_final_instruction: str | None = None,
     *,
+    provider: str = "deepseek",
     kb_only: bool = False,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> _ModelTurnOutput:
-    """Execute one manual DeepSeek function-calling turn using a cached OpenAI SDK client."""
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("DEEPSEEK_API_KEY environment variable is not set.")
-
-    client = _get_cached_openai_client(api_key=api_key, base_url=DEEPSEEK_BASE_URL)
+    """Execute one manual OpenAI-compatible function-calling turn (BYOK never cached globally)."""
+    normalized_provider = str(provider or "deepseek").strip().lower()
+    api_key, base_url, model_name = resolve_openai_compat_config(
+        normalized_provider,
+        byok_config=byok_config,
+        model_override=model_override,
+        synthesis=not allow_tools,
+        resolve_dns=True,
+    )
     messages = _build_openai_messages(
         system_prompt=system_prompt,
         question=question,
         canonical_turns=canonical_turns,
         force_final_instruction=force_final_instruction,
     )
-    model_name = DEEPSEEK_MODEL if allow_tools else _get_synthesis_deepseek_model()
+    if (
+        normalized_provider == "deepseek"
+        and not allow_tools
+        and not str(model_override or "").strip()
+        and not (byok_config is not None and byok_config.model.strip())
+    ):
+        model_name = _get_synthesis_deepseek_model()
+    elif (
+        normalized_provider == "deepseek"
+        and allow_tools
+        and not str(model_override or "").strip()
+        and not (byok_config is not None and byok_config.model.strip())
+    ):
+        model_name = DEEPSEEK_MODEL
+
     create_kwargs: dict[str, Any] = {
         "model": model_name,
         "temperature": MAX_ANALYTICAL_TEMPERATURE if not allow_tools else 0.0,
@@ -1203,9 +1252,23 @@ def _step_deepseek(
         create_kwargs["tools"] = _build_openai_tools(kb_only=kb_only)
         create_kwargs["tool_choice"] = "auto"
 
-    response = client.chat.completions.create(**create_kwargs)
+    byok_http_client: Any = None
+    try:
+        if byok_config is not None:
+            client_kwargs: dict[str, Any] = {"base_url": base_url, "api_key": api_key}
+            if _accepts_kwarg(OpenAI, "http_client"):
+                byok_http_client = _create_safe_openai_http_client(timeout_seconds)
+                client_kwargs["http_client"] = byok_http_client
+            client = OpenAI(**client_kwargs)
+        else:
+            client = _get_cached_openai_client(api_key=api_key, base_url=base_url)
+
+        response = client.chat.completions.create(**create_kwargs)
+    finally:
+        if byok_http_client is not None:
+            byok_http_client.close()
     if not getattr(response, "choices", None):
-        raise RuntimeError(f"Unexpected DeepSeek response: {response!r}")
+        raise RuntimeError(f"Unexpected {normalized_provider} response: {type(response).__name__}")
     msg = response.choices[0].message
 
     tool_calls: list[dict[str, Any]] = []
@@ -1222,7 +1285,7 @@ def _step_deepseek(
             parsed_args = {}
         tool_calls.append(
             {
-                "call_id": getattr(tc, "id", None) or f"ds_call_{idx}",
+                "call_id": getattr(tc, "id", None) or f"{normalized_provider}_call_{idx}",
                 "name": fn_name,
                 "arguments": parsed_args,
             }
@@ -1242,6 +1305,33 @@ def _step_deepseek(
         tool_calls=tool_calls,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+    )
+
+
+def _step_deepseek(
+    system_prompt: str,
+    question: str,
+    canonical_turns: list[CanonicalToolTurn],
+    timeout_seconds: float,
+    allow_tools: bool,
+    force_final_instruction: str | None = None,
+    *,
+    kb_only: bool = False,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
+) -> _ModelTurnOutput:
+    """Execute one manual DeepSeek function-calling turn (backward-compatible wrapper)."""
+    return _step_openai_compatible(
+        system_prompt=system_prompt,
+        question=question,
+        canonical_turns=canonical_turns,
+        timeout_seconds=timeout_seconds,
+        allow_tools=allow_tools,
+        force_final_instruction=force_final_instruction,
+        provider="deepseek",
+        kb_only=kb_only,
+        byok_config=byok_config,
+        model_override=model_override,
     )
 
 
@@ -1422,19 +1512,27 @@ def _prepare_attachment_context(
     return combined_text, gemini_binary_parts, skipped_binary_names
 
 
-def _resolve_model_label(active_provider: str, *, used_synthesis_model: bool) -> str:
+def _resolve_model_label(
+    active_provider: str,
+    *,
+    used_synthesis_model: bool,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
+) -> str:
     """Resolve provider/model label for telemetry and response metadata."""
-    if used_synthesis_model:
-        return (
-            f"gemini/{_get_synthesis_gemini_model()}"
-            if active_provider == "gemini"
-            else f"deepseek/{_get_synthesis_deepseek_model()}"
-        )
-    return (
-        f"gemini/{_get_gemini_model()}"
-        if active_provider == "gemini"
-        else f"deepseek/{DEEPSEEK_MODEL}"
+    explicit_model = str(model_override or "").strip() or (
+        byok_config.model.strip() if byok_config is not None else ""
     )
+    if explicit_model:
+        return f"{active_provider}/{explicit_model}"
+    if active_provider == "gemini":
+        model_name = _get_synthesis_gemini_model() if used_synthesis_model else _get_gemini_model()
+        return f"gemini/{model_name}"
+    if active_provider == "deepseek":
+        model_name = _get_synthesis_deepseek_model() if used_synthesis_model else DEEPSEEK_MODEL
+        return f"deepseek/{model_name}"
+    model_name = resolve_provider_model(active_provider, synthesis=used_synthesis_model)
+    return f"{active_provider}/{model_name or 'unknown'}"
 
 
 def _compute_bytes_billed_total(
@@ -1476,6 +1574,8 @@ def run_react_agent(
     on_progress: Callable[[str], None] | None = None,
     allow_host_fallback: bool = True,
     kb_only: bool = False,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
 
@@ -1500,7 +1600,14 @@ def run_react_agent(
     if not clean_question:
         raise ValueError("Question cannot be empty.")
 
-    if provider is not None:
+    if byok_config is not None:
+        if provider is not None and provider.strip().lower() != byok_config.provider:
+            raise ValueError(
+                f"BYOK provider '{byok_config.provider}' does not match requested "
+                f"provider '{provider.strip().lower()}'."
+            )
+        active_provider = byok_config.provider
+    elif provider is not None:
         active_provider = provider.strip().lower()
         if active_provider not in SUPPORTED_LLM_PROVIDERS:
             supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
@@ -1536,10 +1643,20 @@ def run_react_agent(
     elif not resolved_project_id:
         resolved_project_id = _require_env("GCP_PROJECT_ID")
 
-    if active_provider == "gemini":
-        _require_env("GEMINI_API_KEY")
+    if byok_config is not None:
+        if byok_config.base_url:
+            validate_llm_base_url(byok_config.base_url, resolve_dns=True)
+    elif active_provider == "gemini":
+        if not is_server_provider_configured("gemini"):
+            _require_env("GEMINI_API_KEY")
     else:
-        _require_env("DEEPSEEK_API_KEY")
+        spec = LLM_PROVIDER_REGISTRY[active_provider]
+        _require_env(spec.api_key_env_vars[0])
+        if spec.requires_custom_base_url:
+            raw_url = _require_env(spec.base_url_env_var)
+            validate_llm_base_url(raw_url, resolve_dns=True)
+        if spec.requires_custom_model and not str(model_override or "").strip():
+            _require_env(spec.model_env_var)
 
     resolved_location = (
         bq_location or os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION)
@@ -1672,13 +1789,13 @@ def run_react_agent(
     if skipped_binary_names:
         skipped_notice = (
             "[System Notice: Binary attachment(s) (image or scanned PDF: "
-            f"{', '.join(skipped_binary_names)}) were skipped because the DeepSeek "
+            f"{', '.join(skipped_binary_names)}) were skipped because the {active_provider} "
             "text-only path does not support raw binary bytes. Answer using the "
             "available text context and tools.]"
         )
-        deepseek_user_prompt = f"{gemini_user_prompt}\n\n{skipped_notice}"
+        openai_user_prompt = f"{gemini_user_prompt}\n\n{skipped_notice}"
     else:
-        deepseek_user_prompt = gemini_user_prompt
+        openai_user_prompt = gemini_user_prompt
 
     canonical_turns: list[CanonicalToolTurn] = []
     gemini_contents = _build_gemini_contents_from_canonical(
@@ -1706,22 +1823,44 @@ def run_react_agent(
             )
         step_timeout = min(LLM_TIMEOUT_SECONDS, remaining_wall)
 
-        if active_provider == "deepseek":
+        active_spec = LLM_PROVIDER_REGISTRY[active_provider]
+        if active_spec.protocol == "openai_compatible":
             llm_steps += 1
-            ds_optional = (
-                _filter_supported_kwargs(_step_deepseek, {"kb_only": effective_kb_only})
-                if effective_kb_only
-                else {}
-            )
-            turn_result = _step_deepseek(
-                system_prompt=system_prompt,
-                question=deepseek_user_prompt,
-                canonical_turns=canonical_turns,
-                timeout_seconds=step_timeout,
-                allow_tools=allow_tools,
-                force_final_instruction=force_final_instruction,
-                **ds_optional,
-            )
+            if active_provider == "deepseek" and byok_config is None and model_override is None:
+                ds_optional = (
+                    _filter_supported_kwargs(_step_deepseek, {"kb_only": effective_kb_only})
+                    if effective_kb_only
+                    else {}
+                )
+                turn_result = _step_deepseek(
+                    system_prompt=system_prompt,
+                    question=openai_user_prompt,
+                    canonical_turns=canonical_turns,
+                    timeout_seconds=step_timeout,
+                    allow_tools=allow_tools,
+                    force_final_instruction=force_final_instruction,
+                    **ds_optional,
+                )
+            else:
+                compat_candidates: dict[str, Any] = {"provider": active_provider}
+                if effective_kb_only:
+                    compat_candidates["kb_only"] = effective_kb_only
+                if byok_config is not None:
+                    compat_candidates["byok_config"] = byok_config
+                if model_override is not None:
+                    compat_candidates["model_override"] = model_override
+                compat_optional = _filter_supported_kwargs(
+                    _step_openai_compatible, compat_candidates
+                )
+                turn_result = _step_openai_compatible(
+                    system_prompt=system_prompt,
+                    question=openai_user_prompt,
+                    canonical_turns=canonical_turns,
+                    timeout_seconds=step_timeout,
+                    allow_tools=allow_tools,
+                    force_final_instruction=force_final_instruction,
+                    **compat_optional,
+                )
         else:
             try:
                 call_contents = gemini_contents
@@ -1733,10 +1872,15 @@ def run_react_agent(
                         )
                     ]
                 llm_steps += 1
+                gm_candidates: dict[str, Any] = {}
+                if effective_kb_only:
+                    gm_candidates["kb_only"] = effective_kb_only
+                if byok_config is not None:
+                    gm_candidates["byok_config"] = byok_config
+                if model_override is not None:
+                    gm_candidates["model_override"] = model_override
                 gm_optional = (
-                    _filter_supported_kwargs(_step_gemini, {"kb_only": effective_kb_only})
-                    if effective_kb_only
-                    else {}
+                    _filter_supported_kwargs(_step_gemini, gm_candidates) if gm_candidates else {}
                 )
                 turn_result = _step_gemini(
                     system_prompt=system_prompt,
@@ -1747,6 +1891,9 @@ def run_react_agent(
                     **gm_optional,
                 )
             except Exception as exc:
+                if byok_config is not None:
+                    # Never fall back to platform-hosted keys when BYOK is active.
+                    raise
                 if _is_gemini_fallback_error(exc):
                     if not allow_external_fallback:
                         print(
@@ -1778,7 +1925,7 @@ def run_react_agent(
                         )
                         turn_result = _step_deepseek(
                             system_prompt=system_prompt,
-                            question=deepseek_user_prompt,
+                            question=openai_user_prompt,
                             canonical_turns=canonical_turns,
                             timeout_seconds=ds_timeout,
                             allow_tools=allow_tools,
@@ -1810,6 +1957,8 @@ def run_react_agent(
         model_label = _resolve_model_label(
             active_provider,
             used_synthesis_model=used_synthesis_model,
+            byok_config=byok_config,
+            model_override=model_override,
         )
         bytes_billed_total = _compute_bytes_billed_total(
             budget,
@@ -1834,6 +1983,8 @@ def run_react_agent(
             game_id=tenant_config.game_id,
             security_violations=security_violations,
             masked_pii_count=masked_pii_count,
+            actor_id=resolved_actor_id,
+            is_byok=(byok_config is not None),
         )
         if telemetry_store is None:
             return telemetry_entry.to_sanitized_dict()
@@ -2015,6 +2166,8 @@ def run_react_agent(
         "failure_category": failure_category,
         "routing": routing_mode,
         "routed_metric": routed_metric_name,
+        "actor_id": resolved_actor_id,
+        "is_byok": byok_config is not None,
     }
     telemetry_payload = _record_run_telemetry(
         payload=result_payload,
@@ -2053,6 +2206,8 @@ __all__ = [
     "_get_synthesis_deepseek_model",
     "_get_synthesis_gemini_model",
     "_reset_llm_client_cache",
+    "_step_deepseek",
+    "_step_openai_compatible",
     "_try_route_deterministic_metric",
     "resolve_max_input_tokens",
     "resolve_tool_backend",

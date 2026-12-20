@@ -10,7 +10,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -43,17 +43,22 @@ from text_to_sql_demo import (  # noqa: E402
     BQML_DISABLED_ERROR_MESSAGE,
     DEEPSEEK_MODEL,
     DEFAULT_BQ_LOCATION,
+    LLM_PROVIDER_REGISTRY,
     MAX_BYTES_BILLED,
     SUPPORTED_LLM_PROVIDERS,
+    LlmByokConfig,
     SqlValidationError,
-    _get_gemini_model,
     _get_llm_provider,
     answer_kb_only_with_meta,
     extract_sql,
     generate_sql_with_meta,
+    is_server_provider_configured,
+    list_configured_server_providers,
     load_dbt_metadata,
+    resolve_provider_model,
     run_safe_query,
     summarize_answer_with_meta,
+    validate_llm_base_url,
     validate_read_only_sql,
 )
 
@@ -362,6 +367,109 @@ def _resolve_workspace_bucket() -> str:
     return os.environ.get("AI_WORKSPACE_BUCKET", "").strip()
 
 
+_BYOK_SESSION_KEYS: tuple[str, ...] = (
+    "byok_enabled",
+    "byok_api_key",
+    "byok_base_url",
+    "byok_model",
+    "byok_last_provider",
+    "byok_quick_provider",
+    "byok_quick_api_key",
+    "byok_quick_base_url",
+    "byok_quick_model",
+    "byok_quick_last_provider",
+)
+
+
+def _clear_byok_state() -> None:
+    """Immediately wipe all session-only BYOK credentials from Streamlit memory."""
+    for key in _BYOK_SESSION_KEYS:
+        st.session_state.pop(key, None)
+
+
+def _format_provider_label(provider: str) -> str:
+    """Return human-readable label for a supported LLM provider."""
+    spec = LLM_PROVIDER_REGISTRY.get(provider)
+    return spec.display_name if spec is not None else provider
+
+
+def _redact_byok_secret(text: str, byok_config: LlmByokConfig | None) -> str:
+    """Scrub any accidental BYOK API key echo from displayed error messages."""
+    sanitized = str(text or "")
+    if byok_config is not None and byok_config.api_key:
+        sanitized = sanitized.replace(byok_config.api_key, "[REDACTED]")
+    return sanitized
+
+
+def _is_byok_requested(*, is_user_edition: bool = False) -> bool:
+    """Return True when the user intends to use session-only BYOK credentials."""
+    if is_user_edition:
+        return bool(str(st.session_state.get("byok_quick_api_key") or "").strip())
+    return bool(st.session_state.get("byok_enabled", False))
+
+
+def _resolve_active_byok_config(
+    selected_provider: str,
+    *,
+    is_user_edition: bool = False,
+) -> tuple[LlmByokConfig | None, str]:
+    """Build in-memory LlmByokConfig from session_state with syntactic SSRF checks."""
+    if is_user_edition:
+        raw_key = str(st.session_state.get("byok_quick_api_key") or "").strip()
+        if not raw_key:
+            return None, ""
+        provider = (
+            str(st.session_state.get("byok_quick_provider") or selected_provider or "gemini")
+            .strip()
+            .lower()
+        )
+        raw_base_url = str(st.session_state.get("byok_quick_base_url") or "").strip()
+        raw_model = str(st.session_state.get("byok_quick_model") or "").strip()
+    else:
+        if not bool(st.session_state.get("byok_enabled", False)):
+            return None, ""
+        provider = str(selected_provider or "gemini").strip().lower()
+        raw_key = str(st.session_state.get("byok_api_key") or "").strip()
+        raw_base_url = str(st.session_state.get("byok_base_url") or "").strip()
+        raw_model = str(st.session_state.get("byok_model") or "").strip()
+
+    if provider not in SUPPORTED_LLM_PROVIDERS:
+        return None, f"未対応の BYOK プロバイダーです：`{provider}`"
+    if not raw_key:
+        return None, "BYOK が有効です。API キーを入力してください。"
+
+    spec = LLM_PROVIDER_REGISTRY[provider]
+    effective_base_url = ""
+    if spec.protocol == "openai_compatible":
+        if raw_base_url:
+            try:
+                effective_base_url = validate_llm_base_url(raw_base_url, resolve_dns=False)
+            except ValueError as exc:
+                return None, f"Base URL 検証エラー：{exc}"
+        elif spec.requires_custom_base_url:
+            return None, "Custom プロバイダーでは HTTPS のエンドポイント URL が必須です。"
+
+    if spec.requires_custom_model and not raw_model:
+        return None, "Custom プロバイダーではモデル名が必須です。"
+
+    try:
+        cfg = LlmByokConfig(
+            provider=provider,
+            api_key=raw_key,
+            base_url=effective_base_url,
+            model=raw_model,
+        )
+    except ValueError as exc:
+        return None, f"BYOK 設定エラー：{exc}"
+    return cfg, ""
+
+
+def _resolve_server_provider_options() -> tuple[str, ...]:
+    """Return configured server providers, falling back to (gemini, deepseek) offline."""
+    configured = list_configured_server_providers()
+    return configured if configured else ("gemini", "deepseek")
+
+
 def _resolve_default_provider() -> str:
     """Resolve initial provider from LLM_PROVIDER env var, defaulting to gemini."""
     try:
@@ -597,8 +705,11 @@ def _render_finops_observability_panel(
     telemetry_store: Any,
     tenant_cfg: _tenant_config.TenantConfig | None,
     current_session: dict[str, Any] | None,
+    *,
+    game_ids: Sequence[str] | None = None,
+    actor_id: str = DEFAULT_ACTOR_ID,
 ) -> None:
-    """Render FinOps budget progress, 24h health metrics, and latest tool trace."""
+    """Render FinOps budget progress, daily quota, 24h health, and 7d cost leaderboards."""
     active_tenant = tenant_cfg or _tenant_config.load_tenant_config()
     recent_entries: list[_observability.AgentRunTelemetry] = []
     load_error: str | None = None
@@ -756,6 +867,165 @@ def _render_finops_observability_panel(
                 "このセッションにはまだ Tool Trace がありません。"
                 "AI コパイロットで質問を送信するとここに表示されます。"
             )
+
+    leaderboard_game_ids = (
+        list(dict.fromkeys(str(gid).strip() for gid in game_ids if str(gid).strip()))
+        if game_ids
+        else [active_tenant.game_id]
+    )
+    quota_status = _observability.evaluate_daily_platform_quota(
+        telemetry_store,
+        actor_id=actor_id,
+        game_ids=leaderboard_game_ids,
+        is_byok=False,
+    )
+    if (
+        quota_status.user_query_limit is not None
+        or quota_status.platform_budget_limit_usd is not None
+    ):
+        with st.container(border=True):
+            st.subheader(
+                f"本日のプラットフォーム提供枠（JST {quota_status.date_jst}）",
+                icon=":material/speed:",
+                anchor=False,
+            )
+            quota_cols = st.columns(2)
+            if quota_status.user_query_limit is not None:
+                q_ratio = min(
+                    1.0,
+                    max(0.0, quota_status.user_queries_today / quota_status.user_query_limit),
+                )
+                quota_cols[0].metric(
+                    "本日クエリ数（あなた / 上限）",
+                    f"{quota_status.user_queries_today} / {quota_status.user_query_limit} 回",
+                    border=True,
+                    height="stretch",
+                )
+                quota_cols[0].progress(
+                    q_ratio,
+                    text=(
+                        f"個人枠使用率: {quota_status.user_queries_today}"
+                        f" / {quota_status.user_query_limit}"
+                    ),
+                )
+            else:
+                quota_cols[0].metric(
+                    "本日クエリ数（上限なし）",
+                    f"{quota_status.user_queries_today} 回",
+                    border=True,
+                    height="stretch",
+                )
+
+            if quota_status.platform_budget_limit_usd is not None:
+                b_ratio = min(
+                    1.0,
+                    max(
+                        0.0,
+                        quota_status.platform_cost_today_usd
+                        / quota_status.platform_budget_limit_usd,
+                    ),
+                )
+                quota_cols[1].metric(
+                    "本日ホスト LLM 予算（使用 / 上限）",
+                    (
+                        f"${quota_status.platform_cost_today_usd:.4f} / "
+                        f"${quota_status.platform_budget_limit_usd:.4f}"
+                    ),
+                    border=True,
+                    height="stretch",
+                )
+                quota_cols[1].progress(
+                    b_ratio,
+                    text=(
+                        f"予算使用率: ${quota_status.platform_cost_today_usd:.4f}"
+                        f" / ${quota_status.platform_budget_limit_usd:.4f}"
+                    ),
+                )
+            else:
+                quota_cols[1].metric(
+                    "本日ホスト LLM 推定コスト（上限なし）",
+                    f"${quota_status.platform_cost_today_usd:.4f}",
+                    border=True,
+                    height="stretch",
+                )
+
+    leaderboard = _observability.summarize_7d_cost_leaderboard(
+        telemetry_store,
+        leaderboard_game_ids,
+    )
+    game_rows = [
+        {
+            "ゲームID": str(item.get("game_id") or "unknown"),
+            "総実行回数": int(item.get("runs") or 0),
+            "ホスト実行": int(item.get("hosted_runs") or 0),
+            "BYOK実行": int(item.get("byok_runs") or 0),
+            "総トークン数": int(item.get("total_tokens") or 0),
+            "推定総コスト (USD)": float(item.get("estimated_cost_usd") or 0.0),
+            "ホスト負担コスト (USD)": float(item.get("hosted_cost_usd") or 0.0),
+        }
+        for item in leaderboard.get("by_game", [])
+    ]
+    actor_rows = [
+        {
+            "ユーザーID": str(item.get("actor_id") or "unknown"),
+            "総実行回数": int(item.get("runs") or 0),
+            "ホスト実行": int(item.get("hosted_runs") or 0),
+            "BYOK実行": int(item.get("byok_runs") or 0),
+            "総トークン数": int(item.get("total_tokens") or 0),
+            "推定総コスト (USD)": float(item.get("estimated_cost_usd") or 0.0),
+            "ホスト負担コスト (USD)": float(item.get("hosted_cost_usd") or 0.0),
+        }
+        for item in leaderboard.get("by_actor", [])
+    ]
+    game_columns = [
+        "ゲームID",
+        "総実行回数",
+        "ホスト実行",
+        "BYOK実行",
+        "総トークン数",
+        "推定総コスト (USD)",
+        "ホスト負担コスト (USD)",
+    ]
+    actor_columns = [
+        "ユーザーID",
+        "総実行回数",
+        "ホスト実行",
+        "BYOK実行",
+        "総トークン数",
+        "推定総コスト (USD)",
+        "ホスト負担コスト (USD)",
+    ]
+
+    with st.container(border=True):
+        st.subheader(
+            "直近7日間 コストランキング（ゲーム別）",
+            icon=":material/leaderboard:",
+            anchor=False,
+        )
+        st.dataframe(
+            pd.DataFrame(game_rows, columns=game_columns),
+            hide_index=True,
+            width="stretch",
+            alt="直近7日間のゲーム別 LLM 推定コストランキング",
+        )
+        if not game_rows:
+            st.caption("直近7日間のゲーム別テレメトリデータはまだありません。")
+
+    with st.container(border=True):
+        st.subheader(
+            "直近7日間 コストランキング（ユーザーID別）",
+            icon=":material/group:",
+            anchor=False,
+        )
+        st.caption("個人を特定できるメールアドレスは保存せず、匿名化IDのみで集計します。")
+        st.dataframe(
+            pd.DataFrame(actor_rows, columns=actor_columns),
+            hide_index=True,
+            width="stretch",
+            alt="直近7日間のユーザーID別 LLM 推定コストランキング（匿名化ID）",
+        )
+        if not actor_rows:
+            st.caption("直近7日間のユーザーID別テレメトリデータはまだありません。")
 
 
 def _create_empty_session(actor_id: str = DEFAULT_ACTOR_ID) -> dict[str, Any]:
@@ -1404,6 +1674,7 @@ def _render_sidebar(
                     st.session_state.pop("preview_user_edition", None)
                     st.session_state["onboarding_dialog_open"] = False
                     _clear_distill_state()
+                    _clear_byok_state()
                     _onboarding_view.reset_onboarding_form()
                     st.logout()
         elif active_auth.locked:
@@ -1429,6 +1700,7 @@ def _render_sidebar(
             st.session_state.pop("copilot_retry_pending_turn", None)
             st.session_state.pop("copilot_failed_job_notice", None)
             _clear_distill_state()
+            _clear_byok_state()
 
         if can_preview_user_edition:
             st.toggle(
@@ -1438,9 +1710,18 @@ def _render_sidebar(
             )
 
         default_provider = _resolve_default_provider()
+        server_provider_options = _resolve_server_provider_options()
         if is_user_edition:
             selected_mode = MODE_REACT
-            selected_provider = default_provider
+            selected_provider = (
+                default_provider
+                if default_provider in server_provider_options
+                else server_provider_options[0]
+            )
+            quick_key = str(st.session_state.get("byok_quick_api_key") or "").strip()
+            quick_provider = str(st.session_state.get("byok_quick_provider") or "").strip().lower()
+            if quick_key and quick_provider in SUPPORTED_LLM_PROVIDERS:
+                selected_provider = quick_provider
         else:
             selected_mode = st.segmented_control(
                 "実行モード",
@@ -1453,19 +1734,104 @@ def _render_sidebar(
             if selected_mode not in AGENT_MODES:
                 selected_mode = MODE_REACT
 
-            gemini_model = _get_gemini_model()
+            byok_enabled_state = bool(st.session_state.get("byok_enabled", False))
+            provider_options = (
+                list(SUPPORTED_LLM_PROVIDERS)
+                if byok_enabled_state
+                else list(server_provider_options)
+            )
+            resolved_default_provider = (
+                default_provider if default_provider in provider_options else provider_options[0]
+            )
+            existing_provider = st.session_state.get("llm_provider_control")
+            if existing_provider is not None and existing_provider not in provider_options:
+                st.session_state["llm_provider_control"] = resolved_default_provider
 
             selected_provider = st.segmented_control(
                 "LLM プロバイダー",
-                options=list(SUPPORTED_LLM_PROVIDERS),
-                default=default_provider,
+                options=provider_options,
+                default=resolved_default_provider,
                 required=True,
-                format_func=lambda p: "Gemini" if p == "gemini" else "DeepSeek",
+                format_func=_format_provider_label,
                 key="llm_provider_control",
             )
-            if selected_provider not in SUPPORTED_LLM_PROVIDERS:
-                selected_provider = default_provider
-            active_model_name = gemini_model if selected_provider == "gemini" else DEEPSEEK_MODEL
+            if selected_provider not in provider_options:
+                selected_provider = resolved_default_provider
+
+            with st.expander(
+                "BYOK（自分の API キー・メモリ限定）",
+                expanded=bool(st.session_state.get("byok_enabled", False)),
+                icon=":material/key:",
+            ):
+                st.caption(
+                    "入力した API キーはこのセッションのメモリ内のみに保持され、"
+                    "ディスク・GCS・テレメトリには保存されません。"
+                )
+                byok_on = st.toggle(
+                    "BYOK（自分の API キー）を使用",
+                    key="byok_enabled",
+                )
+                if byok_on:
+                    prev_byok_provider = st.session_state.get("byok_last_provider")
+                    if prev_byok_provider is not None and prev_byok_provider != selected_provider:
+                        st.session_state.pop("byok_base_url", None)
+                    st.session_state["byok_last_provider"] = selected_provider
+                    active_byok_spec = LLM_PROVIDER_REGISTRY[selected_provider]
+                    st.caption(f"対象プロバイダー: **{_format_provider_label(selected_provider)}**")
+                    st.text_input(
+                        "API キー（メモリ限定）",
+                        type="password",
+                        key="byok_api_key",
+                        placeholder="sk-...",
+                    )
+                    if active_byok_spec.protocol == "openai_compatible":
+                        url_label = (
+                            "エンドポイント URL（必須・HTTPS のみ）"
+                            if active_byok_spec.requires_custom_base_url
+                            else "カスタム Base URL（任意・HTTPS のみ）"
+                        )
+                        url_val = st.text_input(
+                            url_label,
+                            key="byok_base_url",
+                            placeholder=active_byok_spec.default_base_url
+                            or "https://api.example.com/v1",
+                        )
+                        if url_val.strip():
+                            try:
+                                validate_llm_base_url(url_val.strip(), resolve_dns=False)
+                            except ValueError as exc:
+                                st.error(f"URL 検証エラー：{exc}")
+                    model_label = (
+                        "モデル名（必須）"
+                        if active_byok_spec.requires_custom_model
+                        else "モデル名（任意・上書き用）"
+                    )
+                    st.text_input(
+                        model_label,
+                        key="byok_model",
+                        placeholder=active_byok_spec.default_model or "model-name",
+                    )
+                    st.button(
+                        "キーをクリア",
+                        key="byok_clear_btn",
+                        icon=":material/delete:",
+                        type="secondary",
+                        width="stretch",
+                        on_click=_clear_byok_state,
+                    )
+
+            byok_model_override = (
+                str(st.session_state.get("byok_model") or "").strip()
+                if bool(st.session_state.get("byok_enabled", False))
+                else ""
+            )
+            active_model_name = (
+                resolve_provider_model(
+                    selected_provider,
+                    model_override=byok_model_override or None,
+                )
+                or "-"
+            )
             st.caption(f"モデル: `{active_model_name}`")
 
         st.markdown("**会話履歴**")
@@ -1553,6 +1919,8 @@ def _validate_runtime_env(
     bq_location_override: str = "",
     allow_host_fallback: bool = True,
     allow_empty_project: bool = False,
+    byok_config: LlmByokConfig | None = None,
+    byok_error: str = "",
 ) -> tuple[str, str] | None:
     """Verify required runtime target project and API keys without exposing secret values."""
     cleaned_override = (project_id_override or "").strip()
@@ -1575,15 +1943,47 @@ def _validate_runtime_env(
             )
         return None
 
-    if selected_provider == "gemini" and not os.environ.get("GEMINI_API_KEY", "").strip():
-        st.error("選択中の Gemini プロバイダー用の環境変数 `GEMINI_API_KEY` が設定されていません。")
+    if byok_error:
+        st.error(byok_error)
         return None
 
-    if selected_provider == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        st.error(
-            "選択中の DeepSeek プロバイダー用の環境変数 `DEEPSEEK_API_KEY` が設定されていません。"
-        )
+    if byok_config is not None:
+        if byok_config.provider != selected_provider:
+            st.error("BYOK プロバイダー設定が選択中のプロバイダーと一致しません。")
+            return None
+        if byok_config.base_url:
+            try:
+                validate_llm_base_url(byok_config.base_url, resolve_dns=True)
+            except ValueError as exc:
+                st.error(f"Base URL 検証エラー：{exc}")
+                return None
+    elif selected_provider not in LLM_PROVIDER_REGISTRY:
+        st.error(f"未対応の LLM プロバイダーが選択されています：`{selected_provider}`")
         return None
+    elif selected_provider == "gemini":
+        if not is_server_provider_configured("gemini"):
+            st.error(
+                "選択中の Gemini プロバイダー用の環境変数 `GEMINI_API_KEY` が設定されていません。"
+            )
+            return None
+    else:
+        spec = LLM_PROVIDER_REGISTRY[selected_provider]
+        if not is_server_provider_configured(selected_provider):
+            missing_hint = ", ".join(spec.api_key_env_vars)
+            if spec.requires_custom_base_url:
+                missing_hint = f"{missing_hint} / {spec.base_url_env_var} / {spec.model_env_var}"
+            st.error(
+                f"選択中の {spec.display_name} プロバイダー用の環境変数 "
+                f"`{missing_hint}` が正しく設定されていません。"
+            )
+            return None
+        if spec.requires_custom_base_url:
+            env_url = os.environ.get(spec.base_url_env_var, "").strip()
+            try:
+                validate_llm_base_url(env_url, resolve_dns=True)
+            except ValueError as exc:
+                st.error(f"Custom エンドポイント URL 検証エラー：{exc}")
+                return None
 
     bq_location = (
         (bq_location_override or "").strip()
@@ -1599,6 +1999,8 @@ def _resolve_turn_runtime_env(
     tenant_config: _tenant_config.TenantConfig | None = None,
     game_id: str | None = None,
     allow_host_fallback: bool = True,
+    byok_config: LlmByokConfig | None = None,
+    byok_error: str = "",
 ) -> tuple[str, str] | None:
     """Resolve effective tenant project/location and validate runtime env for one turn."""
     if tenant_config is not None:
@@ -1632,16 +2034,21 @@ def _resolve_turn_runtime_env(
         bq_location_override=bq_location_override,
         allow_host_fallback=allow_host_fallback,
         allow_empty_project=allow_empty_project,
+        byok_config=byok_config,
+        byok_error=byok_error,
     )
 
 
 def _validate_distill_provider_env(selected_provider: str) -> bool:
     """Verify API key availability for memory distillation."""
-    if selected_provider == "gemini" and not os.environ.get("GEMINI_API_KEY", "").strip():
-        st.error("ナレッジ抽出用の環境変数 `GEMINI_API_KEY` が設定されていません。")
-        return False
-    if selected_provider == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        st.error("ナレッジ抽出用の環境変数 `DEEPSEEK_API_KEY` が設定されていません。")
+    if not is_server_provider_configured(selected_provider):
+        spec = LLM_PROVIDER_REGISTRY.get(selected_provider)
+        env_label = (
+            spec.api_key_env_vars[0]
+            if spec is not None and spec.api_key_env_vars
+            else f"{selected_provider.upper()}_API_KEY"
+        )
+        st.error(f"ナレッジ抽出用の環境変数 `{env_label}` が設定されていません。")
         return False
     return True
 
@@ -1721,6 +2128,8 @@ def _run_fast_turn_worker(
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
     on_progress: Callable[[str], None] | None = None,
+    actor_id: str = DEFAULT_ACTOR_ID,
+    byok_config: LlmByokConfig | None = None,
 ) -> dict[str, Any]:
     """Execute single-step Text-to-SQL or KB-only turn without any Streamlit API calls."""
     _assert_tenant_allowed(
@@ -1769,6 +2178,8 @@ def _run_fast_turn_worker(
                 trace_id=trace_id,
                 llm_steps=llm_steps,
                 failure_category=failure_category,
+                actor_id=actor_id,
+                is_byok=(byok_config is not None),
             ),
         )
 
@@ -1782,7 +2193,7 @@ def _run_fast_turn_worker(
         _emit_progress("ナレッジベース専用モードで回答を生成中…")
         if dynamic_kb_docs or attachments:
             try:
-                optional_kb_kwargs = (
+                optional_kb_kwargs: dict[str, Any] = (
                     {
                         "game_id": active_game_id,
                         "tenant_config": tenant_config,
@@ -1791,6 +2202,8 @@ def _run_fast_turn_worker(
                     if tenant_config is not None
                     else {}
                 )
+                if byok_config is not None:
+                    optional_kb_kwargs["byok_config"] = byok_config
                 kb_result = _call_with_supported_kwargs(
                     answer_kb_only_with_meta,
                     optional_kwargs=optional_kb_kwargs,
@@ -1807,7 +2220,8 @@ def _run_fast_turn_worker(
                     llm_steps=1,
                     failure_category="provider_error",
                 )
-                raise _FastTurnError(f"ナレッジベース回答生成エラー：{exc}") from exc
+                safe_err = _redact_byok_secret(str(exc), byok_config)
+                raise _FastTurnError(f"ナレッジベース回答生成エラー：{safe_err}") from exc
 
             answer_text = str(kb_result.text or "").strip()
             model_used_label = f"{kb_result.provider}/{kb_result.model}"
@@ -1868,11 +2282,13 @@ def _run_fast_turn_worker(
 
     _emit_progress("読み取り専用 BigQuery SQL を生成・検証中…")
     try:
-        optional_sql_kwargs = (
+        optional_sql_kwargs: dict[str, Any] = (
             {"game_id": active_game_id, "tenant_config": tenant_config}
             if tenant_config is not None
             else {}
         )
+        if byok_config is not None:
+            optional_sql_kwargs["byok_config"] = byok_config
         sql_result = _call_with_supported_kwargs(
             generate_sql_with_meta,
             optional_kwargs=optional_sql_kwargs,
@@ -1891,7 +2307,8 @@ def _run_fast_turn_worker(
             llm_steps=1,
             failure_category="provider_error",
         )
-        raise _FastTurnError(f"SQL 生成エラー：{exc}") from exc
+        safe_err = _redact_byok_secret(str(exc), byok_config)
+        raise _FastTurnError(f"SQL 生成エラー：{safe_err}") from exc
 
     allow_bqml = (
         bool(getattr(tenant_config, "enable_bqml", True)) if tenant_config is not None else True
@@ -1971,7 +2388,7 @@ def _run_fast_turn_worker(
 
     _emit_progress("運営インサイトを要約中…")
     try:
-        optional_summary_kwargs = (
+        optional_summary_kwargs: dict[str, Any] = (
             {
                 "game_id": active_game_id,
                 "tenant_config": tenant_config,
@@ -1980,6 +2397,8 @@ def _run_fast_turn_worker(
             if tenant_config is not None
             else {}
         )
+        if byok_config is not None:
+            optional_summary_kwargs["byok_config"] = byok_config
         summary_result = _call_with_supported_kwargs(
             summarize_answer_with_meta,
             optional_kwargs=optional_summary_kwargs,
@@ -1998,7 +2417,8 @@ def _run_fast_turn_worker(
             llm_steps=2,
             failure_category="provider_error",
         )
-        raise _FastTurnError(f"回答サマリー生成エラー：{exc}") from exc
+        safe_err = _redact_byok_secret(str(exc), byok_config)
+        raise _FastTurnError(f"回答サマリー生成エラー：{safe_err}") from exc
 
     _emit_progress("回答メタデータを整理中…")
     _, answer_masked = mask_pii_data(str(summary_result.text or "").strip())
@@ -2049,6 +2469,8 @@ def _execute_fast_turn(
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
     show_execution_details: bool = True,
+    actor_id: str = DEFAULT_ACTOR_ID,
+    byok_config: LlmByokConfig | None = None,
 ) -> dict[str, Any] | None:
     """Execute single-step Text-to-SQL or KB-only turn synchronously in UI."""
     _assert_tenant_allowed(
@@ -2092,6 +2514,8 @@ def _execute_fast_turn(
                 enforce_ownership=enforce_ownership,
                 allow_host_fallback=allow_host_fallback,
                 is_kb_only=effective_kb_only,
+                actor_id=actor_id,
+                byok_config=byok_config,
             )
         except _FastTurnError as exc:
             st.error(exc.user_message)
@@ -2123,6 +2547,7 @@ def _run_react_turn_worker(
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
     on_progress: Callable[[str], None] | None = None,
+    byok_config: LlmByokConfig | None = None,
 ) -> dict[str, Any]:
     """Execute bounded ReAct turn without any Streamlit API calls."""
     _assert_tenant_allowed(
@@ -2159,6 +2584,8 @@ def _run_react_turn_worker(
     }
     if on_progress is not None:
         optional_react_kwargs["on_progress"] = on_progress
+    if byok_config is not None:
+        optional_react_kwargs["byok_config"] = byok_config
 
     result = _call_with_supported_kwargs(
         run_react_agent,
@@ -2225,6 +2652,7 @@ def _execute_react_turn(
     enforce_ownership: bool = False,
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
+    byok_config: LlmByokConfig | None = None,
 ) -> dict[str, Any] | None:
     """Execute bounded ReAct turn synchronously in UI with spinner and error alerts."""
     _assert_tenant_allowed(
@@ -2268,12 +2696,15 @@ def _execute_react_turn(
                 enforce_ownership=enforce_ownership,
                 allow_host_fallback=allow_host_fallback,
                 is_kb_only=effective_kb_only,
+                byok_config=byok_config,
             )
         except SecurityViolationError as exc:
-            st.error(f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}")
+            safe_err = _redact_byok_secret(str(exc), byok_config)
+            st.error(f"読み取り専用ガードレールにより遮断されました（強制停止）：{safe_err}")
             return None
         except Exception as exc:
-            st.error(f"ReAct エージェント実行エラー：{exc}")
+            safe_err = _redact_byok_secret(str(exc), byok_config)
+            st.error(f"ReAct エージェント実行エラー：{safe_err}")
             return None
 
 
@@ -2736,6 +3167,8 @@ def _submit_background_turn(
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
     retry_existing: bool = False,
+    byok_config: LlmByokConfig | None = None,
+    byok_error: str = "",
 ) -> bool:
     """Validate inputs/env on UI thread, persist user turn, and enqueue background job."""
     _assert_tenant_allowed(
@@ -2760,6 +3193,8 @@ def _submit_background_turn(
         tenant_config=tenant_config,
         game_id=game_id,
         allow_host_fallback=allow_host_fallback,
+        byok_config=byok_config,
+        byok_error=byok_error,
     )
     if env_config is None:
         return False
@@ -2866,13 +3301,16 @@ def _submit_background_turn(
                     allow_host_fallback=allow_host_fallback,
                     is_kb_only=effective_kb_only,
                     on_progress=on_progress,
+                    byok_config=byok_config,
                 )
             except SecurityViolationError as exc:
+                safe_err = _redact_byok_secret(str(exc), byok_config)
                 raise RuntimeError(
-                    f"読み取り専用ガードレールにより遮断されました（強制停止）：{exc}"
+                    f"読み取り専用ガードレールにより遮断されました（強制停止）：{safe_err}"
                 ) from exc
             except Exception as exc:
-                raise RuntimeError(f"ReAct エージェント実行エラー：{exc}") from exc
+                safe_err = _redact_byok_secret(str(exc), byok_config)
+                raise RuntimeError(f"ReAct エージェント実行エラー：{safe_err}") from exc
 
         return _run_fast_turn_worker(
             question=user_msg["content"],
@@ -2890,6 +3328,8 @@ def _submit_background_turn(
             allow_host_fallback=allow_host_fallback,
             is_kb_only=effective_kb_only,
             on_progress=on_progress,
+            actor_id=actor_id,
+            byok_config=byok_config,
         )
 
     try:
@@ -2928,6 +3368,8 @@ def _run_submitted_turn(
     is_kb_only: bool = False,
     retry_existing: bool = False,
     show_execution_details: bool = True,
+    byok_config: LlmByokConfig | None = None,
+    byok_error: str = "",
 ) -> bool:
     """Persist the user message immediately, run one assistant turn, and save the reply."""
     _assert_tenant_allowed(
@@ -2987,6 +3429,8 @@ def _run_submitted_turn(
         tenant_config=tenant_config,
         game_id=game_id,
         allow_host_fallback=allow_host_fallback,
+        byok_config=byok_config,
+        byok_error=byok_error,
     )
     if env_config is None:
         return False
@@ -3041,6 +3485,7 @@ def _run_submitted_turn(
                     enforce_ownership=enforce_ownership,
                     allow_host_fallback=allow_host_fallback,
                     is_kb_only=effective_kb_only,
+                    byok_config=byok_config,
                 )
             else:
                 assistant_msg = _execute_fast_turn(
@@ -3057,6 +3502,8 @@ def _run_submitted_turn(
                     allow_host_fallback=allow_host_fallback,
                     is_kb_only=effective_kb_only,
                     show_execution_details=show_execution_details,
+                    actor_id=actor_id,
+                    byok_config=byok_config,
                 )
         finally:
             if generating_notice is not None:
@@ -3079,6 +3526,68 @@ def _run_submitted_turn(
     return True
 
 
+def _render_user_byok_recovery_expander(default_provider: str) -> None:
+    """Render a lightweight pure-Japanese BYOK input expander for quota-limited users."""
+    quick_key_present = bool(str(st.session_state.get("byok_quick_api_key") or "").strip())
+    with st.expander(
+        "セッション限定 BYOK（ご自身の API キー）で続行する",
+        expanded=not quick_key_present,
+        icon=":material/key:",
+    ):
+        st.caption(
+            "入力した API キーはこのブラウザセッションのメモリ内のみに保持され、"
+            "ディスク・GCS・テレメトリには一切保存されません。"
+        )
+        provider_options = list(SUPPORTED_LLM_PROVIDERS)
+        default_idx = (
+            provider_options.index(default_provider) if default_provider in provider_options else 0
+        )
+        chosen_provider = st.selectbox(
+            "BYOK プロバイダー",
+            options=provider_options,
+            index=default_idx,
+            format_func=_format_provider_label,
+            key="byok_quick_provider",
+        )
+        prev_quick_provider = st.session_state.get("byok_quick_last_provider")
+        if prev_quick_provider is not None and prev_quick_provider != chosen_provider:
+            st.session_state.pop("byok_quick_base_url", None)
+        st.session_state["byok_quick_last_provider"] = chosen_provider
+        st.text_input(
+            "API キー（メモリ限定）",
+            type="password",
+            key="byok_quick_api_key",
+            placeholder="sk-...",
+        )
+        spec = LLM_PROVIDER_REGISTRY[chosen_provider]
+        if spec.protocol == "openai_compatible":
+            url_val = st.text_input(
+                "エンドポイント URL（必須・HTTPS のみ）"
+                if spec.requires_custom_base_url
+                else "カスタム Base URL（任意・HTTPS のみ）",
+                key="byok_quick_base_url",
+                placeholder=spec.default_base_url or "https://api.example.com/v1",
+            )
+            if url_val.strip():
+                try:
+                    validate_llm_base_url(url_val.strip(), resolve_dns=False)
+                except ValueError as exc:
+                    st.error(f"URL 検証エラー：{exc}")
+        st.text_input(
+            "モデル名（必須）" if spec.requires_custom_model else "モデル名（任意・上書き用）",
+            key="byok_quick_model",
+            placeholder=spec.default_model or "model-name",
+        )
+        st.button(
+            "キーをクリア",
+            key="byok_quick_clear_btn",
+            icon=":material/delete:",
+            type="secondary",
+            width="content",
+            on_click=_clear_byok_state,
+        )
+
+
 def _render_copilot_view(
     *,
     tenant_cfg: _tenant_config.TenantConfig,
@@ -3093,6 +3602,8 @@ def _render_copilot_view(
     allow_host_fallback: bool = True,
     is_kb_only: bool | None = None,
     show_execution_details: bool = True,
+    byok_config: LlmByokConfig | None = None,
+    byok_error: str = "",
 ) -> None:
     """Render the clean AI Copilot multi-turn workspace with pills suggestions and HITL."""
     effective_kb_only = (
@@ -3270,55 +3781,97 @@ def _render_copilot_view(
                     width="content",
                 )
 
+    quota_game_ids = sorted(allowed_game_ids) if allowed_game_ids else [tenant_cfg.game_id]
+    hosted_quota_status = _observability.evaluate_daily_platform_quota(
+        telemetry_store,
+        actor_id=actor_id,
+        game_ids=quota_game_ids,
+        is_byok=False,
+    )
+    is_user_view = not show_execution_details
+    if is_user_view and (
+        not hosted_quota_status.allowed or _is_byok_requested(is_user_edition=True)
+    ):
+        if not hosted_quota_status.allowed and byok_config is None:
+            st.warning(hosted_quota_status.message_ja)
+        _render_user_byok_recovery_expander(selected_provider)
+        byok_config, byok_error = _resolve_active_byok_config(
+            selected_provider,
+            is_user_edition=True,
+        )
+        if byok_config is not None:
+            selected_provider = byok_config.provider
+
     if question_text or raw_files:
         if active_session_job is not None:
             st.warning("現在このセッションでは別の分析が実行中です。完了までお待ちください。")
         else:
-            suggestions_slot.empty()
-            _clear_distill_state()
-            if bg_enabled:
-                turn_submitted = _submit_background_turn(
-                    question_text=question_text,
-                    raw_files=raw_files,
-                    selected_provider=selected_provider,
-                    selected_mode=selected_mode,
-                    store=store,
-                    actor_id=actor_id,
-                    current_session=current_session,
-                    history_messages=execution_history,
-                    telemetry_store=telemetry_store,
-                    game_id=tenant_cfg.game_id,
-                    tenant_config=tenant_cfg,
-                    allowed_game_ids=allowed_game_ids,
-                    enforce_ownership=enforce_ownership,
-                    allow_host_fallback=allow_host_fallback,
-                    is_kb_only=effective_kb_only,
-                    retry_existing=retry_existing,
-                )
-                if turn_submitted:
-                    st.rerun()
+            effective_is_byok = byok_config is not None
+            quota_status = _observability.evaluate_daily_platform_quota(
+                telemetry_store,
+                actor_id=actor_id,
+                game_ids=quota_game_ids,
+                is_byok=effective_is_byok,
+            )
+            if byok_error:
+                st.error(byok_error)
+            elif not quota_status.allowed:
+                st.warning(quota_status.message_ja)
+                if not is_user_view:
+                    st.caption(
+                        "左サイドバーの「BYOK（自分の API キー・メモリ限定）」に"
+                        "ご自身の API キーを入力すると、即座に分析を続行できます。"
+                    )
             else:
-                turn_saved = _run_submitted_turn(
-                    question_text=question_text,
-                    raw_files=raw_files,
-                    selected_provider=selected_provider,
-                    selected_mode=selected_mode,
-                    store=store,
-                    actor_id=actor_id,
-                    current_session=current_session,
-                    history_messages=execution_history,
-                    telemetry_store=telemetry_store,
-                    game_id=tenant_cfg.game_id,
-                    tenant_config=tenant_cfg,
-                    allowed_game_ids=allowed_game_ids,
-                    enforce_ownership=enforce_ownership,
-                    allow_host_fallback=allow_host_fallback,
-                    is_kb_only=effective_kb_only,
-                    retry_existing=retry_existing,
-                    show_execution_details=show_execution_details,
-                )
-                if turn_saved:
-                    st.rerun()
+                suggestions_slot.empty()
+                _clear_distill_state()
+                if bg_enabled:
+                    turn_submitted = _submit_background_turn(
+                        question_text=question_text,
+                        raw_files=raw_files,
+                        selected_provider=selected_provider,
+                        selected_mode=selected_mode,
+                        store=store,
+                        actor_id=actor_id,
+                        current_session=current_session,
+                        history_messages=execution_history,
+                        telemetry_store=telemetry_store,
+                        game_id=tenant_cfg.game_id,
+                        tenant_config=tenant_cfg,
+                        allowed_game_ids=allowed_game_ids,
+                        enforce_ownership=enforce_ownership,
+                        allow_host_fallback=allow_host_fallback,
+                        is_kb_only=effective_kb_only,
+                        retry_existing=retry_existing,
+                        byok_config=byok_config,
+                        byok_error=byok_error,
+                    )
+                    if turn_submitted:
+                        st.rerun()
+                else:
+                    turn_saved = _run_submitted_turn(
+                        question_text=question_text,
+                        raw_files=raw_files,
+                        selected_provider=selected_provider,
+                        selected_mode=selected_mode,
+                        store=store,
+                        actor_id=actor_id,
+                        current_session=current_session,
+                        history_messages=execution_history,
+                        telemetry_store=telemetry_store,
+                        game_id=tenant_cfg.game_id,
+                        tenant_config=tenant_cfg,
+                        allowed_game_ids=allowed_game_ids,
+                        enforce_ownership=enforce_ownership,
+                        allow_host_fallback=allow_host_fallback,
+                        is_kb_only=effective_kb_only,
+                        retry_existing=retry_existing,
+                        show_execution_details=show_execution_details,
+                        byok_config=byok_config,
+                        byok_error=byok_error,
+                    )
+                    if turn_saved:
+                        st.rerun()
 
     if active_session_job is None:
         _render_hitl_distillation_panel(
@@ -3399,6 +3952,7 @@ def _render_ops_view(
     current_session: dict[str, Any],
     allow_host_fallback: bool = True,
     is_kb_only: bool = False,
+    game_ids: Sequence[str] | None = None,
 ) -> None:
     """Render sectioned Ops & FinOps workspace: FinOps, Guardrails/Metrics, Memory."""
     st.caption(
@@ -3464,7 +4018,13 @@ def _render_ops_view(
                         icon=":material/security:",
                         color="orange",
                     )
-        _render_finops_observability_panel(telemetry_store, tenant_cfg, current_session)
+        _render_finops_observability_panel(
+            telemetry_store,
+            tenant_cfg,
+            current_session,
+            game_ids=game_ids,
+            actor_id=actor_id,
+        )
     elif selected_section == OPS_SECTION_SECURITY:
         effective_project_id = _tenant_config.resolve_effective_project_id(
             tenant_cfg,
@@ -3475,8 +4035,11 @@ def _render_ops_view(
             tenant_cfg.gcp_project_id
             or _tenant_config.resolve_tenant_project_overrides().get(tenant_cfg.game_id, "")
         )
-        has_gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-        has_deepseek_key = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+        has_gemini_key = is_server_provider_configured("gemini")
+        has_deepseek_key = is_server_provider_configured("deepseek")
+        has_openai_key = is_server_provider_configured("openai")
+        has_openrouter_key = is_server_provider_configured("openrouter")
+        has_custom_llm = is_server_provider_configured("custom")
 
         try:
             fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback(tenant_cfg)
@@ -3491,7 +4054,7 @@ def _render_ops_view(
             else:
                 fallback_status = "無効（DEEPSEEK_API_KEY 未設定）"
         else:
-            fallback_status = "対象外（DeepSeek がプライマリ）"
+            fallback_status = f"対象外（{_format_provider_label(selected_provider)} がプライマリ）"
 
         with st.container(horizontal=True, vertical_alignment="center"):
             st.caption(
@@ -3541,6 +4104,9 @@ def _render_ops_view(
                     ),
                     "GEMINI_API_KEY": "設定済み" if has_gemini_key else "未設定",
                     "DEEPSEEK_API_KEY": "設定済み" if has_deepseek_key else "未設定",
+                    "OPENAI_API_KEY": "設定済み" if has_openai_key else "未設定",
+                    "OPENROUTER_API_KEY": "設定済み" if has_openrouter_key else "未設定",
+                    "CUSTOM_LLM": "設定済み" if has_custom_llm else "未設定",
                 },
                 border="horizontal",
                 width="content",
@@ -3729,6 +4295,7 @@ def main() -> None:
             st.session_state.pop("preview_user_edition", None)
             st.session_state["onboarding_dialog_open"] = False
             _clear_distill_state()
+            _clear_byok_state()
             _onboarding_view.reset_onboarding_form()
             _dashboard_view.clear_dashboard_cache()
 
@@ -3906,6 +4473,7 @@ def main() -> None:
             st.session_state.pop("copilot_retry_pending_turn", None)
             st.session_state.pop("copilot_failed_job_notice", None)
             _clear_distill_state()
+            _clear_byok_state()
         st.session_state.setdefault(
             "current_session",
             _create_empty_session(st.session_state["active_actor_id"]),
@@ -4051,6 +4619,10 @@ def main() -> None:
             enforce_ownership=enforce_ownership,
         )
     elif selected_view == VIEW_COPILOT:
+        active_byok_config, active_byok_error = _resolve_active_byok_config(
+            selected_provider,
+            is_user_edition=is_user_edition,
+        )
         _render_copilot_view(
             tenant_cfg=tenant_cfg,
             store=store,
@@ -4064,6 +4636,8 @@ def main() -> None:
             allow_host_fallback=allow_host_fallback,
             is_kb_only=is_kb_only,
             show_execution_details=not is_user_edition,
+            byok_config=active_byok_config,
+            byok_error=active_byok_error,
         )
     elif selected_view == VIEW_OPS and not is_user_edition:
         _render_ops_view(
@@ -4075,6 +4649,7 @@ def main() -> None:
             current_session=current_session,
             allow_host_fallback=allow_host_fallback,
             is_kb_only=is_kb_only,
+            game_ids=sorted(allowed_ids) if allowed_ids else [tenant_cfg.game_id],
         )
 
     if st.session_state.get("onboarding_dialog_open"):
