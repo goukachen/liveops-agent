@@ -5,18 +5,22 @@ from __future__ import annotations
 import datetime
 import decimal
 import inspect
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
 import yaml
 from google import genai
 from google.cloud import bigquery
@@ -29,9 +33,11 @@ if str(_MODULE_DIR) not in sys.path:
 from security_guardrails import mask_pii_data  # noqa: E402
 
 try:
+    from ai_demo import notifier as _notifier  # noqa: E402
     from ai_demo import semantic_layer as _semantic_layer  # noqa: E402
     from ai_demo import tenant_config as _tenant_config  # noqa: E402
 except ImportError:
+    import notifier as _notifier  # noqa: E402
     import semantic_layer as _semantic_layer  # noqa: E402
     import tenant_config as _tenant_config  # noqa: E402
 
@@ -50,10 +56,94 @@ LLM_TIMEOUT_SECONDS = 20.0
 LLM_TIMEOUT_MS = 20_000
 MAX_ANALYTICAL_TEMPERATURE = 0.2
 DEFAULT_LLM_PROVIDER = "gemini"
-SUPPORTED_LLM_PROVIDERS = ("gemini", "deepseek")
+SUPPORTED_LLM_PROVIDERS: tuple[str, ...] = (
+    "gemini",
+    "deepseek",
+    "openai",
+    "openrouter",
+    "custom",
+)
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-chat"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o-mini"
+
+
+@dataclass(frozen=True)
+class LLMProviderSpec:
+    """Metadata describing a supported native or OpenAI-compatible LLM provider."""
+
+    provider: str
+    display_name: str
+    protocol: str  # "gemini_native" or "openai_compatible"
+    default_base_url: str
+    default_model: str
+    api_key_env_vars: tuple[str, ...]
+    model_env_var: str = ""
+    synthesis_model_env_var: str = ""
+    base_url_env_var: str = ""
+    requires_custom_base_url: bool = False
+    requires_custom_model: bool = False
+
+
+LLM_PROVIDER_REGISTRY: dict[str, LLMProviderSpec] = {
+    "gemini": LLMProviderSpec(
+        provider="gemini",
+        display_name="Gemini",
+        protocol="gemini_native",
+        default_base_url="",
+        default_model=DEFAULT_GEMINI_MODEL,
+        api_key_env_vars=("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+        model_env_var="GEMINI_MODEL",
+        synthesis_model_env_var="GEMINI_SYNTHESIS_MODEL",
+    ),
+    "deepseek": LLMProviderSpec(
+        provider="deepseek",
+        display_name="DeepSeek",
+        protocol="openai_compatible",
+        default_base_url=DEEPSEEK_BASE_URL,
+        default_model=DEEPSEEK_MODEL,
+        api_key_env_vars=("DEEPSEEK_API_KEY",),
+        model_env_var="DEEPSEEK_MODEL",
+        synthesis_model_env_var="DEEPSEEK_SYNTHESIS_MODEL",
+    ),
+    "openai": LLMProviderSpec(
+        provider="openai",
+        display_name="OpenAI",
+        protocol="openai_compatible",
+        default_base_url=OPENAI_BASE_URL,
+        default_model=OPENAI_DEFAULT_MODEL,
+        api_key_env_vars=("OPENAI_API_KEY",),
+        model_env_var="OPENAI_MODEL",
+        synthesis_model_env_var="OPENAI_SYNTHESIS_MODEL",
+    ),
+    "openrouter": LLMProviderSpec(
+        provider="openrouter",
+        display_name="OpenRouter",
+        protocol="openai_compatible",
+        default_base_url=OPENROUTER_BASE_URL,
+        default_model=OPENROUTER_DEFAULT_MODEL,
+        api_key_env_vars=("OPENROUTER_API_KEY",),
+        model_env_var="OPENROUTER_MODEL",
+        synthesis_model_env_var="OPENROUTER_SYNTHESIS_MODEL",
+    ),
+    "custom": LLMProviderSpec(
+        provider="custom",
+        display_name="Custom (OpenAI 互換)",
+        protocol="openai_compatible",
+        default_base_url="",
+        default_model="",
+        api_key_env_vars=("CUSTOM_LLM_API_KEY",),
+        model_env_var="CUSTOM_LLM_MODEL",
+        synthesis_model_env_var="CUSTOM_LLM_SYNTHESIS_MODEL",
+        base_url_env_var="CUSTOM_LLM_BASE_URL",
+        requires_custom_base_url=True,
+        requires_custom_model=True,
+    ),
+}
 DEFAULT_BQ_LOCATION = "asia-northeast1"
 JST = datetime.timezone(datetime.timedelta(hours=9))
 _DEFAULT_KB_DIR = _tenant_config.get_tenant_knowledge_base_dir(_tenant_config.DEFAULT_GAME_ID)
@@ -568,6 +658,325 @@ def call_with_optional_timeout(
     return func(*args, **kwargs)
 
 
+def _is_ip_literal(hostname: str) -> bool:
+    """Return True if hostname parses as a literal IPv4 or IPv6 address."""
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_and_resolve_llm_url(
+    url: str,
+    *,
+    resolve_dns: bool = True,
+    reject_query_fragment: bool = True,
+) -> tuple[str, str, int, tuple[str, ...]]:
+    """Validate an HTTPS LLM URL against SSRF and return (url, hostname, port, public_ips)."""
+    if not isinstance(url, str):
+        raise ValueError("LLM base URL must be a string.")
+    candidate = url.strip()
+    if not candidate:
+        raise ValueError("LLM base URL must not be empty.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        raise ValueError("LLM base URL must not contain whitespace or control characters.")
+
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+    except ValueError as exc:
+        raise ValueError("LLM base URL is malformed.") from exc
+
+    if parsed.scheme.lower() != "https":
+        raise ValueError("LLM base URL must use the https:// scheme.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("LLM base URL must not contain embedded credentials (userinfo).")
+    if reject_query_fragment and (parsed.query or parsed.fragment):
+        raise ValueError("LLM base URL must not contain query parameters or fragments.")
+
+    raw_hostname = parsed.hostname
+    if not raw_hostname:
+        raise ValueError("LLM base URL must include a valid hostname.")
+
+    hostname = raw_hostname.strip().rstrip(".").lower()
+    if not hostname:
+        raise ValueError("LLM base URL must include a valid hostname.")
+    if "%" in hostname:
+        raise ValueError("LLM base URL hostname must not contain a scoped IPv6 zone identifier.")
+
+    try:
+        port = 443 if parsed.port is None else parsed.port
+    except ValueError as exc:
+        raise ValueError("LLM base URL contains an invalid port.") from exc
+    if port <= 0 or port > 65535:
+        raise ValueError("LLM base URL contains an out-of-range port.")
+
+    if hostname in _notifier._FORBIDDEN_HOSTNAMES or hostname.endswith(
+        _notifier._FORBIDDEN_HOST_SUFFIXES
+    ):
+        raise ValueError("LLM base URL hostname points to a forbidden local or internal domain.")
+
+    is_ip = False
+    resolved_ips: list[str] = []
+    try:
+        _notifier._ensure_public_ip(hostname)
+        is_ip = True
+        resolved_ips.append(hostname)
+    except ValueError as exc:
+        if _is_ip_literal(hostname):
+            raise ValueError("LLM base URL target IP address must be globally routable.") from exc
+
+    if resolve_dns:
+        try:
+            addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError("LLM base URL hostname DNS resolution failed.") from exc
+        if not addr_infos:
+            raise ValueError("LLM base URL hostname DNS resolution returned no addresses.")
+        dns_ips: list[str] = []
+        for info in addr_infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                raise ValueError("LLM base URL hostname DNS resolution returned an invalid entry.")
+            ip_str = str(sockaddr[0])
+            try:
+                _notifier._ensure_public_ip(ip_str)
+            except ValueError as exc:
+                raise ValueError(
+                    "LLM base URL hostname resolved to a non-public IP address."
+                ) from exc
+            if ip_str not in dns_ips:
+                dns_ips.append(ip_str)
+        resolved_ips = dns_ips
+    elif not is_ip and "." not in hostname:
+        raise ValueError("LLM base URL hostname must be a fully qualified domain name.")
+
+    return candidate.rstrip("/"), hostname, port, tuple(resolved_ips)
+
+
+def validate_llm_base_url(url: str, *, resolve_dns: bool = True) -> str:
+    """Validate an HTTPS OpenAI-compatible LLM base URL against SSRF and unsafe schemes."""
+    cleaned_url, _, _, _ = _validate_and_resolve_llm_url(
+        url,
+        resolve_dns=resolve_dns,
+        reject_query_fragment=True,
+    )
+    return cleaned_url
+
+
+class _SafeLlmHttpTransport(httpx.HTTPTransport):
+    """SSRF-hardened HTTPTransport pinning verified public IPs and blocking 3xx redirects."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.userinfo:
+            raise ValueError("LLM request URL must not contain embedded credentials (userinfo).")
+        origin_url = urllib.parse.urlunsplit(
+            (request.url.scheme, request.url.netloc.decode("ascii"), "", "", "")
+        )
+        _, hostname, port, resolved_ips = _validate_and_resolve_llm_url(
+            origin_url,
+            resolve_dns=True,
+            reject_query_fragment=True,
+        )
+        pinned_request = request
+        if resolved_ips and not _is_ip_literal(hostname):
+            pinned_ip = resolved_ips[0]
+            host_header = hostname if port == 443 else f"{hostname}:{port}"
+            headers = request.headers.copy()
+            if "host" not in {k.lower() for k in headers}:
+                headers["Host"] = host_header
+            extensions = dict(request.extensions)
+            extensions.setdefault("sni_hostname", hostname)
+            pinned_request = httpx.Request(
+                method=request.method,
+                url=request.url.copy_with(host=pinned_ip),
+                headers=headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+
+        response = super().handle_request(pinned_request)
+        if 300 <= response.status_code < 400:
+            response.close()
+            raise ValueError(
+                f"LLM endpoint HTTP redirect ({response.status_code}) blocked for SSRF protection."
+            )
+        return response
+
+
+def _create_safe_openai_http_client(timeout_seconds: float | None = None) -> httpx.Client:
+    """Create a redirect-disabled, IP-pinned httpx.Client for OpenAI-compatible endpoints."""
+    resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
+    return httpx.Client(
+        follow_redirects=False,
+        timeout=resolved_timeout,
+        transport=_SafeLlmHttpTransport(),
+    )
+
+
+@dataclass(frozen=True)
+class LlmByokConfig:
+    """Session-only in-memory BYOK credentials (API key never exposed in repr/str/logs)."""
+
+    provider: str
+    api_key: str = field(repr=False)
+    base_url: str = ""
+    model: str = ""
+
+    def __post_init__(self) -> None:
+        normalized_provider = str(self.provider or "").strip().lower()
+        if normalized_provider not in SUPPORTED_LLM_PROVIDERS:
+            supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
+            raise ValueError(
+                f"Unsupported LLM provider '{normalized_provider}'. Expected one of: {supported}."
+            )
+        cleaned_key = str(self.api_key or "").strip()
+        if not cleaned_key:
+            raise ValueError("BYOK API key must not be empty.")
+        cleaned_url = str(self.base_url or "").strip()
+        if cleaned_url:
+            cleaned_url = validate_llm_base_url(cleaned_url, resolve_dns=False)
+        elif normalized_provider == "custom":
+            raise ValueError("Custom OpenAI-compatible provider requires an HTTPS base_url.")
+        cleaned_model = str(self.model or "").strip()
+        if normalized_provider == "custom" and not cleaned_model:
+            raise ValueError("Custom OpenAI-compatible provider requires a model name.")
+        object.__setattr__(self, "provider", normalized_provider)
+        object.__setattr__(self, "api_key", cleaned_key)
+        object.__setattr__(self, "base_url", cleaned_url)
+        object.__setattr__(self, "model", cleaned_model)
+
+    def __str__(self) -> str:
+        return (
+            f"LlmByokConfig(provider={self.provider!r}, "
+            f"base_url={self.base_url!r}, model={self.model!r}, api_key='[REDACTED]')"
+        )
+
+
+def _get_first_env(env_vars: Sequence[str]) -> str:
+    """Return the first non-empty stripped environment variable value from env_vars."""
+    for name in env_vars:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def is_server_provider_configured(provider: str) -> bool:
+    """Return True when server environment credentials are configured for provider."""
+    normalized = str(provider or "").strip().lower()
+    spec = LLM_PROVIDER_REGISTRY.get(normalized)
+    if spec is None:
+        return False
+    if normalized == "gemini":
+        if _get_first_env(spec.api_key_env_vars):
+            return True
+        vertex_flag = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower()
+        return vertex_flag in {"true", "1", "yes"}
+    if not _get_first_env(spec.api_key_env_vars):
+        return False
+    if spec.requires_custom_base_url:
+        raw_url = os.environ.get(spec.base_url_env_var, "").strip()
+        if not raw_url:
+            return False
+        try:
+            validate_llm_base_url(raw_url, resolve_dns=False)
+        except ValueError:
+            return False
+    if spec.requires_custom_model:
+        if not os.environ.get(spec.model_env_var, "").strip():
+            return False
+    return True
+
+
+def list_configured_server_providers() -> tuple[str, ...]:
+    """Return supported LLM providers that currently have valid server-side configuration."""
+    return tuple(p for p in SUPPORTED_LLM_PROVIDERS if is_server_provider_configured(p))
+
+
+def resolve_provider_model(
+    provider: str,
+    *,
+    model_override: str | None = None,
+    synthesis: bool = False,
+) -> str:
+    """Resolve effective model name for provider from override, env vars, or registry default."""
+    normalized = str(provider or "").strip().lower()
+    spec = LLM_PROVIDER_REGISTRY.get(normalized)
+    if spec is None:
+        supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
+        raise ValueError(f"Unsupported LLM_PROVIDER '{normalized}'. Expected one of: {supported}.")
+    override = str(model_override or "").strip()
+    if override:
+        return override
+    if synthesis and spec.synthesis_model_env_var:
+        synth = os.environ.get(spec.synthesis_model_env_var, "").strip()
+        if synth:
+            return synth
+    if normalized == "gemini":
+        return os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    if normalized == "deepseek":
+        return os.environ.get("DEEPSEEK_MODEL", "").strip() or DEEPSEEK_MODEL
+    if spec.model_env_var:
+        env_model = os.environ.get(spec.model_env_var, "").strip()
+        if env_model:
+            return env_model
+    return spec.default_model
+
+
+def resolve_openai_compat_config(
+    provider: str,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
+    synthesis: bool = False,
+    resolve_dns: bool = True,
+) -> tuple[str, str, str]:
+    """Resolve (api_key, base_url, model_name) for an OpenAI-compatible provider."""
+    normalized = str(provider or "").strip().lower()
+    spec = LLM_PROVIDER_REGISTRY.get(normalized)
+    if spec is None or spec.protocol != "openai_compatible":
+        raise ValueError(f"Provider '{normalized}' is not an OpenAI-compatible provider.")
+
+    if byok_config is not None:
+        if byok_config.provider != normalized:
+            raise ValueError(
+                f"BYOK provider '{byok_config.provider}' does not match requested '{normalized}'."
+            )
+        api_key = byok_config.api_key
+        if byok_config.base_url:
+            base_url = validate_llm_base_url(byok_config.base_url, resolve_dns=resolve_dns)
+        elif spec.requires_custom_base_url:
+            raise ValueError(f"Provider '{normalized}' requires an HTTPS base_url.")
+        else:
+            base_url = spec.default_base_url
+        model_name = (
+            str(model_override or "").strip() or byok_config.model.strip() or spec.default_model
+        )
+        if not model_name:
+            raise ValueError(f"Provider '{normalized}' requires a model name.")
+        return api_key, base_url, model_name
+
+    api_key = _get_first_env(spec.api_key_env_vars)
+    if not api_key:
+        raise RuntimeError(f"{spec.api_key_env_vars[0]} environment variable is not set.")
+    if spec.requires_custom_base_url:
+        raw_base_url = os.environ.get(spec.base_url_env_var, "").strip()
+        if not raw_base_url:
+            raise RuntimeError(f"{spec.base_url_env_var} environment variable is not set.")
+        base_url = validate_llm_base_url(raw_base_url, resolve_dns=resolve_dns)
+    else:
+        base_url = spec.default_base_url
+    model_name = resolve_provider_model(
+        normalized,
+        model_override=model_override,
+        synthesis=synthesis,
+    )
+    if not model_name:
+        raise RuntimeError(f"{spec.model_env_var} environment variable is not set.")
+    return api_key, base_url, model_name
+
+
 def _get_llm_provider() -> str:
     """Resolve and validate the configured primary LLM provider."""
     provider = (
@@ -579,52 +988,93 @@ def _get_llm_provider() -> str:
     return provider
 
 
+def _call_openai_compatible(
+    provider: str,
+    prompt: str,
+    temperature: float,
+    timeout_seconds: float | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
+) -> tuple[str, str]:
+    """Invoke any registered OpenAI-compatible chat completion API and return (text, model)."""
+    resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
+    api_key, base_url, model_name = resolve_openai_compat_config(
+        provider,
+        byok_config=byok_config,
+        model_override=model_override,
+        synthesis=False,
+        resolve_dns=True,
+    )
+    http_client: httpx.Client | None = None
+    client_kwargs: dict[str, Any] = {
+        "base_url": base_url,
+        "api_key": api_key,
+        "timeout": resolved_timeout,
+    }
+    try:
+        if _accepts_kwarg(OpenAI, "http_client"):
+            http_client = _create_safe_openai_http_client(resolved_timeout)
+            client_kwargs["http_client"] = http_client
+        client = OpenAI(**client_kwargs)
+        response = client.chat.completions.create(
+            model=model_name,
+            temperature=temperature,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    finally:
+        if http_client is not None:
+            http_client.close()
+    if not getattr(response, "choices", None):
+        raise RuntimeError(f"Unexpected {provider} response: {type(response).__name__}")
+    content = (response.choices[0].message.content or "").strip()
+    if not content:
+        raise RuntimeError(f"{provider} returned an empty response.")
+    return content, model_name
+
+
 def _call_deepseek(
     prompt: str,
     temperature: float,
     timeout_seconds: float | None = None,
 ) -> str:
-    """Invoke DeepSeek chat completion API via the OpenAI-compatible SDK."""
-    resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
-    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("DEEPSEEK_API_KEY environment variable is not set.")
-    client = OpenAI(
-        base_url=DEEPSEEK_BASE_URL,
-        api_key=api_key,
-        timeout=resolved_timeout,
+    """Invoke DeepSeek chat completion API via the unified OpenAI-compatible path."""
+    content, _ = _call_openai_compatible(
+        "deepseek",
+        prompt,
+        temperature,
+        timeout_seconds=timeout_seconds,
     )
-    response = client.chat.completions.create(
-        model=DEEPSEEK_MODEL,
-        temperature=temperature,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    if not getattr(response, "choices", None):
-        raise RuntimeError(f"Unexpected DeepSeek response: {response!r}")
-    content = (response.choices[0].message.content or "").strip()
-    if not content:
-        raise RuntimeError("DeepSeek returned an empty response.")
     return content
 
 
 def _get_gemini_model() -> str:
     """Resolve the configured Gemini model name, defaulting to the latest Flash model."""
-    return os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    return resolve_provider_model("gemini")
 
 
 def _call_gemini(
     prompt: str,
     temperature: float,
     timeout_seconds: float | None = None,
+    *,
+    api_key: str | None = None,
+    model_override: str | None = None,
 ) -> str:
     """Invoke Gemini generate_content API via google-genai."""
     resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
     timeout_ms = max(1, int(round(resolved_timeout * 1000)))
-    client = genai.Client(
-        http_options=genai.types.HttpOptions(timeout=timeout_ms),
-    )
+    client_kwargs: dict[str, Any] = {
+        "http_options": genai.types.HttpOptions(timeout=timeout_ms),
+    }
+    if api_key is not None and api_key.strip():
+        client_kwargs["api_key"] = api_key.strip()
+        # Explicitly disable Vertex AI inheritance when GOOGLE_GENAI_USE_VERTEXAI=true is set.
+        client_kwargs["vertexai"] = False
+    client = genai.Client(**client_kwargs)
+    model_name = resolve_provider_model("gemini", model_override=model_override)
     response = client.models.generate_content(
-        model=_get_gemini_model(),
+        model=model_name,
         contents=prompt,
         config=genai.types.GenerateContentConfig(temperature=temperature),
     )
@@ -676,9 +1126,19 @@ def call_llm_with_meta(
     provider: str | None = None,
     timeout_seconds: float | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> LLMResult:
-    """Call the configured LLM provider with 503/429 fallback and return metadata."""
-    if provider is not None:
+    """Call the configured or BYOK LLM provider with 503/429 fallback and return metadata."""
+    if byok_config is not None:
+        if provider is not None and provider.strip().lower() != byok_config.provider:
+            raise ValueError(
+                f"BYOK provider '{byok_config.provider}' does not match requested "
+                f"provider '{provider.strip().lower()}'."
+            )
+        resolved_provider = byok_config.provider
+    elif provider is not None:
         resolved_provider = provider.strip().lower()
         if resolved_provider not in SUPPORTED_LLM_PROVIDERS:
             supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
@@ -690,19 +1150,49 @@ def call_llm_with_meta(
 
     resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
     effective_temperature = min(max(0.0, float(temperature)), MAX_ANALYTICAL_TEMPERATURE)
+    spec = LLM_PROVIDER_REGISTRY[resolved_provider]
 
-    if resolved_provider == "deepseek":
-        return LLMResult(
-            text=call_with_optional_timeout(
+    if spec.protocol == "openai_compatible":
+        if resolved_provider == "deepseek" and byok_config is None and model_override is None:
+            text = call_with_optional_timeout(
                 _call_deepseek,
                 prompt,
                 effective_temperature,
                 timeout_seconds=resolved_timeout,
-            ),
-            provider="deepseek",
-            model=DEEPSEEK_MODEL,
+            )
+            return LLMResult(
+                text=text,
+                provider="deepseek",
+                model=resolve_provider_model("deepseek"),
+                used_fallback=False,
+            )
+        text, used_model = call_with_optional_timeout(
+            _call_openai_compatible,
+            resolved_provider,
+            prompt,
+            effective_temperature,
+            timeout_seconds=resolved_timeout,
+            byok_config=byok_config,
+            model_override=model_override,
+        )
+        return LLMResult(
+            text=text,
+            provider=resolved_provider,
+            model=used_model,
             used_fallback=False,
         )
+
+    effective_model = (
+        str(model_override or "").strip()
+        or (byok_config.model.strip() if byok_config is not None else "")
+        or _get_gemini_model()
+    )
+    gemini_extra: dict[str, Any] = {}
+    if byok_config is not None:
+        gemini_extra["api_key"] = byok_config.api_key
+    if model_override is not None or (byok_config is not None and byok_config.model):
+        gemini_extra["model_override"] = effective_model
+    gemini_extra = _filter_supported_kwargs(_call_gemini, gemini_extra)
 
     try:
         return LLMResult(
@@ -711,12 +1201,16 @@ def call_llm_with_meta(
                 prompt,
                 effective_temperature,
                 timeout_seconds=resolved_timeout,
+                **gemini_extra,
             ),
             provider="gemini",
-            model=_get_gemini_model(),
+            model=effective_model,
             used_fallback=False,
         )
     except Exception as exc:
+        if byok_config is not None:
+            # Never fall back to platform-hosted keys when the user supplied BYOK credentials.
+            raise
         if _is_gemini_fallback_error(exc):
             if not _tenant_config.resolve_allow_external_llm_fallback(tenant_config):
                 print(
@@ -738,7 +1232,7 @@ def call_llm_with_meta(
                         timeout_seconds=resolved_timeout,
                     ),
                     provider="deepseek",
-                    model=DEEPSEEK_MODEL,
+                    model=resolve_provider_model("deepseek"),
                     used_fallback=True,
                 )
             print(
@@ -755,12 +1249,20 @@ def call_llm(
     provider: str | None = None,
     timeout_seconds: float | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> str:
-    """Call the configured LLM provider with automatic 503/429 fallback to DeepSeek."""
+    """Call the configured or BYOK LLM provider with automatic 503/429 fallback."""
+    candidate_kwargs: dict[str, Any] = {}
+    if tenant_config is not None:
+        candidate_kwargs["tenant_config"] = tenant_config
+    if byok_config is not None:
+        candidate_kwargs["byok_config"] = byok_config
+    if model_override is not None:
+        candidate_kwargs["model_override"] = model_override
     extra_kwargs = (
-        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_config})
-        if tenant_config is not None
-        else {}
+        _filter_supported_kwargs(call_llm_with_meta, candidate_kwargs) if candidate_kwargs else {}
     )
     return call_with_optional_timeout(
         call_llm_with_meta,
@@ -920,6 +1422,9 @@ def generate_sql_with_meta(
     provider: str | None = None,
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> LLMResult:
     """Translate a natural-language operations question into BigQuery SQL with metadata."""
     resolved_game_id = tenant_config.game_id if tenant_config is not None else game_id
@@ -930,10 +1435,15 @@ def generate_sql_with_meta(
         game_id=resolved_game_id,
         tenant_config=tenant_config,
     )
+    candidate_kwargs: dict[str, Any] = {}
+    if tenant_config is not None:
+        candidate_kwargs["tenant_config"] = tenant_config
+    if byok_config is not None:
+        candidate_kwargs["byok_config"] = byok_config
+    if model_override is not None:
+        candidate_kwargs["model_override"] = model_override
     extra_kwargs = (
-        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_config})
-        if tenant_config is not None
-        else {}
+        _filter_supported_kwargs(call_llm_with_meta, candidate_kwargs) if candidate_kwargs else {}
     )
     return call_llm_with_meta(prompt, temperature=0.0, provider=provider, **extra_kwargs)
 
@@ -945,9 +1455,18 @@ def generate_sql(
     provider: str | None = None,
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> str:
     """Translate a natural-language operations question into BigQuery SQL."""
-    extra_kwargs = {"tenant_config": tenant_config} if tenant_config is not None else {}
+    extra_kwargs: dict[str, Any] = {}
+    if tenant_config is not None:
+        extra_kwargs["tenant_config"] = tenant_config
+    if byok_config is not None:
+        extra_kwargs["byok_config"] = byok_config
+    if model_override is not None:
+        extra_kwargs["model_override"] = model_override
     return generate_sql_with_meta(
         project_id,
         schema_yml,
@@ -1131,6 +1650,9 @@ def summarize_answer_with_meta(
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
     dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> LLMResult:
     """Summarize BigQuery results and provide operations recommendations with metadata."""
     tenant_cfg = (
@@ -1232,10 +1754,15 @@ Total Rows Returned: {len(rows)} (showing up to {MAX_PREVIEW_ROWS})
 Query Results (JSON):
 {rows_json}
 """.strip()
+    candidate_kwargs: dict[str, Any] = {}
+    if tenant_config is not None:
+        candidate_kwargs["tenant_config"] = tenant_cfg
+    if byok_config is not None:
+        candidate_kwargs["byok_config"] = byok_config
+    if model_override is not None:
+        candidate_kwargs["model_override"] = model_override
     extra_kwargs = (
-        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_cfg})
-        if tenant_config is not None
-        else {}
+        _filter_supported_kwargs(call_llm_with_meta, candidate_kwargs) if candidate_kwargs else {}
     )
     return call_llm_with_meta(
         prompt,
@@ -1253,6 +1780,9 @@ def summarize_answer(
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
     dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> str:
     """Summarize BigQuery results and provide operations recommendations."""
     extra_kwargs: dict[str, Any] = {}
@@ -1260,6 +1790,10 @@ def summarize_answer(
         extra_kwargs["tenant_config"] = tenant_config
     if dynamic_kb_docs is not None:
         extra_kwargs["dynamic_kb_docs"] = dynamic_kb_docs
+    if byok_config is not None:
+        extra_kwargs["byok_config"] = byok_config
+    if model_override is not None:
+        extra_kwargs["model_override"] = model_override
     return summarize_answer_with_meta(
         question,
         sql,
@@ -1276,6 +1810,9 @@ def answer_kb_only_with_meta(
     game_id: str | None = None,
     tenant_config: _tenant_config.TenantConfig | None = None,
     dynamic_kb_docs: Sequence[Mapping[str, str] | tuple[str, str]] | None = None,
+    *,
+    byok_config: LlmByokConfig | None = None,
+    model_override: str | None = None,
 ) -> LLMResult:
     """Answer using only tenant-isolated knowledge base context (zero BigQuery execution)."""
     tenant_cfg = (
@@ -1345,10 +1882,15 @@ Strict Rules:
 ### User Question
 {masked_question}
 """.strip()
+    candidate_kwargs: dict[str, Any] = {}
+    if tenant_config is not None:
+        candidate_kwargs["tenant_config"] = tenant_cfg
+    if byok_config is not None:
+        candidate_kwargs["byok_config"] = byok_config
+    if model_override is not None:
+        candidate_kwargs["model_override"] = model_override
     extra_kwargs = (
-        _filter_supported_kwargs(call_llm_with_meta, {"tenant_config": tenant_cfg})
-        if tenant_config is not None
-        else {}
+        _filter_supported_kwargs(call_llm_with_meta, candidate_kwargs) if candidate_kwargs else {}
     )
     return call_llm_with_meta(
         prompt,
@@ -1388,20 +1930,31 @@ def main() -> None:
     if not project_id:
         project_id = _require_env("GCP_PROJECT_ID")
     if provider == "gemini":
-        _require_env("GEMINI_API_KEY")
+        if not is_server_provider_configured("gemini"):
+            _require_env("GEMINI_API_KEY")
         primary_display = f"{provider} ({_get_gemini_model()})"
         fallback_allowed = _tenant_config.resolve_allow_external_llm_fallback(tenant_cfg)
         fallback_enabled = fallback_allowed and bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
         if not fallback_allowed:
             fallback_display = "Disabled (external LLM fallback disallowed)"
         elif fallback_enabled:
-            fallback_display = f"Enabled ({DEEPSEEK_MODEL} on 503/429)"
+            fallback_display = f"Enabled ({resolve_provider_model('deepseek')} on 503/429)"
         else:
             fallback_display = "Disabled (set DEEPSEEK_API_KEY to enable)"
     else:
-        _require_env("DEEPSEEK_API_KEY")
-        primary_display = f"{provider} ({DEEPSEEK_MODEL})"
-        fallback_display = "N/A (DeepSeek is primary)"
+        spec = LLM_PROVIDER_REGISTRY[provider]
+        _require_env(spec.api_key_env_vars[0])
+        if spec.requires_custom_base_url:
+            raw_url = _require_env(spec.base_url_env_var)
+            try:
+                validate_llm_base_url(raw_url, resolve_dns=True)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
+        if spec.requires_custom_model:
+            _require_env(spec.model_env_var)
+        primary_display = f"{provider} ({resolve_provider_model(provider)})"
+        fallback_display = f"N/A ({spec.display_name} is primary)"
 
     bq_location = os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip()
 
