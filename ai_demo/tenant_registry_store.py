@@ -56,13 +56,17 @@ DEFAULT_ALERT_THRESHOLDS: dict[str, float] = {
     "stage_fail_rate_warn": 0.50,
 }
 
+BQML_ANALYTICS_TABLES: tuple[str, ...] = (
+    "mart_ml_player_churn_scores",
+    "mart_ml_kpi_forecast",
+)
+
 CORE_ANALYTICS_TABLES: tuple[str, ...] = (
     "fct_daily_kpi_summary",
     "fct_game_events",
     "mart_ai_player_churn_context",
     "fct_jp_appstore_daily_ranking",
-    "mart_ml_player_churn_scores",
-    "mart_ml_kpi_forecast",
+    *BQML_ANALYTICS_TABLES,
 )
 
 ALLOWED_KB_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt"})
@@ -279,6 +283,7 @@ class DynamicTenantRecord:
     )
     appstore_watchlist_keywords: tuple[str, ...] = ()
     allow_external_llm_fallback: bool = True
+    enable_bqml: bool = True
     enabled: bool = True
     created_at_jst: str = ""
     updated_at_jst: str = ""
@@ -308,6 +313,10 @@ class DynamicTenantRecord:
             allow_fallback = self.allow_external_llm_fallback
         else:
             raise ValueError("allow_external_llm_fallback must be a boolean.")
+        if isinstance(self.enable_bqml, bool):
+            is_bqml_enabled = self.enable_bqml
+        else:
+            raise ValueError("enable_bqml must be a boolean.")
         if isinstance(self.enabled, bool):
             is_enabled = self.enabled
         else:
@@ -325,6 +334,7 @@ class DynamicTenantRecord:
         object.__setattr__(self, "alert_thresholds", validated_thresholds)
         object.__setattr__(self, "appstore_watchlist_keywords", validated_keywords)
         object.__setattr__(self, "allow_external_llm_fallback", allow_fallback)
+        object.__setattr__(self, "enable_bqml", is_bqml_enabled)
         object.__setattr__(self, "enabled", is_enabled)
         object.__setattr__(self, "created_at_jst", str(self.created_at_jst or "").strip())
         object.__setattr__(self, "updated_at_jst", str(self.updated_at_jst or "").strip())
@@ -344,6 +354,7 @@ class DynamicTenantRecord:
             "alert_thresholds": dict(self.alert_thresholds),
             "appstore_watchlist_keywords": list(self.appstore_watchlist_keywords),
             "allow_external_llm_fallback": bool(self.allow_external_llm_fallback),
+            "enable_bqml": bool(self.enable_bqml),
             "enabled": bool(self.enabled),
             "created_at_jst": self.created_at_jst,
             "updated_at_jst": self.updated_at_jst,
@@ -356,6 +367,16 @@ class DynamicTenantRecord:
         """Construct and validate a DynamicTenantRecord from a parsed JSON mapping."""
         if not isinstance(data, Mapping):
             raise ValueError(f"Tenant record must be a mapping, got {type(data).__name__}.")
+        raw_enable_bqml = data.get("enable_bqml", True)
+        if raw_enable_bqml is None:
+            parsed_enable_bqml = True
+        elif isinstance(raw_enable_bqml, bool):
+            parsed_enable_bqml = raw_enable_bqml
+        else:
+            raise ValueError(
+                "Invalid enable_bqml value: expected boolean, "
+                f"got {type(raw_enable_bqml).__name__}."
+            )
         return cls(
             game_id=str(data.get("game_id") or ""),
             display_name=str(data.get("display_name") or ""),
@@ -373,6 +394,7 @@ class DynamicTenantRecord:
                 field_name="appstore_watchlist_keywords",
             ),
             allow_external_llm_fallback=bool(data.get("allow_external_llm_fallback", True)),
+            enable_bqml=parsed_enable_bqml,
             enabled=bool(data.get("enabled", True)),
             created_at_jst=str(data.get("created_at_jst") or ""),
             updated_at_jst=str(data.get("updated_at_jst") or ""),
@@ -458,17 +480,19 @@ def _build_bq_diagnostic(
     bq_location: str,
     present_tables: set[str],
     message: str,
+    expected_tables: Sequence[str] = CORE_ANALYTICS_TABLES,
 ) -> dict[str, Any]:
+    target_tables = tuple(expected_tables)
     table_rows = [
         {
             "table_id": tbl,
             "ready": tbl in present_tables,
             "status": "ready" if tbl in present_tables else "missing",
         }
-        for tbl in CORE_ANALYTICS_TABLES
+        for tbl in target_tables
     ]
-    missing_tables = [tbl for tbl in CORE_ANALYTICS_TABLES if tbl not in present_tables]
-    ready_count = len(CORE_ANALYTICS_TABLES) - len(missing_tables)
+    missing_tables = [tbl for tbl in target_tables if tbl not in present_tables]
+    ready_count = len(target_tables) - len(missing_tables)
     return {
         "ok": status == "ready",
         "status": status,
@@ -476,7 +500,7 @@ def _build_bq_diagnostic(
         "bq_location": bq_location,
         "dataset": "analytics_marts",
         "ready_count": ready_count,
-        "total_count": len(CORE_ANALYTICS_TABLES),
+        "total_count": len(target_tables),
         "tables": table_rows,
         "missing_tables": missing_tables,
         "message": message,
@@ -487,6 +511,8 @@ def _diagnose_bq_exception(
     exc: Exception,
     project_id: str,
     bq_location: str,
+    *,
+    expected_tables: Sequence[str] = CORE_ANALYTICS_TABLES,
 ) -> dict[str, Any]:
     if _is_auth_error(exc):
         return _build_bq_diagnostic(
@@ -498,6 +524,7 @@ def _diagnose_bq_exception(
                 "Google Cloud 認証情報（ADC）が利用できません。"
                 "環境変数またはサービスアカウント認証を確認してください。"
             ),
+            expected_tables=expected_tables,
         )
     if _is_permission_denied(exc):
         return _build_bq_diagnostic(
@@ -509,6 +536,7 @@ def _diagnose_bq_exception(
                 "BigQuery への読み取り権限がありません（403 Forbidden）。"
                 "対象プロジェクトで BigQuery Data Viewer / Metadata Viewer 権限を付与してください。"
             ),
+            expected_tables=expected_tables,
         )
     if _is_not_found(exc):
         return _build_bq_diagnostic(
@@ -521,6 +549,7 @@ def _diagnose_bq_exception(
                 "見つかりません（404 Not Found）。"
                 "Project ID とデータセット作成状況を確認してください。"
             ),
+            expected_tables=expected_tables,
         )
     masked_err, _ = mask_pii_data(str(exc))
     return _build_bq_diagnostic(
@@ -529,6 +558,7 @@ def _diagnose_bq_exception(
         bq_location=bq_location,
         present_tables=set(),
         message=f"BigQuery 接続テストに失敗しました：{masked_err}",
+        expected_tables=expected_tables,
     )
 
 
@@ -536,8 +566,15 @@ def test_bigquery_connection(
     project_id: str,
     bq_location: str = "asia-northeast1",
     bq_client: Any | None = None,
+    *,
+    enable_bqml: bool = True,
 ) -> dict[str, Any]:
-    """Perform a zero-byte metadata check on the 6 core analytics_marts tables."""
+    """Perform a zero-byte metadata check on analytics_marts core tables."""
+    expected_tables: tuple[str, ...] = (
+        CORE_ANALYTICS_TABLES
+        if enable_bqml
+        else tuple(tbl for tbl in CORE_ANALYTICS_TABLES if tbl not in BQML_ANALYTICS_TABLES)
+    )
     try:
         clean_project = validate_gcp_project_id(project_id, allow_empty=False)
     except ValueError:
@@ -550,6 +587,7 @@ def test_bigquery_connection(
                 "GCP Project ID の形式が正しくありません"
                 "（6〜30文字の小文字英数字・ハイフンのみ使用可能）。"
             ),
+            expected_tables=expected_tables,
         )
 
     try:
@@ -561,6 +599,7 @@ def test_bigquery_connection(
             bq_location=str(bq_location or "").strip(),
             present_tables=set(),
             message="BigQuery ロケーションの指定が不正です。",
+            expected_tables=expected_tables,
         )
 
     client = bq_client
@@ -568,7 +607,12 @@ def test_bigquery_connection(
         try:
             client = bigquery.Client(project=clean_project, location=clean_location)
         except Exception as exc:
-            return _diagnose_bq_exception(exc, clean_project, clean_location)
+            return _diagnose_bq_exception(
+                exc,
+                clean_project,
+                clean_location,
+                expected_tables=expected_tables,
+            )
 
     dataset_ref = f"{clean_project}.analytics_marts"
     present_tables: set[str] = set()
@@ -590,7 +634,12 @@ def test_bigquery_connection(
             if _is_permission_denied(exc) and callable(getattr(client, "get_table", None)):
                 use_get_table_fallback = True
             else:
-                return _diagnose_bq_exception(exc, clean_project, clean_location)
+                return _diagnose_bq_exception(
+                    exc,
+                    clean_project,
+                    clean_location,
+                    expected_tables=expected_tables,
+                )
     else:
         use_get_table_fallback = True
 
@@ -603,24 +652,40 @@ def test_bigquery_connection(
                 bq_location=clean_location,
                 present_tables=set(),
                 message="BigQuery クライアントがメタデータ参照に対応していません。",
+                expected_tables=expected_tables,
             )
-        for tbl_name in CORE_ANALYTICS_TABLES:
+        for tbl_name in expected_tables:
             table_ref = f"{dataset_ref}.{tbl_name}"
             try:
                 get_table_fn(table_ref)
                 present_tables.add(tbl_name)
             except Exception as exc:
                 if _is_auth_error(exc) or _is_permission_denied(exc):
-                    return _diagnose_bq_exception(exc, clean_project, clean_location)
+                    return _diagnose_bq_exception(
+                        exc,
+                        clean_project,
+                        clean_location,
+                        expected_tables=expected_tables,
+                    )
                 if _is_not_found(exc):
                     msg_upper = str(exc).upper()
                     if "NOT FOUND: PROJECT" in msg_upper or "NOT FOUND: DATASET" in msg_upper:
-                        return _diagnose_bq_exception(exc, clean_project, clean_location)
+                        return _diagnose_bq_exception(
+                            exc,
+                            clean_project,
+                            clean_location,
+                            expected_tables=expected_tables,
+                        )
                     continue
-                return _diagnose_bq_exception(exc, clean_project, clean_location)
+                return _diagnose_bq_exception(
+                    exc,
+                    clean_project,
+                    clean_location,
+                    expected_tables=expected_tables,
+                )
 
-    ready_count = sum(1 for tbl in CORE_ANALYTICS_TABLES if tbl in present_tables)
-    total_count = len(CORE_ANALYTICS_TABLES)
+    ready_count = sum(1 for tbl in expected_tables if tbl in present_tables)
+    total_count = len(expected_tables)
     if ready_count == total_count:
         return _build_bq_diagnostic(
             status="ready",
@@ -631,6 +696,7 @@ def test_bigquery_connection(
                 f"接続成功：`{dataset_ref}` のコアテーブル {ready_count}/{total_count} 件が"
                 "利用可能です。"
             ),
+            expected_tables=expected_tables,
         )
     return _build_bq_diagnostic(
         status="partial",
@@ -641,6 +707,7 @@ def test_bigquery_connection(
             f"`{dataset_ref}` への接続を確認しましたが、一部テーブルが未作成です"
             f"（{ready_count}/{total_count} 件利用可能）。"
         ),
+        expected_tables=expected_tables,
     )
 
 
@@ -929,6 +996,7 @@ class TenantRegistryStore:
         alert_thresholds: Mapping[str, int | float] | None = None,
         appstore_watchlist_keywords: Sequence[str] | str = (),
         allow_external_llm_fallback: bool = True,
+        enable_bqml: bool = True,
         enabled: bool = True,
         owner_id: str | None = None,
         member_ids: Sequence[str] | str | None = None,
@@ -966,6 +1034,7 @@ class TenantRegistryStore:
                     field_name="appstore_watchlist_keywords",
                 ),
                 allow_external_llm_fallback=allow_external_llm_fallback,
+                enable_bqml=enable_bqml,
                 enabled=enabled,
                 owner_id=owner_id or "",
                 member_ids=_normalize_member_ids(member_ids),
@@ -1045,6 +1114,7 @@ class TenantRegistryStore:
                 alert_thresholds=candidate.alert_thresholds,
                 appstore_watchlist_keywords=candidate.appstore_watchlist_keywords,
                 allow_external_llm_fallback=candidate.allow_external_llm_fallback,
+                enable_bqml=candidate.enable_bqml,
                 enabled=candidate.enabled,
                 created_at_jst=created_at,
                 updated_at_jst=now_iso,
@@ -1321,6 +1391,7 @@ class TenantRegistryStore:
 
 __all__ = [
     "ALLOWED_KB_EXTENSIONS",
+    "BQML_ANALYTICS_TABLES",
     "CORE_ANALYTICS_TABLES",
     "DEFAULT_ALERT_THRESHOLDS",
     "DYNAMIC_GAME_ID_RE",

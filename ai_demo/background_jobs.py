@@ -42,6 +42,14 @@ class DuplicateSessionJobError(RuntimeError):
         self.active_job_id = active_job_id
 
 
+class DuplicateBqmlJobError(RuntimeError):
+    """Raised when attempting to start a second concurrent BQML training job for one tenant."""
+
+    def __init__(self, message: str, *, active_job_id: str = "") -> None:
+        super().__init__(message)
+        self.active_job_id = active_job_id
+
+
 def is_background_copilot_enabled() -> bool:
     """Return True when ENABLE_BACKGROUND_COPILOT is enabled (defaults to True)."""
     raw = os.environ.get(ENABLE_BACKGROUND_COPILOT_ENV, "").strip().lower()
@@ -160,6 +168,63 @@ class _MutableJobRecord:
         )
 
 
+@dataclass(frozen=True)
+class BqmlTrainingJob:
+    """Immutable snapshot of a background BigQuery ML training and scoring job."""
+
+    job_id: str
+    actor_id: str
+    game_id: str
+    project_id: str
+    location: str
+    status: JobStatus
+    started_at: float
+    finished_at: float | None = None
+    progress_steps: tuple[str, ...] = ()
+    result_summary: dict[str, Any] | None = None
+    error_message: str = ""
+    grant_command: str = ""
+    acknowledged: bool = False
+
+
+@dataclass
+class _MutableBqmlJobRecord:
+    """Internal mutable BQML training record guarded by CopilotJobManager._lock."""
+
+    job_id: str
+    actor_id: str
+    game_id: str
+    project_id: str
+    location: str
+    status: JobStatus
+    started_at: float
+    finished_at: float | None = None
+    progress_steps: list[str] = field(default_factory=list)
+    result_summary: dict[str, Any] | None = None
+    error_message: str = ""
+    grant_command: str = ""
+    acknowledged: bool = False
+    done_event: threading.Event = field(default_factory=threading.Event)
+
+    def to_snapshot(self) -> BqmlTrainingJob:
+        """Return a deep-copied immutable BqmlTrainingJob snapshot."""
+        return BqmlTrainingJob(
+            job_id=self.job_id,
+            actor_id=self.actor_id,
+            game_id=self.game_id,
+            project_id=self.project_id,
+            location=self.location,
+            status=self.status,
+            started_at=self.started_at,
+            finished_at=self.finished_at,
+            progress_steps=tuple(self.progress_steps),
+            result_summary=copy.deepcopy(self.result_summary),
+            error_message=self.error_message,
+            grant_command=self.grant_command,
+            acknowledged=self.acknowledged,
+        )
+
+
 class CopilotJobManager:
     """Process-level, bounded, thread-safe background job manager with strict actor isolation."""
 
@@ -189,6 +254,8 @@ class CopilotJobManager:
         )
         self._jobs: dict[str, _MutableJobRecord] = {}
         self._futures: dict[str, Future[Any]] = {}
+        self._bqml_jobs: dict[str, _MutableBqmlJobRecord] = {}
+        self._bqml_futures: dict[str, Future[Any]] = {}
         self._shutdown = False
 
     def _prune_expired_locked(self, now: float) -> None:
@@ -203,23 +270,50 @@ class CopilotJobManager:
             self._jobs.pop(jid, None)
             self._futures.pop(jid, None)
 
+        expired_bqml_ids = [
+            jid
+            for jid, rec in self._bqml_jobs.items()
+            if rec.status != "running"
+            and rec.finished_at is not None
+            and (now - rec.finished_at) >= self._job_ttl_seconds
+        ]
+        for jid in expired_bqml_ids:
+            self._bqml_jobs.pop(jid, None)
+            self._bqml_futures.pop(jid, None)
+
     def _evict_capacity_locked(self, now: float) -> None:
         self._prune_expired_locked(now)
-        while len(self._jobs) >= self._max_jobs:
-            finished_records = [rec for rec in self._jobs.values() if rec.status != "running"]
-            if not finished_records:
+        while len(self._jobs) + len(self._bqml_jobs) >= self._max_jobs:
+            finished_candidates: list[tuple[str, float, float, str]] = [
+                (
+                    "copilot",
+                    rec.finished_at if rec.finished_at is not None else rec.started_at,
+                    rec.started_at,
+                    rec.job_id,
+                )
+                for rec in self._jobs.values()
+                if rec.status != "running"
+            ] + [
+                (
+                    "bqml",
+                    rec.finished_at if rec.finished_at is not None else rec.started_at,
+                    rec.started_at,
+                    rec.job_id,
+                )
+                for rec in self._bqml_jobs.values()
+                if rec.status != "running"
+            ]
+            if not finished_candidates:
                 raise RuntimeError(
                     "バックグラウンド分析キューが上限に達しています。実行中の完了をお待ちください。"
                 )
-            oldest = min(
-                finished_records,
-                key=lambda r: (
-                    r.finished_at if r.finished_at is not None else r.started_at,
-                    r.started_at,
-                ),
-            )
-            self._jobs.pop(oldest.job_id, None)
-            self._futures.pop(oldest.job_id, None)
+            kind, _, _, oldest_id = min(finished_candidates, key=lambda item: (item[1], item[2]))
+            if kind == "copilot":
+                self._jobs.pop(oldest_id, None)
+                self._futures.pop(oldest_id, None)
+            else:
+                self._bqml_jobs.pop(oldest_id, None)
+                self._bqml_futures.pop(oldest_id, None)
 
     def _append_progress(self, job_id: str, step_text: str) -> None:
         masked_step = _mask_and_truncate(
@@ -503,6 +597,267 @@ class CopilotJobManager:
         event.wait(timeout=timeout)
         return self.get_job(clean_job, actor_id=clean_actor)
 
+    def _append_bqml_progress(self, job_id: str, step_text: str) -> None:
+        masked_step = _mask_and_truncate(
+            step_text,
+            max_chars=240,
+            collapse_whitespace=True,
+        )
+        if not masked_step:
+            return
+        with self._lock:
+            rec = self._bqml_jobs.get(job_id)
+            if rec is None or rec.status != "running":
+                return
+            if rec.progress_steps and rec.progress_steps[-1] == masked_step:
+                return
+            rec.progress_steps.append(masked_step)
+            if len(rec.progress_steps) > DEFAULT_MAX_PROGRESS_STEPS:
+                del rec.progress_steps[: len(rec.progress_steps) - DEFAULT_MAX_PROGRESS_STEPS]
+
+    def submit_bqml_job(
+        self,
+        *,
+        actor_id: str,
+        game_id: str,
+        project_id: str,
+        location: str = "asia-northeast1",
+        worker_fn: Callable[..., dict[str, Any] | None],
+        error_classifier: Callable[[BaseException], tuple[str, str]] | None = None,
+    ) -> BqmlTrainingJob:
+        """Submit one background BQML training job per (actor_id, game_id)."""
+        clean_actor = _require_non_empty_id(actor_id, "actor_id")
+        clean_game = _require_non_empty_id(game_id, "game_id")
+        clean_project = _require_non_empty_id(project_id, "project_id")
+        clean_location = str(location or "asia-northeast1").strip() or "asia-northeast1"
+        if not callable(worker_fn):
+            raise TypeError("worker_fn must be callable.")
+
+        accepts_progress = _accepts_progress_callback(worker_fn)
+        now = self._clock()
+        job_id = f"bqml_{uuid.uuid4().hex[:12]}"
+        record = _MutableBqmlJobRecord(
+            job_id=job_id,
+            actor_id=clean_actor,
+            game_id=clean_game,
+            project_id=clean_project,
+            location=clean_location,
+            status="running",
+            started_at=now,
+        )
+
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("CopilotJobManager has been shut down.")
+            self._prune_expired_locked(now)
+            for existing in self._bqml_jobs.values():
+                if (
+                    existing.actor_id == clean_actor
+                    and existing.game_id == clean_game
+                    and existing.status == "running"
+                ):
+                    raise DuplicateBqmlJobError(
+                        "このテナントでは BigQuery ML の学習がすでに実行中です。"
+                        "完了までお待ちください。",
+                        active_job_id=existing.job_id,
+                    )
+            self._evict_capacity_locked(now)
+            self._bqml_jobs[job_id] = record
+            initial_snapshot = record.to_snapshot()
+
+        def _on_progress(step_text: str) -> None:
+            self._append_bqml_progress(job_id, step_text)
+
+        def _execute_bqml() -> None:
+            result_summary: dict[str, Any] | None = None
+            error_msg = ""
+            grant_cmd = ""
+            final_status: JobStatus = "failed"
+            try:
+                raw_result = worker_fn(_on_progress) if accepts_progress else worker_fn()
+                if not isinstance(raw_result, dict):
+                    error_msg = "BigQuery ML 学習の完了結果を取得できませんでした。"
+                else:
+                    result_summary = copy.deepcopy(raw_result)
+                    final_status = "completed"
+            except Exception as exc:
+                if callable(error_classifier):
+                    try:
+                        classified_msg, classified_cmd = error_classifier(exc)
+                    except Exception:
+                        classified_msg, classified_cmd = str(exc) or type(exc).__name__, ""
+                else:
+                    classified_msg, classified_cmd = str(exc) or type(exc).__name__, ""
+                error_msg = _mask_and_truncate(
+                    classified_msg or type(exc).__name__,
+                    max_chars=DEFAULT_MAX_ERROR_CHARS,
+                    collapse_whitespace=False,
+                )
+                if not error_msg:
+                    error_msg = type(exc).__name__
+                grant_cmd = str(classified_cmd or "").replace("\r", " ").replace("\n", " ").strip()
+                result_summary = None
+                final_status = "failed"
+            finally:
+                finished_at = self._clock()
+                with self._lock:
+                    rec = self._bqml_jobs.get(job_id)
+                    if rec is not None:
+                        rec.status = final_status
+                        rec.finished_at = finished_at
+                        rec.result_summary = result_summary
+                        rec.error_message = error_msg
+                        rec.grant_command = grant_cmd
+                        rec.done_event.set()
+                    else:
+                        record.done_event.set()
+                    self._bqml_futures.pop(job_id, None)
+
+        try:
+            future = self._executor.submit(_execute_bqml)
+        except Exception as exc:
+            finished_at = self._clock()
+            masked_err = _mask_and_truncate(
+                str(exc) or type(exc).__name__,
+                max_chars=DEFAULT_MAX_ERROR_CHARS,
+                collapse_whitespace=False,
+            )
+            with self._lock:
+                rec = self._bqml_jobs.get(job_id)
+                if rec is not None:
+                    rec.status = "failed"
+                    rec.finished_at = finished_at
+                    rec.error_message = masked_err
+                    rec.done_event.set()
+            raise
+
+        with self._lock:
+            if job_id in self._bqml_jobs and self._bqml_jobs[job_id].status == "running":
+                self._bqml_futures[job_id] = future
+
+        return initial_snapshot
+
+    def get_bqml_job(
+        self,
+        job_id: str,
+        *,
+        actor_id: str,
+        game_id: str | None = None,
+    ) -> BqmlTrainingJob | None:
+        """Return BQML job snapshot iff owned by actor_id (and optional game_id)."""
+        clean_job = str(job_id or "").strip()
+        clean_actor = str(actor_id or "").strip()
+        if not clean_job or not clean_actor:
+            return None
+        clean_game = str(game_id).strip() if game_id is not None else None
+        if game_id is not None and not clean_game:
+            return None
+        now = self._clock()
+        with self._lock:
+            self._prune_expired_locked(now)
+            rec = self._bqml_jobs.get(clean_job)
+            if rec is None or rec.actor_id != clean_actor:
+                return None
+            if clean_game is not None and rec.game_id != clean_game:
+                return None
+            return rec.to_snapshot()
+
+    def get_active_bqml_job(
+        self,
+        *,
+        actor_id: str,
+        game_id: str,
+    ) -> BqmlTrainingJob | None:
+        """Return the currently running BQML training job for (actor_id, game_id), or None."""
+        clean_actor = str(actor_id or "").strip()
+        clean_game = str(game_id or "").strip()
+        if not clean_actor or not clean_game:
+            return None
+        now = self._clock()
+        with self._lock:
+            self._prune_expired_locked(now)
+            for rec in self._bqml_jobs.values():
+                if (
+                    rec.actor_id == clean_actor
+                    and rec.game_id == clean_game
+                    and rec.status == "running"
+                ):
+                    return rec.to_snapshot()
+            return None
+
+    def list_bqml_jobs(
+        self,
+        *,
+        actor_id: str,
+        game_id: str | None = None,
+        include_acknowledged: bool = True,
+    ) -> list[BqmlTrainingJob]:
+        """List non-expired BQML training jobs owned by actor_id (newest first)."""
+        clean_actor = str(actor_id or "").strip()
+        if not clean_actor:
+            return []
+        clean_game = str(game_id).strip() if game_id is not None else None
+        if game_id is not None and not clean_game:
+            return []
+        now = self._clock()
+        with self._lock:
+            self._prune_expired_locked(now)
+            matches = [
+                rec.to_snapshot()
+                for rec in self._bqml_jobs.values()
+                if rec.actor_id == clean_actor
+                and (clean_game is None or rec.game_id == clean_game)
+                and (include_acknowledged or not rec.acknowledged)
+            ]
+        matches.sort(key=lambda job: job.started_at, reverse=True)
+        return matches
+
+    def acknowledge_bqml_job(
+        self,
+        job_id: str,
+        *,
+        actor_id: str,
+        game_id: str | None = None,
+    ) -> BqmlTrainingJob | None:
+        """Mark a finished BQML job as acknowledged iff owned by actor_id (and game_id)."""
+        clean_job = str(job_id or "").strip()
+        clean_actor = str(actor_id or "").strip()
+        if not clean_job or not clean_actor:
+            return None
+        clean_game = str(game_id).strip() if game_id is not None else None
+        if game_id is not None and not clean_game:
+            return None
+        now = self._clock()
+        with self._lock:
+            self._prune_expired_locked(now)
+            rec = self._bqml_jobs.get(clean_job)
+            if rec is None or rec.actor_id != clean_actor or rec.status == "running":
+                return None
+            if clean_game is not None and rec.game_id != clean_game:
+                return None
+            rec.acknowledged = True
+            return rec.to_snapshot()
+
+    def wait_for_bqml_job(
+        self,
+        job_id: str,
+        *,
+        actor_id: str,
+        timeout: float | None = None,
+    ) -> BqmlTrainingJob | None:
+        """Wait for a BQML job belonging to actor_id to finish and return its snapshot."""
+        clean_job = str(job_id or "").strip()
+        clean_actor = str(actor_id or "").strip()
+        if not clean_job or not clean_actor:
+            return None
+        with self._lock:
+            rec = self._bqml_jobs.get(clean_job)
+            if rec is None or rec.actor_id != clean_actor:
+                return None
+            event = rec.done_event
+        event.wait(timeout=timeout)
+        return self.get_bqml_job(clean_job, actor_id=clean_actor)
+
     def shutdown(self, *, wait: bool = True, cancel_futures: bool = False) -> None:
         """Shut down the underlying ThreadPoolExecutor cleanly."""
         with self._lock:
@@ -553,8 +908,10 @@ __all__ = [
     "DEFAULT_MAX_JOBS",
     "DEFAULT_MAX_WORKERS",
     "ENABLE_BACKGROUND_COPILOT_ENV",
+    "BqmlTrainingJob",
     "CopilotJob",
     "CopilotJobManager",
+    "DuplicateBqmlJobError",
     "DuplicateSessionJobError",
     "JobStatus",
     "get_copilot_job_manager",

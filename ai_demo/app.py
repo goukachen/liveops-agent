@@ -40,10 +40,12 @@ from react_liveops_agent import (  # noqa: E402
 from security_guardrails import mask_pii_data  # noqa: E402
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
+    BQML_DISABLED_ERROR_MESSAGE,
     DEEPSEEK_MODEL,
     DEFAULT_BQ_LOCATION,
     MAX_BYTES_BILLED,
     SUPPORTED_LLM_PROVIDERS,
+    SqlValidationError,
     _get_gemini_model,
     _get_llm_provider,
     answer_kb_only_with_meta,
@@ -416,7 +418,11 @@ def _resolve_effective_tool_backend(
         if startup_game_id is not None
         else os.environ.get("GAME_ID", _tenant_config.DEFAULT_GAME_ID)
     ).strip().lower() or _tenant_config.DEFAULT_GAME_ID
-    if tenant_cfg.is_dynamic or tenant_cfg.game_id != base_game_id:
+    if (
+        tenant_cfg.is_dynamic
+        or tenant_cfg.game_id != base_game_id
+        or not bool(getattr(tenant_cfg, "enable_bqml", True))
+    ):
         return "local", True
 
     base_project_id = (
@@ -1180,12 +1186,15 @@ def _build_copilot_quick_prompts(
             ),
         }
     presets = _build_tenant_preset_questions(tenant_cfg)
-    return {
+    prompts = {
         ":material/person_alert: 高リスク離脱・未解決CS": presets[0][1],
         ":material/insights: 日別 KPI・ARPPU": presets[1][1],
         ":material/timeline: 7日間 KPI 予測・異常": presets[3][1],
         ":material/flag: 重点ステージ失敗率": presets[5][1],
     }
+    if not bool(getattr(tenant_cfg, "enable_bqml", True)):
+        prompts.pop(":material/timeline: 7日間 KPI 予測・異常", None)
+    return prompts
 
 
 def _render_sidebar(
@@ -1884,8 +1893,42 @@ def _run_fast_turn_worker(
         )
         raise _FastTurnError(f"SQL 生成エラー：{exc}") from exc
 
+    allow_bqml = (
+        bool(getattr(tenant_config, "enable_bqml", True)) if tenant_config is not None else True
+    )
     try:
-        safe_sql = validate_read_only_sql(sql_result.text, project_id)
+        safe_sql = _call_with_supported_kwargs(
+            validate_read_only_sql,
+            optional_kwargs={"allow_bqml": allow_bqml} if not allow_bqml else {},
+            sql=sql_result.text,
+            project_id=project_id,
+        )
+    except SqlValidationError as exc:
+        if not allow_bqml and "mart_ml_" in str(exc):
+            _record_fast_telemetry(
+                model_used=f"{sql_result.provider}/{sql_result.model}",
+                fallback_triggered=bool(sql_result.used_fallback),
+                tool_calls_count=0,
+                bytes_billed_total=0,
+                security_violations=0,
+                llm_steps=1,
+                failure_category="bqml_disabled",
+            )
+            raise _FastTurnError(BQML_DISABLED_ERROR_MESSAGE) from exc
+        _record_fast_telemetry(
+            model_used=f"{sql_result.provider}/{sql_result.model}",
+            fallback_triggered=bool(sql_result.used_fallback),
+            tool_calls_count=0,
+            bytes_billed_total=0,
+            security_violations=1,
+            llm_steps=1,
+            failure_category="security_violation",
+        )
+        raw_preview = extract_sql(sql_result.text)
+        raise _FastTurnError(
+            f"読み取り専用ガードレールによりブロックされました：{exc}",
+            blocked_sql=raw_preview,
+        ) from exc
     except ValueError as exc:
         _record_fast_telemetry(
             model_used=f"{sql_result.provider}/{sql_result.model}",
@@ -4000,6 +4043,12 @@ def main() -> None:
             on_drilldown=_queue_copilot_drilldown,
             allow_host_project_fallback=allow_host_fallback,
             kb_only=is_kb_only,
+            actor_id=actor_id,
+            enable_bqml=bool(getattr(tenant_cfg, "enable_bqml", True)),
+            is_admin=bool(principal.is_admin)
+            if (enforce_ownership and principal is not None)
+            else True,
+            enforce_ownership=enforce_ownership,
         )
     elif selected_view == VIEW_COPILOT:
         _render_copilot_view(

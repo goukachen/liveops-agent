@@ -36,6 +36,14 @@ except ImportError:
     import tenant_config as _tenant_config  # noqa: E402
 
 ALLOWED_DATASET = "analytics_marts"
+BQML_DISABLED_ERROR_MESSAGE = (
+    "このテナントでは BigQuery ML 予測機能（mart_ml_*）が無効化されています。"
+    "BYOC 設定で有効にしてから再度お試しください。"
+)
+BQML_TABLE_NAMES: tuple[str, ...] = (
+    "mart_ml_player_churn_scores",
+    "mart_ml_kpi_forecast",
+)
 MAX_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cost circuit breaker
 MAX_PREVIEW_ROWS = 50
 LLM_TIMEOUT_SECONDS = 20.0
@@ -403,7 +411,12 @@ def _mask_function_from_clauses(sanitized: str) -> str:
     return "".join(result)
 
 
-def validate_read_only_sql(sql: str, project_id: str) -> str:
+def validate_read_only_sql(
+    sql: str,
+    project_id: str,
+    *,
+    allow_bqml: bool = True,
+) -> str:
     """Validate that SQL is single-statement, read-only, non-SELECT*, and marts-scoped."""
     cleaned = extract_sql(sql).strip()
     if cleaned.endswith(";"):
@@ -454,6 +467,8 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
                 )
             if not _VALID_IDENT_RE.match(table):
                 raise SqlValidationError(f"Invalid table identifier: '{table}'.")
+            if not allow_bqml and table.lower().startswith("mart_ml_"):
+                raise SqlValidationError(BQML_DISABLED_ERROR_MESSAGE)
             real_table_count += 1
         elif len(parts) == 2:
             dataset, table = parts
@@ -463,6 +478,8 @@ def validate_read_only_sql(sql: str, project_id: str) -> str:
                 )
             if not _VALID_IDENT_RE.match(table):
                 raise SqlValidationError(f"Invalid table identifier: '{table}'.")
+            if not allow_bqml and table.lower().startswith("mart_ml_"):
+                raise SqlValidationError(BQML_DISABLED_ERROR_MESSAGE)
             real_table_count += 1
         else:
             raise SqlValidationError(
@@ -768,18 +785,24 @@ def format_tenant_context_for_prompt(tenant_cfg: _tenant_config.TenantConfig) ->
         if tenant_cfg.appstore_watchlist_keywords
         else "None"
     )
-    return "\n".join(
-        [
-            "### Active Game Tenant Context",
-            f"- **Game Title (`display_name`)**: "
-            f"{tenant_cfg.display_name} (`game_id={tenant_cfg.game_id}`)",
-            f"- **Base Currency (`base_currency`)**: {tenant_cfg.base_currency}",
-            f"- **Timezone (`timezone`)**: {tenant_cfg.timezone}",
-            f"- **Focus Stages (`focus_stages`)**: {focus_stages}",
-            f"- **Alert Thresholds (`alert_thresholds`)**: `{thresholds}`",
-            f"- **App Store Watchlist Keywords**: {keywords}",
-        ]
-    )
+    lines = [
+        "### Active Game Tenant Context",
+        f"- **Game Title (`display_name`)**: "
+        f"{tenant_cfg.display_name} (`game_id={tenant_cfg.game_id}`)",
+        f"- **Base Currency (`base_currency`)**: {tenant_cfg.base_currency}",
+        f"- **Timezone (`timezone`)**: {tenant_cfg.timezone}",
+        f"- **Focus Stages (`focus_stages`)**: {focus_stages}",
+        f"- **Alert Thresholds (`alert_thresholds`)**: `{thresholds}`",
+        f"- **App Store Watchlist Keywords**: {keywords}",
+    ]
+    if not bool(getattr(tenant_cfg, "enable_bqml", True)):
+        lines.append(
+            "- **BigQuery ML Predictions (`enable_bqml`)**: Disabled — "
+            "BQML 予測テーブル（`mart_ml_*`）は無効です。"
+            "`mart_ml_player_churn_scores` および `mart_ml_kpi_forecast` を"
+            "クエリしないでください。"
+        )
+    return "\n".join(lines)
 
 
 def _format_dynamic_knowledge_base(
@@ -818,6 +841,37 @@ def build_text_to_sql_prompt(
     )
     tenant_context = format_tenant_context_for_prompt(tenant_cfg)
     semantic_metrics_md = _semantic_layer.format_semantic_metrics_for_prompt()
+    bqml_enabled = bool(getattr(tenant_cfg, "enable_bqml", True))
+    if bqml_enabled:
+        allowed_tables_block = "\n".join(
+            [
+                f"   - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.fct_game_events`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.dim_games`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.dim_fx_rates`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.mart_ml_player_churn_scores`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.mart_ml_kpi_forecast`",
+            ]
+        )
+        bqml_rule_line = ""
+    else:
+        allowed_tables_block = "\n".join(
+            [
+                f"   - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.fct_game_events`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.dim_games`",
+                f"   - `{project_id}.{ALLOWED_DATASET}.dim_fx_rates`",
+            ]
+        )
+        bqml_rule_line = (
+            "\n10. BigQuery ML predictions (`enable_bqml=false`) are DISABLED for this tenant. "
+            "NEVER query `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`, or any "
+            "`mart_ml_*` table."
+        )
 
     return f"""You are a senior BigQuery analytics engineer for the mobile game
 {tenant_cfg.display_name}.
@@ -830,14 +884,7 @@ Convert the user's operations question into a single read-only BigQuery Standard
    or comments.
 2. The query MUST start with `SELECT` or `WITH` and be strictly read-only.
 3. ONLY query tables inside `{project_id}.{ALLOWED_DATASET}` using fully-qualified backticked names:
-   - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`
-   - `{project_id}.{ALLOWED_DATASET}.fct_game_events`
-   - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`
-   - `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`
-   - `{project_id}.{ALLOWED_DATASET}.dim_games`
-   - `{project_id}.{ALLOWED_DATASET}.dim_fx_rates`
-   - `{project_id}.{ALLOWED_DATASET}.mart_ml_player_churn_scores`
-   - `{project_id}.{ALLOWED_DATASET}.mart_ml_kpi_forecast`
+{allowed_tables_block}
 4. NEVER use `SELECT *` or `table.*`. Always list explicit column names (`COUNT(*)` is allowed).
 5. Respect the tenant timezone (`{tenant_cfg.timezone}`), base currency
    (`{tenant_cfg.base_currency}`, converted via `dim_fx_rates`), and business definitions in
@@ -852,7 +899,7 @@ Convert the user's operations question into a single read-only BigQuery Standard
    `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`. Always anchor to the actual latest date present
    in the table (e.g., `ORDER BY metric_date_jst DESC LIMIT N` or filtering relative to
    `MAX(metric_date_jst)` via a subquery/CTE) so static demo datasets do not return 0 rows due
-   to date drift.
+   to date drift.{bqml_rule_line}
 
 {semantic_metrics_md}
 

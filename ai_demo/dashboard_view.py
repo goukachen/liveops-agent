@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,12 +19,20 @@ if str(_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(_MODULE_DIR))
 
 try:
+    from ai_demo import background_jobs as _background_jobs
+    from ai_demo import bqml_self_service as _bqml_self_service
     from ai_demo import dashboard_data as _dashboard_data
     from ai_demo import tenant_config as _tenant_config
+    from ai_demo.memory_store import DEFAULT_ACTOR_ID
+    from ai_demo.tenant_registry_store import validate_gcp_project_id
     from ai_demo.text_to_sql_demo import DEFAULT_BQ_LOCATION
 except ImportError:
+    import background_jobs as _background_jobs
+    import bqml_self_service as _bqml_self_service
     import dashboard_data as _dashboard_data
     import tenant_config as _tenant_config
+    from memory_store import DEFAULT_ACTOR_ID
+    from tenant_registry_store import validate_gcp_project_id
     from text_to_sql_demo import DEFAULT_BQ_LOCATION
 
 DAYS_OPTION_LABELS: dict[int, str] = {
@@ -67,19 +77,51 @@ class KpiCardMetric:
     help_text: str
 
 
+def _call_load_dashboard_bundle(
+    *,
+    project_id: str,
+    bq_location: str,
+    game_id: str,
+    days: int,
+    enable_bqml: bool,
+    client_factory: Callable[[str, str], bigquery.Client] | None = None,
+) -> _dashboard_data.DashboardBundle:
+    """Invoke load_dashboard_bundle while staying compatible with legacy monkeypatches."""
+    kwargs: dict[str, Any] = {
+        "project_id": project_id,
+        "bq_location": bq_location,
+        "game_id": game_id,
+        "days": days,
+    }
+    if client_factory is not None:
+        kwargs["client_factory"] = client_factory
+    try:
+        params = inspect.signature(_dashboard_data.load_dashboard_bundle).parameters
+        accepts_bqml = "enable_bqml" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_bqml = False
+    if accepts_bqml:
+        kwargs["enable_bqml"] = bool(enable_bqml)
+    return _dashboard_data.load_dashboard_bundle(**kwargs)
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_dashboard_bundle_cached(
     project_id: str,
     bq_location: str,
     game_id: str,
     days: int,
+    enable_bqml: bool = True,
 ) -> _dashboard_data.DashboardBundle:
-    """Fetch and cache read-only dashboard data per (project_id, bq_location, game_id, days)."""
-    bundle = _dashboard_data.load_dashboard_bundle(
+    """Fetch and cache read-only dashboard data per tenant, lookback, and BQML toggle."""
+    bundle = _call_load_dashboard_bundle(
         project_id=project_id,
         bq_location=bq_location,
         game_id=game_id,
         days=days,
+        enable_bqml=bool(enable_bqml),
         client_factory=lambda proj, loc: bigquery.Client(project=proj, location=loc),
     )
     if bundle.status == "unavailable":
@@ -92,14 +134,16 @@ def load_dashboard_bundle_with_cache(
     bq_location: str,
     game_id: str,
     days: int,
+    enable_bqml: bool = True,
 ) -> _dashboard_data.DashboardBundle:
     """Load cached dashboard bundle when available, avoiding caching transient failures."""
     if not str(project_id or "").strip():
-        return _dashboard_data.load_dashboard_bundle(
+        return _call_load_dashboard_bundle(
             project_id="",
             bq_location=bq_location,
             game_id=game_id,
             days=days,
+            enable_bqml=bool(enable_bqml),
         )
     try:
         return fetch_dashboard_bundle_cached(
@@ -107,6 +151,7 @@ def load_dashboard_bundle_with_cache(
             bq_location=bq_location.strip() or DEFAULT_BQ_LOCATION,
             game_id=game_id.strip().lower(),
             days=int(days),
+            enable_bqml=bool(enable_bqml),
         )
     except _DashboardLoadDeferred as exc:
         return exc.bundle
@@ -542,12 +587,234 @@ def _render_card_header(
         return right_slot
 
 
+@st.fragment(run_every="2s")
+def _render_bqml_polling_fragment(
+    *,
+    manager: _background_jobs.CopilotJobManager,
+    actor_id: str,
+    game_id: str,
+    job_id: str,
+) -> None:
+    """Poll running background BQML training job every 2s until completion."""
+    latest_job = manager.get_bqml_job(job_id, actor_id=actor_id, game_id=game_id)
+    if latest_job is None or latest_job.status != "running":
+        st.rerun(scope="app")
+        return
+
+    elapsed = max(0, int(time.monotonic() - latest_job.started_at))
+    latest_step = (
+        latest_job.progress_steps[-1]
+        if latest_job.progress_steps
+        else "BigQuery ML モデル学習を実行しています…"
+    )
+    st.info(
+        f"{latest_step}（経過 {elapsed} 秒）",
+        title="BigQuery ML バックグラウンド学習中",
+        icon=":material/sync:",
+    )
+
+
+def _render_bqml_missing_panel(
+    *,
+    tenant_cfg: _tenant_config.TenantConfig,
+    project_id: str,
+    bq_location: str,
+    missing_tables: tuple[str, ...],
+    actor_id: str,
+    can_trigger_training: bool,
+    readonly_restricted: bool = False,
+) -> None:
+    """Render pure-Japanese missing ML tables warning with dual self-service paths."""
+    table_list = ", ".join(f"`analytics_marts.{tbl}`" for tbl in missing_tables)
+    try:
+        validated_project_id = validate_gcp_project_id(project_id, allow_empty=False)
+        is_valid_project_id = True
+    except ValueError:
+        validated_project_id = ""
+        is_valid_project_id = False
+
+    display_project_id = validated_project_id or "<INVALID_PROJECT_ID>"
+    effective_can_train = bool(can_trigger_training and is_valid_project_id)
+    manager = _background_jobs.get_copilot_job_manager()
+    jobs = manager.list_bqml_jobs(actor_id=actor_id, game_id=tenant_cfg.game_id)
+    active_job = next((job for job in jobs if job.status == "running"), None)
+    unack_finished = next(
+        (job for job in jobs if job.status != "running" and not job.acknowledged),
+        None,
+    )
+
+    with st.container(border=True):
+        st.warning(
+            f"次の予測テーブルが見つかりません：{table_list}。\n"
+            f"BigQuery ML のモデル学習・予測テーブル作成には、対象 GCP プロジェクト"
+            f"（`{display_project_id}`）側で BigQuery ML 課金および書き込み権限"
+            "（`roles/bigquery.dataEditor`）が発生します。",
+            title="BigQuery ML 予測テーブルが未作成です",
+            icon=":material/warning:",
+        )
+
+        if active_job is not None:
+            _render_bqml_polling_fragment(
+                manager=manager,
+                actor_id=actor_id,
+                game_id=tenant_cfg.game_id,
+                job_id=active_job.job_id,
+            )
+        elif unack_finished is not None:
+            if unack_finished.status == "completed":
+                st.success(
+                    "BigQuery ML モデルの学習と予測テーブルの作成が完了しました。"
+                    "更新ボタンで最新の予測データを読み込んでください。",
+                    title="BigQuery ML 学習完了",
+                    icon=":material/check_circle:",
+                )
+                if st.button(
+                    "ダッシュボードを更新",
+                    key=f"bqml_refresh_after_train_{tenant_cfg.game_id}",
+                    icon=":material/refresh:",
+                    type="primary",
+                    width="content",
+                ):
+                    manager.acknowledge_bqml_job(
+                        unack_finished.job_id,
+                        actor_id=actor_id,
+                        game_id=tenant_cfg.game_id,
+                    )
+                    clear_dashboard_cache()
+                    st.rerun()
+            else:
+                st.error(
+                    unack_finished.error_message,
+                    title="BigQuery ML 学習エラー",
+                    icon=":material/error:",
+                )
+                if unack_finished.grant_command:
+                    st.caption(
+                        "対象データセットに `roles/bigquery.dataEditor` 権限を設定する"
+                        "コマンド（Cloud Shell 等で実行）:"
+                    )
+                    st.code(unack_finished.grant_command, language="bash")
+                if st.button(
+                    "通知を閉じる",
+                    key=f"bqml_ack_failed_{tenant_cfg.game_id}",
+                    icon=":material/close:",
+                    type="secondary",
+                    width="content",
+                ):
+                    manager.acknowledge_bqml_job(
+                        unack_finished.job_id,
+                        actor_id=actor_id,
+                        game_id=tenant_cfg.game_id,
+                    )
+                    st.rerun()
+
+        st.markdown("**有効化方法 A：バックグラウンドで一括学習・作成**")
+        if not effective_can_train:
+            if readonly_restricted:
+                st.caption(
+                    "読み取り専用アカウントでは組み込みテナントまたはホストプロジェクトに対する"
+                    "バックグラウンド学習は実行できません。"
+                    "ご自身の GCP Project ID を接続した動的テナントで利用するか、"
+                    "下の SQL を BigQuery Console で実行してください。"
+                )
+            else:
+                st.caption(
+                    "有効な対象 GCP Project ID が構成されていないため、"
+                    "このアカウントからはバックグラウンド学習を実行できません。"
+                )
+        consent_key = f"bqml_train_consent_{tenant_cfg.game_id}"
+        confirmed = st.checkbox(
+            "BigQuery ML の課金および対象プロジェクトへのモデル・予測テーブル書き込みに同意する",
+            key=consent_key,
+            disabled=(active_job is not None) or (not effective_can_train),
+        )
+        start_clicked = st.button(
+            "BigQuery ML をバックグラウンドで学習・作成",
+            key=f"bqml_train_start_btn_{tenant_cfg.game_id}",
+            type="primary",
+            icon=":material/model_training:",
+            disabled=(not confirmed) or (active_job is not None) or (not effective_can_train),
+            width="content",
+        )
+        if start_clicked and confirmed and effective_can_train:
+            target_proj = validated_project_id
+
+            def _train_worker(on_progress: Callable[[str], None]) -> dict[str, Any]:
+                return _bqml_self_service.run_bqml_training_pipeline(
+                    project_id=target_proj,
+                    location=bq_location,
+                    on_progress=on_progress,
+                )
+
+            def _classify_err(exc: BaseException) -> tuple[str, str]:
+                return _bqml_self_service.classify_bqml_training_error(
+                    exc,
+                    project_id=target_proj,
+                )
+
+            try:
+                manager.submit_bqml_job(
+                    actor_id=actor_id,
+                    game_id=tenant_cfg.game_id,
+                    project_id=target_proj,
+                    location=bq_location,
+                    worker_fn=_train_worker,
+                    error_classifier=_classify_err,
+                )
+                st.rerun()
+            except _background_jobs.DuplicateBqmlJobError as exc:
+                st.warning(str(exc), icon=":material/sync:")
+            except ValueError as exc:
+                st.error(
+                    f"BigQuery ML 学習の開始に失敗しました：{exc}",
+                    title="入力検証エラー",
+                    icon=":material/error:",
+                )
+
+        with st.expander(
+            "有効化方法 B（読み取り専用権限のみ）：BigQuery Console 用 SQL をコピー",
+            icon=":material/code:",
+        ):
+            if is_valid_project_id:
+                try:
+                    self_service_sql = _bqml_self_service.build_bqml_self_service_sql(
+                        validated_project_id,
+                        location=bq_location,
+                    )
+                    console_url = _bqml_self_service.build_bigquery_console_url(
+                        validated_project_id
+                    )
+                except Exception as exc:
+                    st.caption(f"SQL テンプレートの生成に失敗しました：{exc}")
+                else:
+                    st.caption(
+                        "アプリへ書き込み権限を持たせず、ご自身で BigQuery Console から"
+                        "実行できる純粋な BigQuery ML SQL です"
+                        f"（対象プロジェクト `{validated_project_id}` を自動反映済み）。"
+                    )
+                    st.code(self_service_sql, language="sql")
+                    st.link_button(
+                        "BigQuery Console を開く",
+                        url=console_url,
+                        icon=":material/open_in_new:",
+                    )
+            else:
+                st.caption(
+                    "GCP Project ID の形式が有効な場合のみ、BigQuery Console 用 SQL と"
+                    "直リンクを生成します。"
+                )
+
+
 def render_dashboard(
     tenant_cfg: _tenant_config.TenantConfig,
     *,
     on_drilldown: Callable[[str], None] | None = None,
     allow_host_project_fallback: bool = True,
     kb_only: bool = False,
+    actor_id: str | None = None,
+    enable_bqml: bool | None = None,
+    is_admin: bool = True,
+    enforce_ownership: bool = False,
 ) -> None:
     """Render the flat light SaaS LiveOps business dashboard for the active game tenant."""
     project_id = _tenant_config.resolve_effective_project_id(
@@ -575,6 +842,28 @@ def render_dashboard(
                 "ダッシュボードが有効になります。"
             )
         return
+
+    effective_enable_bqml = (
+        bool(enable_bqml)
+        if enable_bqml is not None
+        else bool(getattr(tenant_cfg, "enable_bqml", True))
+    )
+    resolved_actor_id = (
+        str(actor_id or st.session_state.get("active_actor_id") or DEFAULT_ACTOR_ID).strip()
+        or DEFAULT_ACTOR_ID
+    )
+    has_own_byoc_project = bool(
+        getattr(tenant_cfg, "is_dynamic", False)
+        and str(getattr(tenant_cfg, "gcp_project_id", "") or "").strip()
+    )
+    readonly_restricted = bool(enforce_ownership and not is_admin and not has_own_byoc_project)
+    if enforce_ownership and not is_admin:
+        can_trigger_bqml_training = has_own_byoc_project and bool(project_id)
+    else:
+        can_trigger_bqml_training = bool(project_id) and (
+            bool(allow_host_project_fallback)
+            or bool(str(getattr(tenant_cfg, "gcp_project_id", "") or "").strip())
+        )
 
     with st.container(horizontal=True, vertical_alignment="center"):
         selected_days = st.segmented_control(
@@ -609,12 +898,28 @@ def render_dashboard(
         default_location=DEFAULT_BQ_LOCATION,
     )
 
-    bundle = load_dashboard_bundle_with_cache(
-        project_id=project_id,
-        bq_location=bq_location,
-        game_id=tenant_cfg.game_id,
-        days=days_int,
-    )
+    try:
+        cache_loader_params = inspect.signature(load_dashboard_bundle_with_cache).parameters
+        loader_accepts_bqml = "enable_bqml" in cache_loader_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in cache_loader_params.values()
+        )
+    except (TypeError, ValueError):
+        loader_accepts_bqml = False
+    if loader_accepts_bqml or not effective_enable_bqml:
+        bundle = load_dashboard_bundle_with_cache(
+            project_id=project_id,
+            bq_location=bq_location,
+            game_id=tenant_cfg.game_id,
+            days=days_int,
+            enable_bqml=effective_enable_bqml,
+        )
+    else:
+        bundle = load_dashboard_bundle_with_cache(
+            project_id=project_id,
+            bq_location=bq_location,
+            game_id=tenant_cfg.game_id,
+            days=days_int,
+        )
 
     status_parts = [f"対象期間: 直近 {days_int} 日間", f"通貨: {tenant_cfg.base_currency}"]
     if bundle.latest_metric_date:
@@ -622,6 +927,8 @@ def render_dashboard(
     if bundle.total_bytes_billed > 0:
         billed_mb = bundle.total_bytes_billed / (1024 * 1024)
         status_parts.append(f"スキャン課金: {billed_mb:.2f} MB")
+    if not effective_enable_bqml:
+        status_parts.append("BQML 予測: オフ")
     st.caption(" · ".join(status_parts))
 
     if bundle.status == "unavailable":
@@ -643,6 +950,24 @@ def render_dashboard(
 
     if bundle.status in {"partial", "empty"} and bundle.status_message:
         st.caption(f":material/info: {bundle.status_message}")
+
+    if not effective_enable_bqml:
+        st.info(
+            "BQML 予測機能はオフです。必要な場合はテナント設定（「ゲーム接続・管理」）から"
+            "有効化できます。",
+            title="BigQuery ML 予測機能：無効",
+            icon=":material/visibility_off:",
+        )
+    elif bundle.missing_bqml_tables:
+        _render_bqml_missing_panel(
+            tenant_cfg=tenant_cfg,
+            project_id=project_id,
+            bq_location=bq_location,
+            missing_tables=bundle.missing_bqml_tables,
+            actor_id=resolved_actor_id,
+            can_trigger_training=can_trigger_bqml_training,
+            readonly_restricted=readonly_restricted,
+        )
 
     # Top row: 4 equal-height KPI metric cards
     kpi_cards = compute_kpi_card_metrics(bundle, base_currency=tenant_cfg.base_currency)
@@ -669,10 +994,20 @@ def render_dashboard(
             f"{tenant_cfg.display_name} の直近 {days_int} 日間の "
             f"DAU・売上推移（{tenant_cfg.base_currency}）と "
             "BigQuery ML 予測・異常検知の有無を分析して"
+            if effective_enable_bqml
+            else (
+                f"{tenant_cfg.display_name} の直近 {days_int} 日間の "
+                f"DAU・売上推移（{tenant_cfg.base_currency}）の実績傾向を分析して"
+            )
+        )
+        kpi_caption = (
+            f"直近 {days_int} 日間の実績と ML 予測推移"
+            if effective_enable_bqml
+            else f"直近 {days_int} 日間の実績推移"
         )
         _render_card_header(
             "DAU・売上推移",
-            f"直近 {days_int} 日間の実績と ML 予測推移",
+            kpi_caption,
             drill_key="dashboard_drill_kpi_btn",
             drill_prompt=kpi_prompt,
             on_drilldown=on_drilldown,
@@ -680,7 +1015,7 @@ def render_dashboard(
         if not bundle.kpi_daily_df.empty:
             kpi_option, kpi_alt = build_kpi_trend_echarts_option(
                 bundle.kpi_daily_df,
-                bundle.kpi_forecast_df,
+                bundle.kpi_forecast_df if effective_enable_bqml else pd.DataFrame(),
                 base_currency=tenant_cfg.base_currency,
             )
             st.echarts_chart(
@@ -800,6 +1135,12 @@ def render_dashboard(
             f"{tenant_cfg.display_name} の高リスク VIP プレイヤー"
             f"（上位 {min(vip_count, 5)} 名）について、"
             "ML 離脱要因・未解決 CS 件数と VIP 離脱防止 SOP に基づく優先対応を提案して"
+            if effective_enable_bqml
+            else (
+                f"{tenant_cfg.display_name} の高リスク VIP プレイヤー"
+                f"（上位 {min(vip_count, 5)} 名）について、"
+                "未解決 CS 件数と VIP 離脱防止 SOP に基づく優先対応を提案して"
+            )
         )
         _render_card_header(
             "高リスク VIP プレイヤー",
@@ -818,7 +1159,9 @@ def render_dashboard(
             ).fillna(0)
 
             has_ml_prob = (
-                "churn_probability" in vip_df.columns and vip_df["churn_probability"].notna().any()
+                effective_enable_bqml
+                and "churn_probability" in vip_df.columns
+                and vip_df["churn_probability"].notna().any()
             )
             display_cols = [
                 "user_id",
