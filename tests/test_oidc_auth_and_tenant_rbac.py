@@ -1621,6 +1621,17 @@ def test_host_project_fallback_guard_and_kb_only_red_team(
         assert "sensitive-host-project" not in sidebar_caps
         assert "KB 専用" in sidebar_caps
 
+        # Default APP_EDITION=auto places non-admin OIDC user in minimal user edition
+        assert all(
+            app.VIEW_OPS not in str(opt) for opt in at.segmented_control(key="active_view").options
+        )
+        assert "execution_mode_control" not in {s.key for s in at.sidebar.segmented_control}
+
+        # Switch to developer edition solely to verify Ops security table & Fast Mode KB-only path
+        monkeypatch.setenv("APP_EDITION", "developer")
+        at.run()
+        assert not at.exception
+
         # Ops -> Security view never exposes host project
         at.segmented_control(key="active_view").set_value(app.VIEW_OPS).run()
         assert not at.exception

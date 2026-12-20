@@ -40,6 +40,7 @@ MAX_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cost circuit breaker
 MAX_PREVIEW_ROWS = 50
 LLM_TIMEOUT_SECONDS = 20.0
 LLM_TIMEOUT_MS = 20_000
+MAX_ANALYTICAL_TEMPERATURE = 0.2
 DEFAULT_LLM_PROVIDER = "gemini"
 SUPPORTED_LLM_PROVIDERS = ("gemini", "deepseek")
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
@@ -671,13 +672,14 @@ def call_llm_with_meta(
         resolved_provider = _get_llm_provider()
 
     resolved_timeout = resolve_llm_timeout_seconds(timeout_seconds)
+    effective_temperature = min(max(0.0, float(temperature)), MAX_ANALYTICAL_TEMPERATURE)
 
     if resolved_provider == "deepseek":
         return LLMResult(
             text=call_with_optional_timeout(
                 _call_deepseek,
                 prompt,
-                temperature,
+                effective_temperature,
                 timeout_seconds=resolved_timeout,
             ),
             provider="deepseek",
@@ -690,7 +692,7 @@ def call_llm_with_meta(
             text=call_with_optional_timeout(
                 _call_gemini,
                 prompt,
-                temperature,
+                effective_temperature,
                 timeout_seconds=resolved_timeout,
             ),
             provider="gemini",
@@ -715,7 +717,7 @@ def call_llm_with_meta(
                     text=call_with_optional_timeout(
                         _call_deepseek,
                         prompt,
-                        temperature,
+                        effective_temperature,
                         timeout_seconds=resolved_timeout,
                     ),
                     provider="deepseek",
@@ -1152,7 +1154,23 @@ Given the user's question, the executed BigQuery SQL, and the query results:
    ranking. If the user only asks about micro-level details such as an individual player's CS
    ticket or bug report, do NOT force-mention the App Store ranking.
 Do not invent numbers that are not present in the query results, internal documents, or market
-context.{knowledge_section}
+context.
+
+### Anti-Sycophancy & Evidence-Based Objectivity (CRITICAL)
+- **Independent Verification of Leading Assumptions**: If the user's question contains a
+  presupposition or leading hypothesis, verify it strictly against the returned BigQuery rows
+  and internal knowledge base documents before accepting any premise.
+- **Politely but Explicitly Refute Contradicted Premises**: If observed data contradicts the
+  user's premise, politely and clearly cite the counter-evidence numbers; NEVER agree with or
+  build recommendations on a refuted assumption.
+- **Explicit Uncertainty When Evidence Is Insufficient**: If rows are empty, sample size is too
+  small, or available evidence cannot establish causation, explicitly state
+  `データ不足のため断定できません`.
+- **Mandatory Two-Sided Structure**: For important attributions and operational recommendations,
+  ALWAYS include both explicitly labeled sections:
+  - **「根拠データ」**: Supporting observed metrics, dates, and cited internal documents.
+  - **「反証・注意点・データ制約」**: Counter-evidence, risks, alternative explanations, and
+    data limitations.{knowledge_section}
 
 ### Real-Time Market Context (Apple App Store JP)
 {appstore_ranking_md}
@@ -1172,7 +1190,12 @@ Query Results (JSON):
         if tenant_config is not None
         else {}
     )
-    return call_llm_with_meta(prompt, temperature=0.2, provider=provider, **extra_kwargs)
+    return call_llm_with_meta(
+        prompt,
+        temperature=MAX_ANALYTICAL_TEMPERATURE,
+        provider=provider,
+        **extra_kwargs,
+    )
 
 
 def summarize_answer(
@@ -1254,6 +1277,21 @@ Strict Rules:
    setting a GCP Project ID in 「ゲーム接続・管理」 if BigQuery analysis is needed.
 5. Naturally cite matching document filenames when referencing knowledge base content.
 
+### Anti-Sycophancy & Evidence-Based Objectivity (CRITICAL)
+- **Independent Verification of Leading Assumptions**: If the user's question contains a
+  presupposition or leading hypothesis, verify it strictly against the tenant's knowledge base
+  documents and attachments before accepting any premise.
+- **Politely but Explicitly Refute Contradicted Premises**: If the knowledge base contradicts
+  the user's premise, politely and clearly cite the counter-evidence; NEVER agree with a false
+  assumption.
+- **Explicit Uncertainty When Evidence Is Insufficient**: If the knowledge base lacks enough
+  evidence or BigQuery data is unavailable, explicitly state `データ不足のため断定できません`.
+- **Mandatory Two-Sided Structure**: For important attributions and operational recommendations,
+  ALWAYS include both explicitly labeled sections:
+  - **「根拠データ」**: Supporting facts cited from tenant knowledge base documents or attachments.
+  - **「反証・注意点・データ制約」**: Counter-evidence, caveats, risks, and missing-data
+    limitations (including BigQuery 未接続 constraints when relevant).
+
 ### Tenant Knowledge Base Documents
 {kb_body}
 
@@ -1265,7 +1303,12 @@ Strict Rules:
         if tenant_config is not None
         else {}
     )
-    return call_llm_with_meta(prompt, temperature=0.2, provider=provider, **extra_kwargs)
+    return call_llm_with_meta(
+        prompt,
+        temperature=MAX_ANALYTICAL_TEMPERATURE,
+        provider=provider,
+        **extra_kwargs,
+    )
 
 
 def _require_env(name: str) -> str:
