@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ try:
     from ai_demo import tenant_config as _tenant_config
     from ai_demo.tenant_registry_store import (
         ALLOWED_KB_EXTENSIONS,
+        BQML_ANALYTICS_TABLES,
         CORE_ANALYTICS_TABLES,
         DEFAULT_ALERT_THRESHOLDS,
         MAX_KB_FILE_BYTES,
@@ -39,6 +41,7 @@ except ImportError:
     import tenant_config as _tenant_config  # type: ignore[no-redef]
     from tenant_registry_store import (  # type: ignore[no-redef]
         ALLOWED_KB_EXTENSIONS,
+        BQML_ANALYTICS_TABLES,
         CORE_ANALYTICS_TABLES,
         DEFAULT_ALERT_THRESHOLDS,
         MAX_KB_FILE_BYTES,
@@ -218,6 +221,7 @@ def _ensure_form_defaults() -> None:
         "onb_focus_stages": "",
         "onb_dau_drop_pct": float(DEFAULT_ALERT_THRESHOLDS["dau_drop_pct"]),
         "onb_allow_fallback": True,
+        "onb_enable_bqml": True,
         "onb_connection_mode": CONNECTION_MODE_BQ,
         "onb_gcp_project_id": "",
         "onb_bq_location": "asia-northeast1",
@@ -245,6 +249,7 @@ def reset_onboarding_form() -> None:
     st.session_state["onb_focus_stages"] = ""
     st.session_state["onb_dau_drop_pct"] = float(DEFAULT_ALERT_THRESHOLDS["dau_drop_pct"])
     st.session_state["onb_allow_fallback"] = True
+    st.session_state["onb_enable_bqml"] = True
     st.session_state["onb_connection_mode"] = CONNECTION_MODE_BQ
     st.session_state["onb_gcp_project_id"] = ""
     st.session_state["onb_bq_location"] = "asia-northeast1"
@@ -286,6 +291,7 @@ def _load_record_into_form(
     except (TypeError, ValueError):
         st.session_state["onb_dau_drop_pct"] = float(DEFAULT_ALERT_THRESHOLDS["dau_drop_pct"])
     st.session_state["onb_allow_fallback"] = bool(record.allow_external_llm_fallback)
+    st.session_state["onb_enable_bqml"] = bool(getattr(record, "enable_bqml", True))
     has_project_id = bool(str(record.gcp_project_id or "").strip())
     if not has_project_id and enforce_ownership and not is_admin:
         st.session_state["onb_connection_mode"] = CONNECTION_MODE_KB_ONLY
@@ -450,6 +456,12 @@ def _render_connected_tenants_list(
                             icon=":material/schedule:",
                             color="gray",
                         )
+                        if is_dynamic and rec is not None and not getattr(rec, "enable_bqml", True):
+                            st.badge(
+                                "BQML オフ",
+                                icon=":material/visibility_off:",
+                                color="gray",
+                            )
 
                 with btn_col:
                     cols = st.columns(3 if can_manage else 1)
@@ -599,7 +611,7 @@ def _render_bq_test_result(result: dict[str, Any]) -> None:
             pd.DataFrame(rows),
             width="stretch",
             hide_index=True,
-            alt="BigQuery analytics_marts コアテーブル 6 種の接続検証結果一覧",
+            alt=f"BigQuery analytics_marts コアテーブル {len(rows)} 種の接続検証結果一覧",
         )
 
 
@@ -714,6 +726,7 @@ def _render_admin_ownership_panel(
                     alert_thresholds=editing_record.alert_thresholds,
                     appstore_watchlist_keywords=editing_record.appstore_watchlist_keywords,
                     allow_external_llm_fallback=editing_record.allow_external_llm_fallback,
+                    enable_bqml=bool(getattr(editing_record, "enable_bqml", True)),
                     enabled=editing_record.enabled,
                     owner_id=principal_id,
                     member_ids=editing_record.member_ids,
@@ -760,6 +773,7 @@ def _render_admin_ownership_panel(
                     alert_thresholds=editing_record.alert_thresholds,
                     appstore_watchlist_keywords=editing_record.appstore_watchlist_keywords,
                     allow_external_llm_fallback=editing_record.allow_external_llm_fallback,
+                    enable_bqml=bool(getattr(editing_record, "enable_bqml", True)),
                     enabled=editing_record.enabled,
                     owner_id=target_owner_id,
                     member_ids=editing_record.member_ids,
@@ -998,6 +1012,7 @@ def render_onboarding_panel(
         gcp_project_slot = st.container()
         if connection_mode == CONNECTION_MODE_KB_ONLY:
             gcp_project_id = ""
+            enable_bqml = bool(st.session_state.get("onb_enable_bqml", True))
             bq_location = (
                 str(st.session_state.get("onb_bq_location") or "asia-northeast1").strip()
                 or "asia-northeast1"
@@ -1044,12 +1059,29 @@ def render_onboarding_panel(
                     key="onb_bq_location",
                 )
 
+            enable_bqml = st.toggle(
+                "BigQuery ML 予測機能（離脱予測・7日間KPI予測）を有効にする",
+                key="onb_enable_bqml",
+                help=(
+                    "オフにすると mart_ml_* テーブルへのクエリをスキップし、"
+                    "BigQuery スキャン量と課金を削減できます。"
+                ),
+            )
+            st.caption(
+                "オフにすると mart_ml_* へのクエリをスキップし、BigQuery スキャン量を削減できます。"
+            )
+
             st.caption(
                 "BYOC 環境へ付与する読み取り専用 IAM 権限コマンド "
                 "(Cloud Shell 等で一度だけ実行してください):"
             )
             st.code(build_iam_command_template(gcp_project_id), language="bash")
 
+            expected_check_count = (
+                len(CORE_ANALYTICS_TABLES)
+                if enable_bqml
+                else len(CORE_ANALYTICS_TABLES) - len(BQML_ANALYTICS_TABLES)
+            )
             test_col, hint_col = st.columns([1, 2], vertical_alignment="center")
             with test_col:
                 test_clicked = st.button(
@@ -1059,10 +1091,16 @@ def render_onboarding_panel(
                     width="stretch",
                 )
             with hint_col:
-                st.caption(
-                    f"`analytics_marts` 配下のコアテーブル {len(CORE_ANALYTICS_TABLES)} 種の"
+                check_note = (
+                    f"`analytics_marts` 配下のコアテーブル {expected_check_count} 種の"
                     "存在を 0 バイトスキャンで検証します。"
+                    if enable_bqml
+                    else (
+                        f"`analytics_marts` 配下のコアテーブル {expected_check_count} 種"
+                        "（BQML 予測テーブル除外）の存在を 0 バイトスキャンで検証します。"
+                    )
                 )
+                st.caption(check_note)
 
             if test_clicked:
                 allow_host_fallback = not is_non_admin_oidc
@@ -1087,10 +1125,24 @@ def render_onboarding_panel(
                         "tables": [],
                     }
                 else:
-                    st.session_state["onb_bq_test_result"] = test_bigquery_connection(
-                        project_id=target_project,
-                        bq_location=bq_location,
-                    )
+                    try:
+                        conn_params = inspect.signature(test_bigquery_connection).parameters
+                        accepts_bqml = "enable_bqml" in conn_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in conn_params.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_bqml = False
+                    if accepts_bqml:
+                        st.session_state["onb_bq_test_result"] = test_bigquery_connection(
+                            project_id=target_project,
+                            bq_location=bq_location,
+                            enable_bqml=bool(enable_bqml),
+                        )
+                    else:
+                        st.session_state["onb_bq_test_result"] = test_bigquery_connection(
+                            project_id=target_project,
+                            bq_location=bq_location,
+                        )
 
             bq_result = st.session_state.get("onb_bq_test_result")
             if isinstance(bq_result, dict):
@@ -1297,6 +1349,7 @@ def render_onboarding_panel(
                 focus_stages=parse_focus_stages(focus_stages_raw),
                 alert_thresholds=thresholds,
                 allow_external_llm_fallback=bool(allow_fallback),
+                enable_bqml=bool(enable_bqml),
                 member_ids=member_ids_arg,
                 principal_id=principal_id,
                 is_admin=is_admin,

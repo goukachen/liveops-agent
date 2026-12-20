@@ -57,6 +57,7 @@ class TenantConfig:
     kb_docs_override: tuple[tuple[str, str], ...] | None = None
     owner_id: str = ""
     member_ids: tuple[str, ...] = ()
+    enable_bqml: bool = True
 
 
 def resolve_game_id(game_id: str | None = None) -> str:
@@ -219,6 +220,17 @@ def load_tenant_config(
     else:
         allow_external_llm_fallback = True
 
+    if "enable_bqml" in cfg:
+        raw_bqml = cfg["enable_bqml"]
+        if not isinstance(raw_bqml, bool):
+            raise ValueError(
+                f"Invalid 'enable_bqml' in {config_path}: "
+                f"expected boolean, got {type(raw_bqml).__name__}."
+            )
+        enable_bqml = raw_bqml
+    else:
+        enable_bqml = True
+
     game_ops_benchmarks_path = knowledge_base_dir / "game_ops_benchmarks.md"
     internal_docs_dir = knowledge_base_dir / "internal_docs"
     auto_insights_log_path = internal_docs_dir / "auto_insights_log.md"
@@ -244,6 +256,7 @@ def load_tenant_config(
         auto_insights_log_relpath=auto_insights_log_relpath,
         allow_external_llm_fallback=allow_external_llm_fallback,
         raw_config=dict(cfg),
+        enable_bqml=enable_bqml,
     )
 
 
@@ -354,6 +367,7 @@ def build_dynamic_tenant_config(
                     getattr(record, "appstore_watchlist_keywords", ()) or ()
                 ),
                 "allow_external_llm_fallback": getattr(record, "allow_external_llm_fallback", True),
+                "enable_bqml": getattr(record, "enable_bqml", True),
                 "enabled": getattr(record, "enabled", True),
                 "owner_id": getattr(record, "owner_id", ""),
                 "member_ids": list(getattr(record, "member_ids", ()) or ()),
@@ -388,6 +402,15 @@ def build_dynamic_tenant_config(
 
     owner_id = str(raw_dict.get("owner_id") or "").strip()
     member_ids = tuple(str(m).strip() for m in (raw_dict.get("member_ids") or ()) if str(m).strip())
+    raw_enable_bqml = raw_dict.get("enable_bqml", True)
+    if raw_enable_bqml is None:
+        enable_bqml = True
+    elif isinstance(raw_enable_bqml, bool):
+        enable_bqml = raw_enable_bqml
+    else:
+        raise ValueError(
+            f"Invalid 'enable_bqml' value: expected boolean, got {type(raw_enable_bqml).__name__}."
+        )
 
     return TenantConfig(
         game_id=gid,
@@ -415,6 +438,7 @@ def build_dynamic_tenant_config(
         kb_docs_override=_normalize_kb_docs_override(kb_docs),
         owner_id=owner_id,
         member_ids=member_ids,
+        enable_bqml=enable_bqml,
     )
 
 
@@ -534,11 +558,13 @@ def list_available_tenants(
             timezone = "Asia/Tokyo"
             display_name = str(reg_entry.get("display_name") or gid).strip()
             region = str(reg_entry.get("region") or "asia-northeast1").strip()
+            enable_bqml = True
             try:
                 static_cfg = load_tenant_config(gid, project_root=resolved_root)
                 base_currency = static_cfg.base_currency
                 timezone = static_cfg.timezone
                 display_name = static_cfg.display_name
+                enable_bqml = bool(getattr(static_cfg, "enable_bqml", True))
             except (FileNotFoundError, ValueError):
                 pass
             seen_ids.add(gid)
@@ -552,6 +578,7 @@ def list_available_tenants(
                     "timezone": timezone,
                     "gcp_project_id": project_overrides.get(gid, ""),
                     "enabled": is_enabled,
+                    "enable_bqml": enable_bqml,
                     "is_dynamic": False,
                     "owner_id": "",
                     "member_ids": (),
@@ -576,6 +603,7 @@ def list_available_tenants(
             dyn_members = tuple(
                 str(m).strip() for m in (getattr(dyn, "member_ids", ()) or ()) if str(m).strip()
             )
+            dyn_raw_bqml = getattr(dyn, "enable_bqml", True)
             entries.append(
                 {
                     "game_id": gid,
@@ -586,6 +614,7 @@ def list_available_tenants(
                     "timezone": str(getattr(dyn, "timezone", "Asia/Tokyo") or "Asia/Tokyo"),
                     "gcp_project_id": str(getattr(dyn, "gcp_project_id", "") or "").strip(),
                     "enabled": bool(getattr(dyn, "enabled", True)),
+                    "enable_bqml": True if dyn_raw_bqml is None else bool(dyn_raw_bqml),
                     "is_dynamic": True,
                     "owner_id": str(getattr(dyn, "owner_id", "") or "").strip(),
                     "member_ids": dyn_members,
@@ -771,6 +800,39 @@ def is_kb_only_tenant(
     return resolve_effective_project_id(tenant_config, allow_host_fallback=allow_fallback) == ""
 
 
+def is_bqml_enabled_tenant(
+    tenant_config: TenantConfig | None,
+    *,
+    dynamic_record: Any = None,
+    is_admin: bool = True,
+    enforce_ownership: bool = False,
+) -> bool:
+    """Return False for KB-only tenants or when enable_bqml is explicitly disabled."""
+    if tenant_config is None:
+        if dynamic_record is None:
+            return True
+        raw_proj = str(getattr(dynamic_record, "gcp_project_id", "") or "").strip()
+        if not raw_proj and not os.environ.get("GCP_PROJECT_ID", "").strip():
+            return False
+        raw_dyn_flag = getattr(dynamic_record, "enable_bqml", True)
+        return True if raw_dyn_flag is None else bool(raw_dyn_flag)
+
+    if is_kb_only_tenant(
+        tenant_config,
+        is_admin=is_admin,
+        enforce_ownership=enforce_ownership,
+    ):
+        return False
+
+    if dynamic_record is not None:
+        raw_dyn_flag = getattr(dynamic_record, "enable_bqml", None)
+        if raw_dyn_flag is not None:
+            return bool(raw_dyn_flag)
+
+    raw_cfg_flag = getattr(tenant_config, "enable_bqml", True)
+    return True if raw_cfg_flag is None else bool(raw_cfg_flag)
+
+
 def resolve_effective_bq_location(
     tenant_config: TenantConfig | None = None,
     default_location: str = "asia-northeast1",
@@ -793,6 +855,7 @@ __all__ = [
     "get_tenant_auto_insights_log_path",
     "get_tenant_auto_insights_log_relpath",
     "get_tenant_knowledge_base_dir",
+    "is_bqml_enabled_tenant",
     "is_host_project_fallback_allowed",
     "is_kb_only_tenant",
     "list_available_tenants",

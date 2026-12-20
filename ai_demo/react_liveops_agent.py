@@ -32,6 +32,7 @@ from security_guardrails import (  # noqa: E402
 )
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
+    BQML_DISABLED_ERROR_MESSAGE,
     DEEPSEEK_BASE_URL,
     DEEPSEEK_MODEL,
     DEFAULT_BQ_LOCATION,
@@ -430,8 +431,30 @@ class LiveOpsToolkit:
     def _get_dbt_schema_raw(self, table_names: Sequence[str] | None = None) -> str:
         """Return unmasked compact table catalog or full YAML column definitions for tables."""
         raw_schema = load_dbt_metadata()
+        allow_bqml = bool(getattr(self.tenant_config, "enable_bqml", True))
         if table_names is None:
-            return load_dbt_schema_catalog(schema_text=raw_schema)
+            catalog = load_dbt_schema_catalog(schema_text=raw_schema)
+            if allow_bqml:
+                return catalog
+            filtered_lines = [
+                line for line in catalog.splitlines() if "- `mart_ml_" not in line.lower()
+            ]
+            return "\n".join(filtered_lines)
+        if not allow_bqml:
+            allowed_names = [
+                name for name in table_names if not str(name).strip().lower().startswith("mart_ml_")
+            ]
+            blocked_names = [
+                str(name).strip()
+                for name in table_names
+                if str(name).strip().lower().startswith("mart_ml_")
+            ]
+            if blocked_names and not allowed_names:
+                return BQML_DISABLED_ERROR_MESSAGE
+            result = load_dbt_schema_for_tables(allowed_names, schema_text=raw_schema)
+            if blocked_names:
+                return f"{result}\n\n# {BQML_DISABLED_ERROR_MESSAGE}"
+            return result
         return load_dbt_schema_for_tables(table_names, schema_text=raw_schema)
 
     def get_dbt_schema(self, table_names: Sequence[str] | None = None) -> str:
@@ -490,11 +513,17 @@ class LiveOpsToolkit:
                 "use search_internal_knowledge or explain that BigQuery is unavailable in "
                 "ナレッジベース専用モード."
             )
+        allow_bqml = bool(getattr(self.tenant_config, "enable_bqml", True))
         try:
-            safe_sql = validate_read_only_sql(sql, self.project_id)
+            if allow_bqml:
+                safe_sql = validate_read_only_sql(sql, self.project_id)
+            else:
+                safe_sql = validate_read_only_sql(sql, self.project_id, allow_bqml=False)
         except SqlSecurityError as exc:
             raise SecurityViolationError(str(exc)) from exc
         except SqlValidationError as exc:
+            if not allow_bqml and "mart_ml_" in str(exc):
+                return BQML_DISABLED_ERROR_MESSAGE
             self.budget.sql_error_count += 1
             if self.budget.sql_error_count <= MAX_SQL_ERROR_RETRIES:
                 return (
@@ -794,6 +823,42 @@ This tenant is currently operating in **Knowledge Base Only Mode (`ナレッジ�
         focus_stages_note = (
             ", ".join(active_tenant.focus_stages) if active_tenant.focus_stages else "target stages"
         )
+        bqml_enabled = bool(getattr(active_tenant, "enable_bqml", True))
+        if bqml_enabled:
+            ml_policy_section = """2. **Prediction vs. Analysis Separation**:
+   - Whenever the user asks about future 7-day DAU/revenue forecasts, 95% confidence/anomaly
+     intervals (`is_anomaly`, `is_anomaly_below_lower_bound`), player churn probabilities
+     (`churn_probability`), or ML key churn attributions (`top_churn_driver_1` /
+     `top_churn_driver_2`), query `mart_ml_kpi_forecast` and/or
+     `mart_ml_player_churn_scores` via `execute_readonly_bigquery` first.
+     **NEVER let the LLM guess future trends or fabricate churn probabilities**.
+   - Combine the observed ML predictions with `mart_ai_player_churn_context` (open CS tickets),
+     `search_internal_knowledge` (VIP retention SOPs & compensation caps), and
+     `get_jp_appstore_ranking` (when market comparison applies) to deliver actionable
+     LiveOps recommendations."""
+            allowed_tables_sql_line = (
+                "  (`fct_daily_kpi_summary`, `fct_game_events`, `mart_ai_player_churn_context`,\n"
+                "  `fct_jp_appstore_daily_ranking`, `dim_games`, `dim_fx_rates`,\n"
+                "  `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`)."
+            )
+            disabled_bqml_sql_rule = ""
+        else:
+            ml_policy_section = """2. **BigQuery ML Predictions Disabled (`enable_bqml=false`)**:
+   - BigQuery ML prediction tables (`mart_ml_player_churn_scores` and
+     `mart_ml_kpi_forecast`) are **DISABLED** for this tenant.
+   - **NEVER query `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`, or any
+     `mart_ml_*` table** via `execute_readonly_bigquery`.
+   - If the user asks about ML churn probabilities or 7-day ARIMA forecasts, politely
+     explain in Japanese that BigQuery ML 予測機能 is currently disabled for this tenant
+     and can be enabled in 「ゲーム接続・管理」 (BYOC 設定)."""
+            allowed_tables_sql_line = (
+                "  (`fct_daily_kpi_summary`, `fct_game_events`, `mart_ai_player_churn_context`,\n"
+                "  `fct_jp_appstore_daily_ranking`, `dim_games`, `dim_fx_rates`)."
+            )
+            disabled_bqml_sql_rule = (
+                "\n- NEVER query `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`, "
+                "or any `mart_ml_*` table while `enable_bqml=false`."
+            )
         planning_and_data_section = f"""### Planning & Tool Routing Strategy
 1. First plan which information you actually need before calling tools:
    - For pure SOP, compensation policy, roadmap, or platform health questions, call
@@ -816,25 +881,13 @@ This tenant is currently operating in **Knowledge Base Only Mode (`ナレッジ�
    - If `execute_readonly_bigquery` returns a `SQL Validation Error` or `SQL Execution Error`
      (syntax, projection, prefix, or column mistake), diagnose the error against
      `get_dbt_schema(table_names=[...])` and rewrite/retry the SQL cleanly (max 2 retries).
-2. **Prediction vs. Analysis Separation**:
-   - Whenever the user asks about future 7-day DAU/revenue forecasts, 95% confidence/anomaly
-     intervals (`is_anomaly`, `is_anomaly_below_lower_bound`), player churn probabilities
-     (`churn_probability`), or ML key churn attributions (`top_churn_driver_1` /
-     `top_churn_driver_2`), query `mart_ml_kpi_forecast` and/or
-     `mart_ml_player_churn_scores` via `execute_readonly_bigquery` first.
-     **NEVER let the LLM guess future trends or fabricate churn probabilities**.
-   - Combine the observed ML predictions with `mart_ai_player_churn_context` (open CS tickets),
-     `search_internal_knowledge` (VIP retention SOPs & compensation caps), and
-     `get_jp_appstore_ranking` (when market comparison applies) to deliver actionable
-     LiveOps recommendations.
+{ml_policy_section}
 
 {semantic_metrics_md}
 
 ### BigQuery SQL Rules
 - Only query tables inside `` `{project_id}.{ALLOWED_DATASET}` ``
-  (`fct_daily_kpi_summary`, `fct_game_events`, `mart_ai_player_churn_context`,
-  `fct_jp_appstore_daily_ranking`, `dim_games`, `dim_fx_rates`,
-  `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`).
+{allowed_tables_sql_line}{disabled_bqml_sql_rule}
 - Never use `SELECT *` or `table.*`; always name explicit columns.
 - For relative date ranges ("last N days", "最近 N 天", "直近 N 日"), NEVER use
   `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`; anchor to `ORDER BY metric_date_jst DESC LIMIT N`
@@ -1504,6 +1557,17 @@ def run_react_agent(
     trace_id = uuid.uuid4().hex[:12]
     active_executor: Any
     owns_executor = False
+    use_mcp_backend = (
+        active_backend == "mcp"
+        and not effective_kb_only
+        and not (tenant_config is not None and tenant_config.is_dynamic)
+    )
+    mcp_candidate_config: _tenant_config.TenantConfig | None = None
+    if tool_executor is None and use_mcp_backend:
+        mcp_candidate_config = tenant_config or _tenant_config.load_tenant_config(game_id=game_id)
+        if not bool(getattr(mcp_candidate_config, "enable_bqml", True)):
+            use_mcp_backend = False
+
     if tool_executor is not None:
         if not isinstance(tool_executor, ToolExecutorProtocol):
             raise TypeError(
@@ -1516,12 +1580,10 @@ def run_react_agent(
             or tenant_config
             or _tenant_config.load_tenant_config(game_id=game_id)
         )
-    elif (
-        active_backend == "mcp"
-        and not effective_kb_only
-        and not (tenant_config is not None and tenant_config.is_dynamic)
-    ):
-        resolved_tenant_config = tenant_config or _tenant_config.load_tenant_config(game_id=game_id)
+    elif use_mcp_backend:
+        resolved_tenant_config = mcp_candidate_config or _tenant_config.load_tenant_config(
+            game_id=game_id
+        )
         active_executor = McpToolAdapter(
             server_url=mcp_server_url,
             transport=mcp_transport,
@@ -1553,7 +1615,7 @@ def run_react_agent(
             memory_store=memory_store,
             actor_id=resolved_actor_id,
             game_id=game_id,
-            tenant_config=tenant_config,
+            tenant_config=mcp_candidate_config or tenant_config,
             dynamic_kb_docs=dynamic_kb_docs,
             kb_only=effective_kb_only,
         )

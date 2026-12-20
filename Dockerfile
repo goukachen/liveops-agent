@@ -16,6 +16,7 @@ COPY games/ ./games/
 COPY .streamlit/ ./.streamlit/
 COPY ai_demo/ ./ai_demo/
 COPY mcp_server/ ./mcp_server/
+COPY scripts/train_and_score_bqml.py ./scripts/train_and_score_bqml.py
 COPY dbt_project/models/marts/*.yml ./dbt_project/models/marts/
 
 EXPOSE 8080

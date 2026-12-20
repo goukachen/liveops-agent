@@ -37,6 +37,11 @@ except ImportError:
 SUPPORTED_LOOKBACK_DAYS: tuple[int, ...] = (7, 14, 30)
 DEFAULT_LOOKBACK_DAYS = 7
 
+BQML_QUERY_TO_TABLE: dict[str, str] = {
+    "kpi_forecast": "mart_ml_kpi_forecast",
+    "ml_churn_scores": "mart_ml_player_churn_scores",
+}
+
 ALLOWED_DASHBOARD_TABLES: frozenset[str] = frozenset(
     {
         "fct_daily_kpi_summary",
@@ -149,6 +154,8 @@ class DashboardBundle:
     )
     total_bytes_billed: int = 0
     section_errors: dict[str, str] = field(default_factory=dict)
+    bqml_enabled: bool = True
+    missing_bqml_tables: tuple[str, ...] = ()
 
 
 def _validate_project_id(project_id: str) -> str:
@@ -183,8 +190,10 @@ def build_dashboard_queries(
     project_id: str,
     game_id: str,
     days: int = DEFAULT_LOOKBACK_DAYS,
+    *,
+    enable_bqml: bool = True,
 ) -> dict[str, str]:
-    """Build and validate all read-only, partition-pruned, tenant-scoped dashboard SQL queries."""
+    """Build and validate read-only, partition-pruned, tenant-scoped dashboard SQL queries."""
     proj = _validate_project_id(project_id)
     gid = _validate_game_id(game_id)
     window_days = _validate_days(days)
@@ -365,6 +374,10 @@ LIMIT 10
 """.strip(),
     }
 
+    if not enable_bqml:
+        for bqml_query_key in BQML_QUERY_TO_TABLE:
+            raw_queries.pop(bqml_query_key, None)
+
     return {name: validate_read_only_sql(sql, proj) for name, sql in raw_queries.items()}
 
 
@@ -449,6 +462,38 @@ def _is_fatal_project_or_auth_error(exc: Exception) -> bool:
     )
 
 
+def _is_missing_table_error(exc: Exception) -> bool:
+    """Return True only when an exception indicates a missing table (never 403/auth errors)."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (401, 403):
+        return False
+    msg = str(exc).lower()
+    if any(
+        token in msg
+        for token in (
+            "permission denied",
+            "access denied",
+            "forbidden",
+            "unauthenticated",
+            "reauthentication",
+            "not found: project",
+            "not found: dataset",
+        )
+    ):
+        return False
+    if code == 404:
+        return True
+    return any(
+        token in msg
+        for token in (
+            "not found: table",
+            "was not found",
+            "not found",
+            "no such table",
+        )
+    )
+
+
 def _create_default_bq_client(project_id: str, bq_location: str) -> bigquery.Client:
     """Create a BigQuery client using ADC without hardcoded credentials."""
     return bigquery.Client(project=project_id, location=bq_location)
@@ -460,11 +505,13 @@ def load_dashboard_bundle(
     game_id: str = "chrono_quest",
     days: int = DEFAULT_LOOKBACK_DAYS,
     *,
+    enable_bqml: bool = True,
     client_factory: Callable[[str, str], bigquery.Client] | None = None,
     query_runner: Callable[[bigquery.Client, str], tuple[list[dict[str, Any]], int, int]]
     | None = None,
 ) -> DashboardBundle:
     """Load read-only LiveOps dashboard metrics with graceful degradation on missing env/tables."""
+    bqml_on = bool(enable_bqml)
     try:
         gid = _validate_game_id(game_id)
     except ValueError:
@@ -485,6 +532,7 @@ def load_dashboard_bundle(
             ),
             game_id=gid,
             days=window_days,
+            bqml_enabled=bqml_on,
         )
 
     try:
@@ -495,12 +543,13 @@ def load_dashboard_bundle(
             status_message="GCP_PROJECT_ID の形式が不正なため、ダッシュボードを読み込めません。",
             game_id=gid,
             days=window_days,
+            bqml_enabled=bqml_on,
         )
 
     location = str(bq_location or DEFAULT_BQ_LOCATION).strip() or DEFAULT_BQ_LOCATION
 
     try:
-        queries = build_dashboard_queries(proj, gid, window_days)
+        queries = build_dashboard_queries(proj, gid, window_days, enable_bqml=bqml_on)
     except Exception as exc:
         print(f"[Dashboard Warning] Failed to build SQL queries: {exc}", file=sys.stderr)
         return DashboardBundle(
@@ -508,6 +557,7 @@ def load_dashboard_bundle(
             status_message="ダッシュボード用 SQL の検証に失敗しました。",
             game_id=gid,
             days=window_days,
+            bqml_enabled=bqml_on,
         )
 
     factory = client_factory or _create_default_bq_client
@@ -524,10 +574,12 @@ def load_dashboard_bundle(
             ),
             game_id=gid,
             days=window_days,
+            bqml_enabled=bqml_on,
         )
 
     results: dict[str, list[dict[str, Any]]] = {}
     section_errors: dict[str, str] = {}
+    missing_bqml_set: set[str] = set()
     total_bytes_billed = 0
 
     def _run_one(item: tuple[str, str]) -> tuple[str, list[dict[str, Any]], int, Exception | None]:
@@ -553,6 +605,7 @@ def load_dashboard_bundle(
                 game_id=gid,
                 days=window_days,
                 section_errors={"kpi_daily": "データ未構築またはアクセス不可"},
+                bqml_enabled=bqml_on,
             )
         results["kpi_daily"] = []
         section_errors["kpi_daily"] = "データ未構築または取得スキップ"
@@ -572,9 +625,17 @@ def load_dashboard_bundle(
             print(f"[Dashboard Warning] Query '{name}' failed safely: {exc}", file=sys.stderr)
             results[name] = []
             section_errors[name] = "データ未構築または取得スキップ"
+            if bqml_on and name in BQML_QUERY_TO_TABLE and _is_missing_table_error(exc):
+                missing_bqml_set.add(BQML_QUERY_TO_TABLE[name])
         else:
             results[name] = rows
             total_bytes_billed += billed
+
+    missing_bqml_tables = (
+        tuple(tbl for tbl in BQML_QUERY_TO_TABLE.values() if tbl in missing_bqml_set)
+        if bqml_on
+        else ()
+    )
 
     core_failed = all(key in section_errors for key in _CORE_QUERY_KEYS)
     if core_failed:
@@ -588,14 +649,20 @@ def load_dashboard_bundle(
             days=window_days,
             total_bytes_billed=total_bytes_billed,
             section_errors=section_errors,
+            bqml_enabled=bqml_on,
+            missing_bqml_tables=missing_bqml_tables,
         )
 
     kpi_daily_df = _to_dataframe(results.get("kpi_daily", []), KPI_DAILY_COLUMNS)
-    kpi_forecast_df = _to_dataframe(results.get("kpi_forecast", []), KPI_FORECAST_COLUMNS)
+    kpi_forecast_df = (
+        _to_dataframe(results.get("kpi_forecast", []), KPI_FORECAST_COLUMNS)
+        if bqml_on
+        else pd.DataFrame(columns=list(KPI_FORECAST_COLUMNS))
+    )
     churn_dist_df = _to_dataframe(results.get("churn_distribution", []), CHURN_DIST_COLUMNS)
     high_risk_players_df = _merge_high_risk_players(
         results.get("high_risk_players", []),
-        results.get("ml_churn_scores", []),
+        results.get("ml_churn_scores", []) if bqml_on else [],
     )
     stage_metrics_df = _to_dataframe(results.get("stage_metrics", []), STAGE_METRICS_COLUMNS)
     appstore_ranking_df = _mask_string_columns(
@@ -634,6 +701,8 @@ def load_dashboard_bundle(
             appstore_ranking_df=appstore_ranking_df,
             total_bytes_billed=total_bytes_billed,
             section_errors=section_errors,
+            bqml_enabled=bqml_on,
+            missing_bqml_tables=missing_bqml_tables,
         )
 
     status: Literal["ready", "partial"] = "partial" if section_errors else "ready"
@@ -657,12 +726,15 @@ def load_dashboard_bundle(
         appstore_ranking_df=appstore_ranking_df,
         total_bytes_billed=total_bytes_billed,
         section_errors=section_errors,
+        bqml_enabled=bqml_on,
+        missing_bqml_tables=missing_bqml_tables,
     )
 
 
 __all__ = [
     "ALLOWED_DASHBOARD_TABLES",
     "APPSTORE_RANKING_COLUMNS",
+    "BQML_QUERY_TO_TABLE",
     "CHURN_DIST_COLUMNS",
     "DEFAULT_LOOKBACK_DAYS",
     "HIGH_RISK_PLAYER_COLUMNS",
