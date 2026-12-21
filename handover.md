@@ -9,11 +9,11 @@
 
 ---
 
-## 当前项目基线快照（2026-12-20）
+## 当前项目基线快照（2026-12-21）
 
-- **主干最新基线**：`main` @ `35894a9`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由、PR #42 弹窗式 BYOC / KB-only、PR #44 双视图 + 反谄媚 Prompt & 红队 Eval、PR #45 BYOC 可选 BQML 开关与自助训练、PR #46 多厂商 BYOK + 反 SSRF 传输层 + 每日配额熔断 & 7 日成本排行）。
-- **自动化验证基线（`main` @ `35894a9`）**：全量 `pytest` **625 passed**，离线 AI Eval（`evals/run_eval.py --mode offline --tier full`）**31/31 PASS**，`pre_review_check.py` / `ruff` / `pre-commit` 全绿。
-- **当前收尾分支**：`chore/v2-handover-tf-env-sync-and-httpx`（更新本交接文档、Terraform Cloud Run 环境变量防漂移与 `pyproject.toml` 显式声明 `httpx`）。
+- **主干最新基线**：`main` @ `7e79618`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由、PR #42 弹窗式 BYOC / KB-only、PR #44 双视图 + 反谄媚 Prompt & 红队 Eval、PR #45 BYOC 可选 BQML 开关与自助训练、PR #46 多厂商 BYOK + 反 SSRF 传输层 + 每日配额熔断 & 7 日成本排行、PR #47 V2 交接文档 + Cloud Run 环境变量防漂移 + `httpx` 显式声明）。
+- **自动化验证基线（`main` @ `7e79618`）**：全量 `pytest` **625 passed**，离线 AI Eval（`evals/run_eval.py --mode offline --tier full`）**31/31 PASS**，`pre_review_check.py` / `ruff` / `pre-commit` 全绿。
+- **当前文档收尾分支**：`docs/sync-v2-readme-and-platform-guide`（同步 V2 全量 `README.md` / Runbook / 归档横幅、新增中文综合指南 `docs/platform_guide.md` 与面向业务/管理层的中日双语业务说明文档 `docs/business_overview_zh.md` / `docs/business_overview_ja.md`）。
 - **生产双游戏 GCP 隔离环境（`asia-northeast1`）**：
   - 首款租户 `chrono_quest`（`<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）：生产数仓、BQML、Cloud Run 双服务最新 Revision 为 `liveops-agent-ui-00020-gj2` 与 `liveops-mcp-server-00012-j8l`（镜像 tag `35894a9`），已配置 `APP_EDITION=auto`、`DAILY_USER_QUERY_LIMIT=30` 与 `DAILY_PLATFORM_LLM_BUDGET_USD=5.0`；Google OIDC 登录（`/etc/liveops/secrets.toml` + `STREAMLIT_SECRETS_FILES`）、`--session-affinity` 与 `TENANT_PROJECT_OVERRIDES` 均已上线实测通过。
   - 第二款租户 `aether_chronicle`（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）：独立 GCP 项目、TFState 与全套 Terraform 资源（3 GCS 桶 / 4 BigQuery 数据集 / 3 SA / GitHub OIDC WIF）、45 天仿真数据、`dbt build --target prod`（194/194 PASS）、BQML 模型与 27/27 ML 测试、Slim CI `prod/manifest.json`、GitHub Environment Secrets 与跨项目只读 IAM 均已上线验证通过。
@@ -51,11 +51,15 @@
   - 在 `ai_demo/text_to_sql_demo.py` 抽象 5 厂商注册表（Gemini / DeepSeek / OpenAI / OpenRouter / Custom）、会话内存级 BYOK 与 IP 固定防重定向反 SSRF `httpx.Client` 传输层；
   - 在 `ai_demo/observability.py` 实现 `DAILY_USER_QUERY_LIMIT` 与 `DAILY_PLATFORM_LLM_BUDGET_USD` 每日配额熔断以及按 `game_id` / `actor_id`（哈希主体）聚合的 7 日成本排行；已部署至 Cloud Run `liveops-agent-ui-00020-gj2` / `liveops-mcp-server-00012-j8l`（镜像 tag `35894a9`），全量基线 **625 passed**、离线 Eval **31/31 PASS**。
 
+- `[已验证]` **V2 文档全景同步与中日文业务说明（分支 `docs/sync-v2-readme-and-platform-guide`）**：
+  - 同步 `README.md`、`docs/cloud_run_deployment.md`、`docs/multi_game_onboarding.md` 与 `docs/claude_code_v2_handoff.md` 归档横幅；
+  - 新增通俗综合指南 [`docs/platform_guide.md`](docs/platform_guide.md) 与面向制作人/运营/策划/CS 的中日双语业务说明文档 [`docs/business_overview_zh.md`](docs/business_overview_zh.md) / [`docs/business_overview_ja.md`](docs/business_overview_ja.md)。
+
 ---
 
 ## Next Step（下次开局直接执行）
 
-1. **合入本次收尾 PR**：审阅并合并分支 `chore/v2-handover-tf-env-sync-and-httpx` 至 `main`，本地同步：
+1. **合入本次文档分支 PR**：审阅并合并分支 `docs/sync-v2-readme-and-platform-guide` 至 `main`，本地同步：
    ```powershell
    git checkout main
    git pull --ff-only origin main

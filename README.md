@@ -13,6 +13,8 @@
 [![CI/CD](https://img.shields.io/badge/CI%2FCD-6_GitHub_Actions_Workflows_%2B_Slim_CI-2088FF?logo=githubactions)](.github/workflows/ci_dbt_slim.yml)
 
 > 📖 **クイックナビゲーション / Quick Navigation**  
+> - **💼 ビジネス価値・ゲーム運営活用ガイド（日本語・非エンジニア向け）**: [`docs/business_overview_ja.md`](docs/business_overview_ja.md)  
+> - **💼 业务价值与游戏运营使用指南（中文・面向制作人/运营/策划/CS）**: [`docs/business_overview_zh.md`](docs/business_overview_zh.md)  
 > - **🇨🇳 平台通俗详尽说明（中文・5 分钟上手 + 全景架构 + FAQ）**: [`docs/platform_guide.md`](docs/platform_guide.md)  
 > - **☁️ Cloud Run 生产托管・BYOK・配额与告警手册**: [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md)  
 > - **🎮 新游戏零代码接入指南（Terraform 路线 A / 弹窗 BYOC 路线 B）**: [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)  
@@ -334,6 +336,8 @@ liveops-agent/
 ├── reports/
 │   └── daily_report_2026-12-01.md                       # 生成済み日次 LiveOps 巡検レポート例
 └── docs/
+    ├── business_overview_ja.md                          # 🇯🇵 ビジネス価値・ゲーム運営活用ガイド（日本語・業務向け）
+    ├── business_overview_zh.md                          # 🇨🇳 业务价值与游戏运营使用指南（中文・业务向け）
     ├── platform_guide.md                                # 🇨🇳 プラットフォーム通俗詳尽ガイド（中文：業務利用者＋技術者向け）
     ├── cloud_run_deployment.md                          # 日本区 Cloud Run v2 本番ホスティング・BYOK・クォータ・アラート連携 Runbook
     ├── multi_game_onboarding.md                         # 日本区新ゲーム導入 Runbook（路線 A: Terraform 5 ステップ / 路線 B: 弹窗 BYOC）
