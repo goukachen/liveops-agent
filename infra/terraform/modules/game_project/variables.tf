@@ -292,3 +292,39 @@ variable "static_tenant_access_mode" {
     error_message = "static_tenant_access_mode must be either admin_only or all_readonly."
   }
 }
+
+variable "app_edition" {
+  type        = string
+  default     = "auto"
+  nullable    = false
+  description = "UI edition mode injected as APP_EDITION into liveops-agent-ui (auto, user, or developer)."
+
+  validation {
+    condition     = contains(["auto", "user", "developer"], var.app_edition)
+    error_message = "app_edition must be one of: auto, user, developer."
+  }
+}
+
+variable "daily_user_query_limit" {
+  type        = number
+  default     = 0
+  nullable    = false
+  description = "Optional daily per-user query quota injected as DAILY_USER_QUERY_LIMIT into liveops-agent-ui when > 0 (0 disables limit)."
+
+  validation {
+    condition     = var.daily_user_query_limit >= 0 && floor(var.daily_user_query_limit) == var.daily_user_query_limit
+    error_message = "daily_user_query_limit must be a non-negative integer."
+  }
+}
+
+variable "daily_platform_llm_budget_usd" {
+  type        = number
+  default     = 0
+  nullable    = false
+  description = "Optional daily platform LLM USD budget cap injected as DAILY_PLATFORM_LLM_BUDGET_USD into liveops-agent-ui when > 0 (0 disables cap)."
+
+  validation {
+    condition     = var.daily_platform_llm_budget_usd >= 0
+    error_message = "daily_platform_llm_budget_usd must be non-negative."
+  }
+}

@@ -13,6 +13,7 @@ agent = [
     "google-cloud-bigquery",
     "google-cloud-storage",
     "google-genai",
+    "httpx",
     "mcp>=1.6.0,<2",
     "openai",
     "pandas",

@@ -29,4 +29,7 @@ module "game_project" {
   enable_oidc_login                       = var.enable_oidc_login
   admin_emails                            = var.admin_emails
   static_tenant_access_mode               = var.static_tenant_access_mode
+  app_edition                             = var.app_edition
+  daily_user_query_limit                  = var.daily_user_query_limit
+  daily_platform_llm_budget_usd           = var.daily_platform_llm_budget_usd
 }

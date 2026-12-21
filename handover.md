@@ -9,12 +9,13 @@
 
 ---
 
-## 当前项目基线快照（2026-12-15）
+## 当前项目基线快照（2026-12-20）
 
-- **主干最新基线**：`main` @ `27e37a7`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由）。
-- **待合并功能分支**：`feat/byoc-onboarding-modal-dialog`（尚未合入 `main`；已完成 `@st.dialog` 原生弹窗重构、3 分区 `運用・FinOps` 精简、非管理员 OIDC 防宿主回退 + 纯知识库模式 KB-only、以及高对比度红色实时必填校验，全量门禁 **521 passed** 且已部署至 Cloud Run Revision `liveops-agent-ui-00018-fkc`）。
+- **主干最新基线**：`main` @ `35894a9`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由、PR #42 弹窗式 BYOC / KB-only、PR #44 双视图 + 反谄媚 Prompt & 红队 Eval、PR #45 BYOC 可选 BQML 开关与自助训练、PR #46 多厂商 BYOK + 反 SSRF 传输层 + 每日配额熔断 & 7 日成本排行）。
+- **自动化验证基线（`main` @ `35894a9`）**：全量 `pytest` **625 passed**，离线 AI Eval（`evals/run_eval.py --mode offline --tier full`）**31/31 PASS**，`pre_review_check.py` / `ruff` / `pre-commit` 全绿。
+- **当前收尾分支**：`chore/v2-handover-tf-env-sync-and-httpx`（更新本交接文档、Terraform Cloud Run 环境变量防漂移与 `pyproject.toml` 显式声明 `httpx`）。
 - **生产双游戏 GCP 隔离环境（`asia-northeast1`）**：
-  - 首款租户 `chrono_quest`（`<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）：生产数仓、BQML、Cloud Run 双服务（`liveops-agent-ui` + `liveops-mcp-server`）、Google OIDC 登录（`/etc/liveops/secrets.toml` + `STREAMLIT_SECRETS_FILES`）、`--session-affinity` 与 `TENANT_PROJECT_OVERRIDES` 均已上线实测通过。
+  - 首款租户 `chrono_quest`（`<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）：生产数仓、BQML、Cloud Run 双服务最新 Revision 为 `liveops-agent-ui-00020-gj2` 与 `liveops-mcp-server-00012-j8l`（镜像 tag `35894a9`），已配置 `APP_EDITION=auto`、`DAILY_USER_QUERY_LIMIT=30` 与 `DAILY_PLATFORM_LLM_BUDGET_USD=5.0`；Google OIDC 登录（`/etc/liveops/secrets.toml` + `STREAMLIT_SECRETS_FILES`）、`--session-affinity` 与 `TENANT_PROJECT_OVERRIDES` 均已上线实测通过。
   - 第二款租户 `aether_chronicle`（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）：独立 GCP 项目、TFState 与全套 Terraform 资源（3 GCS 桶 / 4 BigQuery 数据集 / 3 SA / GitHub OIDC WIF）、45 天仿真数据、`dbt build --target prod`（194/194 PASS）、BQML 模型与 27/27 ML 测试、Slim CI `prod/manifest.json`、GitHub Environment Secrets 与跨项目只读 IAM 均已上线验证通过。
 
 ---
@@ -36,19 +37,34 @@
 - `[已验证]` **第二款游戏 `aether_chronicle` 独立 GCP 项目上线与运行时跨项目路由（PR #40、PR #41）**：
   - `games/registry.yaml` 与 `dbt_project/seeds/dim_games_seed.csv` 1:1 启用 `aether_chronicle: true`；
   - `ai_demo/tenant_config.py` 新增运行时环境变量 `TENANT_PROJECT_OVERRIDES`（严格正则校验，优先级 `BYOC > TENANT_PROJECT_OVERRIDES > GCP_PROJECT_ID`），Dashboard / Copilot / ReAct / Fast Mode 全链路透明路由并在跨项目时自动切回本地隔离执行器；已在真实 Cloud Run 切换内置 `Aether Chronicle (組込)` 实测通过。
-- `[已验证]` **弹窗式 BYOC、3 分区 FinOps、非管理员防宿主回退与纯知识库模式（分支 `feat/byoc-onboarding-modal-dialog`，待合并 PR）**：
+- `[已验证]` **弹窗式 BYOC、3 分区 FinOps、非管理员防宿主回退与纯知识库模式（PR #42 `feat/byoc-onboarding-modal-dialog`，`main` @ `47860c7`）**：
   - BYOC 迁入 Streamlit 1.68 原生 `@st.dialog(..., width="large")`（点击左侧栏原地弹出不切走当前视图），`運用・FinOps` 精简为 3 分区（コスト・稼働監視 / セキュリティ・指標辞書 / 長期メモリ管理）；
   - Step 2 拆分为 `BigQuery 接続モード` 与 `ナレッジベース専用モード（BigQuery クエリなし）`，非管理员 OIDC 用户在 BigQuery 模式强制必填 `GCP Project ID` 且严禁回退宿主 `GCP_PROJECT_ID`，纯知识库模式 Dashboard 与 Copilot 全链路零 BigQuery 调用；
-  - 弹窗全面升级高对比度步骤徽章、红色 `:red[*]` 必填标识与 `live="300ms"` 内联实时校验；全量门禁 **521 passed**，`pre_review_check.py` / `ruff` / `pre-commit` 全绿，已部署至 Cloud Run `liveops-agent-ui-00018-fkc`。
-- `[草稿]` **V2 下一阶段产品化演进（交接至 Claude Code 继续）**：详见 [`docs/claude_code_v2_handoff.md`](docs/claude_code_v2_handoff.md)（1. 用户版/开发者版双视图 + 反谄媚 Prompt & 红队 Eval；2. BQML 用户开关 + 缺失/费用警告 + 后台一键训练/SQL 复制；3. 多厂商自选模型 / BYOK + 每日配额熔断）。
+  - 弹窗全面升级高对比度步骤徽章、红色 `:red[*]` 必填标识与 `live="300ms"` 内联实时校验；已在 Cloud Run 上线并合入 `main`。
+- `[已验证]` **V2-1：用户版/开发者版双视图 + 反谄媚 Prompt & 红队 Eval（PR #44 `feat/user-dev-edition-and-anti-sycophancy`，`main` @ `8d391c3`）**：
+  - 新增 `APP_EDITION`（`auto` | `user` | `developer`）：`auto` 模式下 OIDC 普通用户默认极简用户版（隐藏 `運用・FinOps`、调试侧边栏与 SQL/Tool Trace 脚注），管理员默认开发者版并支持侧边栏切换预览；OIDC 关闭时保持开发者版零回归；
+  - 在 `ai_demo/react_liveops_agent.py` 与 `ai_demo/text_to_sql_demo.py` 加固反谄媚系统提示词（核验前提、矛盾反证、双面输出、低温度），并扩充红队诱导用例至离线 AI Eval **31/31 PASS**。
+- `[已验证]` **V2-2：BYOC 可选 BQML 开关与双路径自助训练（PR #45 `feat/byoc-bqml-toggle-and-self-service-training`，`main` @ `0eeecce`）**：
+  - `DynamicTenantRecord` 新增 `enable_bqml: bool = True`（向后兼容旧 `config.json`），关闭时跳过 `mart_ml_*` 查询与预测卡片；
+  - 新增 `ai_demo/bqml_self_service.py` 与后台任务支持（路径 A：确认费用与写入后后台执行 `scripts/train_and_score_bqml.py`；路径 B：替换 `project_id` 的纯 BigQuery ML SQL 复制与 Console 跳转），并在 `Dockerfile` 同步打包训练脚本依赖。
+- `[已验证]` **V2-3：多厂商 BYOK、反 SSRF 传输层、每日配额熔断与 7 日成本排行（PR #46 `feat/multi-llm-provider-byok-and-quota-guard`，`main` @ `35894a9`）**：
+  - 在 `ai_demo/text_to_sql_demo.py` 抽象 5 厂商注册表（Gemini / DeepSeek / OpenAI / OpenRouter / Custom）、会话内存级 BYOK 与 IP 固定防重定向反 SSRF `httpx.Client` 传输层；
+  - 在 `ai_demo/observability.py` 实现 `DAILY_USER_QUERY_LIMIT` 与 `DAILY_PLATFORM_LLM_BUDGET_USD` 每日配额熔断以及按 `game_id` / `actor_id`（哈希主体）聚合的 7 日成本排行；已部署至 Cloud Run `liveops-agent-ui-00020-gj2` / `liveops-mcp-server-00012-j8l`（镜像 tag `35894a9`），全量基线 **625 passed**、离线 Eval **31/31 PASS**。
 
 ---
 
 ## Next Step（下次开局直接执行）
 
-1. **先合并当前待合 PR**：在 GitHub 将 `feat/byoc-onboarding-modal-dialog`（PR #42）合并入 `main`，并在本地同步：
+1. **合入本次收尾 PR**：审阅并合并分支 `chore/v2-handover-tf-env-sync-and-httpx` 至 `main`，本地同步：
    ```powershell
    git checkout main
    git pull --ff-only origin main
    ```
-2. **启动 V2 阶段开发（推荐使用 Claude Code）**：阅读 [`AGENTS.md`](AGENTS.md) 与 [`docs/claude_code_v2_handoff.md`](docs/claude_code_v2_handoff.md)，按推荐顺序逐个切出独立功能分支推进（首推 **V2-1：用户版/开发者版双视图 + 反谄媚 Prompt & 红队 Eval**），每个 PR 均须通过 `uv run python scripts/pre_review_check.py`（`exit_code == 0`）与 `uv run pre-commit run --all-files`。
+2. **对齐 GitHub Environment `chrono_quest` 的 GCP Project Secret 与 Terraform 环境变量防漂移**：
+   - 在 GitHub Repository Settings → Environments → `chrono_quest` 中核对并对齐 `GCP_PROJECT_ID` Secret（对应占位符 `<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`，严禁写入仓库代码或文档）；
+   - 执行 `infra/terraform/games/chrono_quest/` 变更前，通过 `-var` 或本地 `.tfvars` 显式传入当前生产值 `app_edition="auto"`、`daily_user_query_limit=30`、`daily_platform_llm_budget_usd=5.0`，确认 `terraform plan` 不会将 Cloud Run `liveops-agent-ui` 的运行时配额与视图环境变量回退漂移。
+3. **处理遗留知识库自动更新 PR（#24 / #43）**：逐一检查这两个自动生成的 KB PR diff，确认内容准确性与脱敏合规后决定合并、rebase 或关闭清理。
+4. **后续演进方向**：
+   - 按需手动触发 `.github/workflows/eval_live_manual.yml` 复测多厂商模型在线 Eval 与反谄媚红队表现；
+   - 按 [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md) 推进后续新游戏租户零代码侵入接入；
+   - 评估将每日配额熔断与 7 日成本汇总接入 `daily_liveops_report.yml` 主动告警，并持续推进 Checkov / TFLint 静态基线收敛。

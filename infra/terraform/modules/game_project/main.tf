@@ -717,6 +717,27 @@ resource "google_cloud_run_v2_service" "agent_ui" {
         value = google_storage_bucket.ai_workspace.name
       }
 
+      env {
+        name  = "APP_EDITION"
+        value = var.app_edition
+      }
+
+      dynamic "env" {
+        for_each = var.daily_user_query_limit > 0 ? [1] : []
+        content {
+          name  = "DAILY_USER_QUERY_LIMIT"
+          value = tostring(var.daily_user_query_limit)
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.daily_platform_llm_budget_usd > 0 ? [1] : []
+        content {
+          name  = "DAILY_PLATFORM_LLM_BUDGET_USD"
+          value = tostring(var.daily_platform_llm_budget_usd)
+        }
+      }
+
       dynamic "env" {
         for_each = var.enable_iap ? [1] : []
         content {

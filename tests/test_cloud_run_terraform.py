@@ -40,6 +40,9 @@ CLOUD_RUN_VARIABLES: tuple[str, ...] = (
     "enable_oidc_login",
     "admin_emails",
     "static_tenant_access_mode",
+    "app_edition",
+    "daily_user_query_limit",
+    "daily_platform_llm_budget_usd",
 )
 
 CLOUD_RUN_OUTPUTS: tuple[str, ...] = (
@@ -171,6 +174,27 @@ def test_cloud_run_variables_defaults_validations_and_length(tf_dir: Path) -> No
     assert 'default     = "admin_only"' in mode_block
     assert '"admin_only"' in mode_block
     assert '"all_readonly"' in mode_block
+
+    edition_block = _extract_hcl_block(vars_tf, r'variable\s+"app_edition"\s*\{')
+    assert re.search(r"type\s*=\s*string\b", edition_block)
+    assert 'default     = "auto"' in edition_block
+    assert re.search(r"nullable\s*=\s*false\b", edition_block)
+    assert 'contains(["auto", "user", "developer"], var.app_edition)' in edition_block
+
+    query_limit_block = _extract_hcl_block(vars_tf, r'variable\s+"daily_user_query_limit"\s*\{')
+    assert re.search(r"type\s*=\s*number\b", query_limit_block)
+    assert re.search(r"default\s*=\s*0\b", query_limit_block)
+    assert re.search(r"nullable\s*=\s*false\b", query_limit_block)
+    assert (
+        "var.daily_user_query_limit >= 0 && floor(var.daily_user_query_limit) == "
+        "var.daily_user_query_limit" in query_limit_block
+    )
+
+    budget_block = _extract_hcl_block(vars_tf, r'variable\s+"daily_platform_llm_budget_usd"\s*\{')
+    assert re.search(r"type\s*=\s*number\b", budget_block)
+    assert re.search(r"default\s*=\s*0\b", budget_block)
+    assert re.search(r"nullable\s*=\s*false\b", budget_block)
+    assert "var.daily_platform_llm_budget_usd >= 0" in budget_block
 
 
 @pytest.mark.parametrize(
@@ -396,6 +420,17 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     assert 'value = "${google_cloud_run_v2_service.mcp_server[0].uri}/mcp"' in ui_block
     assert 'name  = "AI_WORKSPACE_BUCKET"' in ui_block
     assert "value = google_storage_bucket.ai_workspace.name" in ui_block
+    assert 'name  = "APP_EDITION"' in ui_block
+    assert "value = var.app_edition" in ui_block
+    assert "APP_EDITION" not in mcp_block
+    assert "var.daily_user_query_limit > 0 ? [1] : []" in ui_block
+    assert 'name  = "DAILY_USER_QUERY_LIMIT"' in ui_block
+    assert "value = tostring(var.daily_user_query_limit)" in ui_block
+    assert "DAILY_USER_QUERY_LIMIT" not in mcp_block
+    assert "var.daily_platform_llm_budget_usd > 0 ? [1] : []" in ui_block
+    assert 'name  = "DAILY_PLATFORM_LLM_BUDGET_USD"' in ui_block
+    assert "value = tostring(var.daily_platform_llm_budget_usd)" in ui_block
+    assert "DAILY_PLATFORM_LLM_BUDGET_USD" not in mcp_block
     assert "google_secret_manager_secret.gemini_api_key[0].secret_id" in ui_block
     assert "google_secret_manager_secret.deepseek_api_key[0].secret_id" in ui_block
     assert 'version = "latest"' in ui_block
