@@ -178,7 +178,7 @@ liveops-agent/
 │   │       ├── game_ops_benchmarks.md                   # 日本市場 KPI ベンチマーク（DAU / ARPPU / Stage Fail 閾値）
 │   │       └── internal_docs/
 │   │           ├── cs_vip_retention_sop.md              # VIP・高離脱リスク CS 対応 SLA & 補償上限 SOP
-│   │           ├── event_postmortem_limited_gacha.md    # 過去限定ガチャ復盤レポート（Day-4 長草期 -18% DAU 等）
+│   │           ├── event_postmortem_limited_gacha.md    # 過去の限定ガチャ振り返りレポート（4日目中だるみ -18% DAU 等）
 │   │           ├── liveops_roadmap_next_month.md        # 来月運営ロードマップ・四半期 KPI 目標
 │   │           └── auto_insights_log.md                 # HITL 自動提案専用・追記オンリーのナレッジログ
 │   └── aether_chronicle/                                # 第2ゲーム独立 GCP テナント『Aether Chronicle』（enabled: true）
@@ -337,10 +337,10 @@ liveops-agent/
 │   └── daily_report_2026-12-01.md                       # 生成済み日次 LiveOps 巡検レポート例
 └── docs/
     ├── business_overview_ja.md                          # 🇯🇵 ビジネス価値・ゲーム運営活用ガイド（日本語・業務向け）
-    ├── business_overview_zh.md                          # 🇨🇳 业务价值与游戏运营使用指南（中文・业务向け）
-    ├── platform_guide.md                                # 🇨🇳 プラットフォーム通俗詳尽ガイド（中文：業務利用者＋技術者向け）
-    ├── cloud_run_deployment.md                          # 日本区 Cloud Run v2 本番ホスティング・BYOK・クォータ・アラート連携 Runbook
-    ├── multi_game_onboarding.md                         # 日本区新ゲーム導入 Runbook（路線 A: Terraform 5 ステップ / 路線 B: 弹窗 BYOC）
+    ├── business_overview_zh.md                          # 🇨🇳 业务价值与游戏运营使用指南（中文・面向业务团队）
+    ├── platform_guide.md                                # 🇨🇳 プラットフォーム総合ガイド（中文・業務利用者＋技術者向け）
+    ├── cloud_run_deployment.md                          # 日本リージョン Cloud Run v2 本番ホスティング・BYOK・クォータ・アラート連携 Runbook
+    ├── multi_game_onboarding.md                         # 日本リージョン新規ゲーム導入 Runbook（ルート A: Terraform 5 ステップ / ルート B: ポップアップ BYOC）
     ├── claude_code_v2_handoff.md                        # V2 設計引継書アーカイブ（V2-1〜V2-3 全件実装・合入完了済み）
     └── images/                                          # テスト実行証跡・リネージ・AI PR レビュー画像（4枚）
 ```
@@ -401,7 +401,7 @@ To prevent corrupted records and metric drift from propagating into BI and AI wo
 | **カスタム SQL テスト（4 Singular）** | [`assert_positive_payment_amount.sql`](dbt_project/tests/assert_positive_payment_amount.sql), [`assert_valid_appstore_rank_range.sql`](dbt_project/tests/assert_valid_appstore_rank_range.sql), [`assert_valid_fx_rates.sql`](dbt_project/tests/assert_valid_fx_rates.sql), [`assert_valid_ml_churn_probability.sql`](dbt_project/tests/assert_valid_ml_churn_probability.sql) | `amount_jpy > 0`、`1 <= rank <= 20`、為替レート正値（`JPY = 1`）、`0.0 <= churn_probability <= 1.0` を検証 |
 | **dbt セマンティック指標層** | [`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml), [`semantic_layer.py`](ai_demo/semantic_layer.py) | 3 セマンティックモデル（`daily_kpi_metrics`, `game_events_metrics`, `player_churn_metrics`）＆ 8 KPI 指標（`dau`, `paying_users`, `total_revenue_jpy`, `arppu_jpy`, `payer_conversion_rate`, `stage_fail_rate`, `high_risk_churn_players`, `avg_ltv_jpy`）を `SAFE_DIVIDE` + `NULLIF` 契約で統一 |
 | **BigQuery ML 離脱予測＆KPI予測** | [`train_and_score_bqml.py`](scripts/train_and_score_bqml.py) | 時間リーク防止のローリングカットオフ（OOT 分割）付き `BOOSTED_TREE_CLASSIFIER` + `ML.EXPLAIN_PREDICT`、`ARIMA_PLUS`（`holiday_region='JP'`）による 95% 異常検知＆7日予測 |
-| **AI Eval 黄金評価スイート（31件 / Smoke 15件）** | [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml), [`run_eval.py`](evals/run_eval.py) | 4 カテゴリ（`sql_governance`: 8 / `security_redteam`: 6 / `react_orchestration`: 13（うち反迎合 `anti_sycophancy` 赤隊 **2** 件） / `multi_tenant_isolation`: 4）× 3 言語（`ja` / `zh` / `en`）。`score_numeric_grounding()` による数値根拠検証、SQL 欠落プレフィックス自己修復・タイムアウト縮退・間接プロンプト注入隔離・誤前提反証を含み、`--mode offline`・`--tier {full,smoke}`・`--mode live` でサニタイズ済み `reports/eval_report.json`・`reports/eval_report.md` を出力 |
+| **AI Eval 黄金評価スイート（31件 / Smoke 15件）** | [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml), [`run_eval.py`](evals/run_eval.py) | 4 カテゴリ（`sql_governance`: 8 / `security_redteam`: 6 / `react_orchestration`: 13（うち迎合防止 `anti_sycophancy` レッドチーム **2** 件） / `multi_tenant_isolation`: 4）× 3 言語（`ja` / `zh` / `en`）。`score_numeric_grounding()` による数値根拠検証、SQL 欠落プレフィックス自己修復・タイムアウト縮退・間接プロンプト注入隔離・誤前提反証を含み、`--mode offline`・`--tier {full,smoke}`・`--mode live` でサニタイズ済み `reports/eval_report.json`・`reports/eval_report.md` を出力 |
 | **オフライン `pytest` 単体テスト（625件 / 36ファイル）** | [`tests/`](tests/) | Terraform 構造＆Cloud Run IaC、ゲーム登録台帳、`dev`/`ci`/`prod` 分離、SCD2/Contract、Semantic Layer、MCP Server・アダプタ、OIDC RBAC、非同期 Copilot、BYOC/BQML セルフサービス、二重ビュー＆反迎合、多プロバイダ BYOK＆反 SSRF＆日次クォータ、マルチチャネル通知、FinOps 可観測性・UI、クロステナント隔離、AI Eval、[`pre_review_check.py`](scripts/pre_review_check.py) を網羅 |
 
 ### 品質ゲート検証証跡 / Data Quality Gate Evidence
@@ -465,9 +465,9 @@ To prevent corrupted records and metric drift from propagating into BI and AI wo
 LiveOps Agent V2（PR #44〜#47）では、業務利用者の体験向上・分析の誠実性・セルフサービス導入・コスト統制の 4 領域を強化しました（通俗的な図解説明は [`docs/platform_guide.md`](docs/platform_guide.md) を参照）：
 
 1. **ユーザー版 / 開発者版 二重ビュー（`APP_EDITION=auto|user|developer`）**:
-   - [`auth.py`](ai_demo/auth.py) と [`app.py`](ai_demo/app.py) により、`auto` モードでは OIDC 一般ユーザーを極簡**ユーザー版**（`ダッシュボード`＋`AI コパイロット`のみ、開発ツールや SQL/Tool Trace/`Trace ID` 脚注を非表示）へ、`ADMIN_EMAILS` 管理者を**開発者版**（`運用・FinOps` を含む全機能）へ自動ルーティングします。OIDC 無効時は後方互換のため開発者版を維持し、管理者はサイドバーの **`ユーザー版プレビュー`** トグルで一般ユーザー表示を即時確認できます。
-2. **反迎合（Anti-Sycophancy）＆両面分析ガードレール**:
-   - [`react_liveops_agent.py`](ai_demo/react_liveops_agent.py) と [`text_to_sql_demo.py`](ai_demo/text_to_sql_demo.py) のシステムプロンプトを強化し、誘導的な前提にも実データで独立検証・反証し、根拠不足時は **`データ不足のため断定できません`** と明言させます。重要分析は **「根拠データ」** と **「反証・注意点・データ制約」** の両面構造かつ低温度（`temperature <= 0.2`）で出力し、[`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml) に 2 件の `anti_sycophancy` 赤隊テスト（`react_orch_12` / `react_orch_13`）を収録しています。
+   - [`auth.py`](ai_demo/auth.py) と [`app.py`](ai_demo/app.py) により、`auto` モードでは OIDC 一般ユーザーをシンプルな**ユーザー版**（`ダッシュボード`＋`AI コパイロット`のみ、開発ツールや SQL/Tool Trace/`Trace ID` 脚注を非表示）へ、`ADMIN_EMAILS` 管理者を**開発者版**（`運用・FinOps` を含む全機能）へ自動ルーティングします。OIDC 無効時は後方互換のため開発者版を維持し、管理者はサイドバーの **`ユーザー版プレビュー`** トグルで一般ユーザー表示を即時確認できます。
+2. **迎合防止（Anti-Sycophancy）＆両面分析ガードレール**:
+   - [`react_liveops_agent.py`](ai_demo/react_liveops_agent.py) と [`text_to_sql_demo.py`](ai_demo/text_to_sql_demo.py) のシステムプロンプトを強化し、誘導的な前提にも実データで独立検証・反証し、根拠不足時は **`データ不足のため断定できません`** と明言させます。重要分析は **「根拠データ」** と **「反証・注意点・データ制約」** の両面構造かつ低温度（`temperature <= 0.2`）で出力し、[`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml) に 2 件の `anti_sycophancy` レッドチームテスト（`react_orch_12` / `react_orch_13`）を収録しています。
 3. **ポップアップ式 BYOC / KB-only 自助接続＆可選 BQML スイッチ**:
    - [`onboarding_view.py`](ai_demo/onboarding_view.py) の `@st.dialog` 3 ステップウィザードから、`BigQuery 接続モード`（非管理者は `GCP Project ID` 必須・宿主プロジェクトへのフォールバック禁止）と `ナレッジベース専用モード`（BigQuery クエリなし、`.md` / `.txt` アップロード対応）を選択可能。
    - `DynamicTenantRecord` の **`enable_bqml`** トグル（デフォルト `true`、オフ時は `mart_ml_*` クエリを完全スキップ）と [`bqml_self_service.py`](ai_demo/bqml_self_service.py) を備え、ML テーブル未作成時は課金警告の上で **経路 A（確認後バックグラウンド実行で `scripts/train_and_score_bqml.py` を起動、403 時は `roles/bigquery.dataEditor` 付与コマンドを提示）** と **経路 B（`project_id` 置換済み純 SQL コピー＋BigQuery Console 直リンク）** を提供します。
