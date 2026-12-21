@@ -1,6 +1,14 @@
 # 日本区新游戏零代码侵入接入 Runbook（Multi-Game Onboarding Guide）
 
-本文档定义 `liveops-agent` 平台在日本区（`asia-northeast1`）**「每游戏独立 GCP 项目（Per-Game GCP Project Isolation）」**架构下，接入新游戏租户（零修改 `ai_demo/`、`mcp_server/`、`dbt_project/models/` 核心逻辑）的标准操作手册，并附带第二款演练游戏 **《Aether Chronicle》（`aether_chronicle`）** 的当前状态对照与云端激活指引。
+本文档定义 `liveops-agent` 平台在日本区（`asia-northeast1`）接入新游戏的**两条标准路线**——企业级 **路线 A（独立 GCP 项目 + Terraform 5 步标准接入）**与轻量自助 **路线 B（UI 弹窗式 BYOC / KB-only 零代码接入）**，并附带第二款已上线游戏 **《Aether Chronicle》（`aether_chronicle`）** 的对照记录。
+
+| 对比维度 | 路线 A：独立 GCP 项目 + Terraform（企业级标准） | 路线 B：UI 弹窗式 BYOC / KB-only（自助轻量接入） |
+| :--- | :--- | :--- |
+| **适用人群** | 数据工程 / 平台管理员（需上线完整 ELT + CI/CD + 每日巡检） | 游戏运营 / PM / 分析师（快速接入自有 BigQuery 或纯文档问答） |
+| **是否需要改仓库 / 提 PR** | 需要新增 `infra/terraform/games/<game_id>/`、`games/<game_id>/` 等配置 | **完全零代码、零 PR**，在 UI 左侧栏 `@st.dialog` 弹窗内 3 步完成 |
+| **是否必须拥有 BigQuery** | 是（每游戏独立 GCP 项目，含完整 4 层 dbt 数仓） | 可选：支持 **`BigQuery 接続モード`** 或 **`ナレッジベース専用モード（KB-only）`** |
+| **BQML 预测与训练** | 由 `scripts/train_and_score_bqml.py` 纳入冷启动流水线 | 支持 **`enable_bqml` 可选开关**；缺表时提供后台一键训练 / 纯 SQL 复制双路径 |
+| **数据与账号隔离** | 独立 GCP 项目 + 独立 WIF + GitHub Environment | 存储于 `ai_workspace`，按 Google OIDC `uid_<16hex>` 实施 `owner`/`member` RBAC |
 
 ---
 
@@ -21,7 +29,7 @@
 
 ---
 
-## 1. 新游戏 5 步标准接入清单
+## 1. 路线 A：新游戏 5 步标准接入清单（独立 GCP 项目 + Terraform）
 
 以下示例以接入新游戏 `<game_id>`（显示名 `<Display Name>`，如 `star_odyssey` / `"Star Odyssey"`）为例，**第 1～4 步可全部在本地离线演练完成**，第 5 步用于正式开通真实 GCP 云端环境。
 
@@ -206,6 +214,31 @@
    ```
 5. **按需启动租户专属 AI Agent / MCP Server**：
    - 本地或容器化运行时只需指定 `GAME_ID=<game_id>` 与 `GCP_PROJECT_ID=<YOUR_NEW_GAME_GCP_PROJECT_ID>`（可选 `TOOL_BACKEND=mcp` 启动 [`mcp_server`](../mcp_server/)），无需改动任何业务代码。
+
+---
+
+## 1.5 路线 B：UI 弹窗式自助 BYOC / KB-only 零代码接入（含可选 BQML 预测开关）
+
+当业务团队希望**不改动 Git 仓库、不跑 Terraform**、直接在浏览器端接入新游戏时，可通过 [`ai_demo/onboarding_view.py`](../ai_demo/onboarding_view.py) 提供的 **原生 `@st.dialog` 3 步连接向导弹窗** 自助完成接入（入口位于左侧栏游戏切换区；首次无租户登录时页面会直接引导「最初のゲームを接続」）：
+
+1. **Step 1：基础信息**
+   - 填写游戏显示名、`game_id`（小写蛇形命名）与运营阈值（带 `live="300ms"` 内联实时校验与红色必填提示）。
+2. **Step 2：选择数据连接模式（二选一）**
+   - **`BigQuery 接続モード（GCP Project ID 必須）`**：
+     - 填入目标游戏的 `<YOUR_GCP_PROJECT_ID>`（开启 Google OIDC 时，非管理员**必须显式填写且严禁回退宿主 `GCP_PROJECT_ID`**）；
+     - 向导会展示精确的只读授权提示命令（给运行 SA 授予 `roles/bigquery.dataViewer` 与 `roles/bigquery.jobUser`），并可一键测试 `analytics_marts` 核心表连通性；
+     - **可选 BQML 预测开关（`enable_bqml`，默认开启）**：
+       - **关闭**时，Dashboard 与 Copilot 完全跳过 `mart_ml_player_churn_scores` / `mart_ml_kpi_forecast` 查询与预测卡片，直接降低 BigQuery 扫描费用；
+       - **开启**但目标项目尚缺 ML 表时，Dashboard 会弹出纯日语黄色警告（含 BQML 计费透明说明）并提供双路径自助启用（[`ai_demo/bqml_self_service.py`](../ai_demo/bqml_self_service.py)）：
+         - **路径 A（一键后台训练）**：勾选费用与写入确认后，复用后台线程池执行 `scripts/train_and_score_bqml.py`；若返回 `403 Permission Denied`，页面会自动给出精确单行 `roles/bigquery.dataEditor` 数据集授权命令；
+         - **路径 B（纯只读合规用户）**：折叠区提供已自动替换 `project_id` 的纯 BigQuery ML SQL 一键复制按钮与 BigQuery Console 直达链接。
+   - **`ナレッジベース専用モード（BigQuery クエリなし）`（KB-only）**：
+     - 无需任何 GCP / BigQuery 权限或表结构，Dashboard 与 Copilot 全链路执行 **0 次 BigQuery 查询**，仅基于租户专属文档回答问题。
+3. **Step 3：上传租户知识库与权限共享**
+   - 支持直接上传该游戏的 `.md` / `.txt` 文档（如 KPI 基线、活动复盘、CS SOP），落盘于隔离命名空间；
+   - 创建人自动成为租户 `owner`（写入不可逆哈希 `uid_<sha256[:16]>`，绝不落盘明文邮箱），可按需将协作同事加入只读共享成员（`member_ids`）。
+
+> **安全边界提示**：路线 B 生成的动态租户配置兼容旧版 `config.json`（缺失 `enable_bqml` 时默认 `true`），并且非管理员无法查看或修改他人创建的租户、内置静态租户（当 `STATIC_TENANT_ACCESS_MODE=admin_only` 时）或历史无 `owner_id` 租户。
 
 ---
 

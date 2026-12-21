@@ -7,33 +7,39 @@
 [![Google Cloud](https://img.shields.io/badge/Cloud-GCP_%7C_BigQuery_%7C_BQML_%7C_GCS_%7C_Cloud_Run-4285F4?logo=googlecloud)](infra/terraform/games/chrono_quest/)
 [![dbt-bigquery](https://img.shields.io/badge/ELT-dbt--bigquery_%28dev%2Fci%2Fprod%29-FF694B?logo=dbt)](dbt_project/dbt_project.yml)
 [![Tooling](https://img.shields.io/badge/Tooling-uv_%2B_pre--commit_%2B_Compose-261230)](pyproject.toml)
-[![AI Agent](https://img.shields.io/badge/AI_Agent-Bounded_ReAct_%28Gemini_%2B_DeepSeek%29-00A67E)](ai_demo/react_liveops_agent.py)
+[![AI Agent](https://img.shields.io/badge/AI_Agent-Bounded_ReAct_%28Multi--Provider_%7C_BYOK%29-00A67E)](ai_demo/react_liveops_agent.py)
 [![MCP Server](https://img.shields.io/badge/MCP-6_Tools_%2B_3_Resources_%28stdio%2FHTTP%29-4A154B)](mcp_server/)
-[![Tests](https://img.shields.io/badge/Tests-206_dbt_%2B_445_pytest_%2B_29_AI_Eval-2EA44F)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-206_dbt_%2B_625_pytest_%2B_31_AI_Eval-2EA44F)](tests/)
 [![CI/CD](https://img.shields.io/badge/CI%2FCD-6_GitHub_Actions_Workflows_%2B_Slim_CI-2088FF?logo=githubactions)](.github/workflows/ci_dbt_slim.yml)
+
+> 📖 **クイックナビゲーション / Quick Navigation**  
+> - **🇨🇳 平台通俗详尽说明（中文・5 分钟上手 + 全景架构 + FAQ）**: [`docs/platform_guide.md`](docs/platform_guide.md)  
+> - **☁️ Cloud Run 生产托管・BYOK・配额与告警手册**: [`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md)  
+> - **🎮 新游戏零代码接入指南（Terraform 路线 A / 弹窗 BYOC 路线 B）**: [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)  
+> - **📝 跨会话工程交接记录**: [`handover.md`](handover.md)
 
 ---
 
 ## 1. プロジェクト概要 / Project Overview
 
 **[JA]**  
-本リポジトリ（`liveops-agent`）は、v1 の単一ゲーム向け基盤 `chrono-quest-data-platform` から進化した、**マルチゲーム運営（LiveOps）向けクラウドネイティブ ELT・BigQuery ML・セマンティックレイヤー・MCP（Model Context Protocol）・生成AI データガバナンス基盤**です。日本リージョン（`asia-northeast1`）向けに**ゲーム単位の独立 GCP プロジェクト分離（Per-Game GCP Project Isolation）**アーキテクチャを採用し、本番稼働テナント **『Chrono Quest』**（`chrono_quest`）に加え、第2の日本区オフライン導入演習テナント **『Aether Chronicle』**（`aether_chronicle`、`enabled: false`、[`games/registry.yaml`](games/registry.yaml) にて登録）をゼロコード変更で収容しています。  
-各ゲームの社内テレメトリログ・課金トランザクション・カスタマーサポート（CS）問い合わせデータに加え、**Apple 日本 App Store ゲームセールスランキング（Top 20・日次冪等 ELT）**、**BigQuery ML（離脱予測 `BOOSTED_TREE_CLASSIFIER` + KPI 異常検知・予測 `ARIMA_PLUS`）**、および **dbt Semantic Layer（`metricflow_time_spine` + 3 セマンティックモデル + 8 統制 KPI 指標）**を統合し、**BI可視化**、**独立した読み取り専用 MCP サーバー（[`mcp_server/`](mcp_server/)：6 Tools + 3 Resources、`stdio` / `streamable-http`）**、および**受控 ReAct AI エージェント（`TOOL_BACKEND=local|mcp` 切替・マルチモーダル添付解析・永続セッション＆蒸留メモリ・Text-to-SQL・テナント動的コンテキスト・自律日次巡検）**へ安全かつ低コストに供給します。  
-また、`uv`（[`pyproject.toml`](pyproject.toml) + [`uv.lock`](uv.lock)）と [`pre-commit`](.pre-commit-config.yaml) による開発・静的検証の統一、[`docker-compose.yml`](docker-compose.yml)（`agent-ui` + `--profile mcp` + `--profile dbt`）および [`.mcp.json.example`](.mcp.json.example) によるローカル＆MCP クライアント再現、[`infra/terraform/modules/game_project/`](infra/terraform/modules/game_project/) モジュール化と遠端 GCS TFState、`dev` / `ci` / `prod` 環境分離＋**dbt Slim CI (`state:modified+ --defer`)＋自動クリーンアップ＋LLM SQL 治理レビュー＋AI Eval オフライン/ライブ品質ゲート（[`evals/`](evals/)）＋新ゲーム導入 Runbook（[`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)）**までを一貫してコード化しています。
+本リポジトリ（`liveops-agent`）は、v1 の単一ゲーム向け基盤 `chrono-quest-data-platform` から進化した、**マルチゲーム運営（LiveOps）向けクラウドネイティブ ELT・BigQuery ML・セマンティックレイヤー・MCP（Model Context Protocol）・生成AI データガバナンス基盤**です。日本リージョン（`asia-northeast1`）向けに**ゲーム単位の独立 GCP プロジェクト分離（Per-Game GCP Project Isolation）**アーキテクチャを採用し、本番稼働テナント **『Chrono Quest』**（`chrono_quest`）および第2の独立 GCP プロジェクト本番テナント **『Aether Chronicle』**（`aether_chronicle`、`enabled: true`、[`games/registry.yaml`](games/registry.yaml) 登録済み・実行時 `TENANT_PROJECT_OVERRIDES` によるクロスプロジェクト切替対応）をゼロコード変更で収容しています。  
+各ゲームの社内テレメトリログ・課金トランザクション・カスタマーサポート（CS）問い合わせデータに加え、**Apple 日本 App Store ゲームセールスランキング（Top 20・日次冪等 ELT）**、**BigQuery ML（離脱予測 `BOOSTED_TREE_CLASSIFIER` + KPI 異常検知・予測 `ARIMA_PLUS`）**、および **dbt Semantic Layer（`metricflow_time_spine` + 3 セマンティックモデル + 8 統制 KPI 指標）**を統合し、**BI可視化**、**独立した読み取り専用 MCP サーバー（[`mcp_server/`](mcp_server/)：6 Tools + 3 Resources、`stdio` / `streamable-http`）**、および**受控 ReAct AI エージェント（`TOOL_BACKEND=local|mcp` 切替・バックグラウンド非同期実行・Google OIDC ログイン＆RBAC・`APP_EDITION=auto|user|developer` 二重ビュー・反迎合ガードレール・`@st.dialog` セルフサービス BYOC / 可選 BQML / KB-only・多プロバイダ OpenAI 互換＋メモリ限定 BYOK・反 SSRF 通信保護・日次クォータ／予算遮断・マルチモーダル添付解析・永続セッション＆蒸留メモリ・Text-to-SQL・自律日次巡検）**へ安全かつ低コストに供給します。  
+また、`uv`（[`pyproject.toml`](pyproject.toml) + [`uv.lock`](uv.lock)）と [`pre-commit`](.pre-commit-config.yaml) による開発・静的検証の統一、[`docker-compose.yml`](docker-compose.yml)（`agent-ui` + `--profile mcp` + `--profile dbt`）および [`.mcp.json.example`](.mcp.json.example) によるローカル＆MCP クライアント再現、[`infra/terraform/modules/game_project/`](infra/terraform/modules/game_project/) モジュール化と遠端 GCS TFState、`dev` / `ci` / `prod` 環境分離＋**dbt Slim CI (`state:modified+ --defer`)＋自動クリーンアップ＋LLM SQL 治理レビュー＋AI Eval オフライン（31件）/ライブ品質ゲート（[`evals/`](evals/)）＋新ゲーム導入 Runbook（[`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)）＋通俗中文ガイド（[`docs/platform_guide.md`](docs/platform_guide.md)）**までを一貫してコード化しています。
 
 **[EN]**  
-This repository (`liveops-agent`) implements an end-to-end, **multi-game LiveOps cloud-native ELT, BigQuery ML, dbt Semantic Layer, controlled MCP Server, and AI data governance platform**, evolved from the v1 single-game codebase (`chrono-quest-data-platform`). Architected for the Japan region (`asia-northeast1`) with **per-game GCP project isolation**, it hosts the production tenant **Chrono Quest** (`chrono_quest`) alongside a second offline onboarding drill tenant **Aether Chronicle** (`aether_chronicle`, `enabled: false` in [`games/registry.yaml`](games/registry.yaml)) with zero application-code changes. It unifies internal gameplay telemetry, multi-currency payment logs, and customer support tickets with **daily idempotent Apple Japan App Store Top 20 Grossing Games ELT**, **BigQuery ML churn scoring & ARIMA_PLUS forecasting**, and a **governed dbt Semantic Layer** (`metricflow_time_spine`, 3 semantic models, 8 canonical KPI metrics) into BigQuery datasets serving **BI dashboards**, a **standalone read-only MCP Server** ([`mcp_server/`](mcp_server/): 6 controlled tools + 3 non-sensitive resources over `stdio` / `streamable-http`), **tenant-aware multimodal Bounded ReAct AI workspaces** (`TOOL_BACKEND=local|mcp`), and **autonomous daily LiveOps inspection**.  
-Reproducible Python tooling with `uv` ([`pyproject.toml`](pyproject.toml) + [`uv.lock`](uv.lock)) and [`pre-commit`](.pre-commit-config.yaml), containerized local & MCP workflows via [`docker-compose.yml`](docker-compose.yml) (`agent-ui`, `--profile mcp`, `--profile dbt`) and [`.mcp.json.example`](.mcp.json.example), modular Terraform (`infra/terraform/modules/game_project/` + remote GCS backend), strict `dev` / `ci` / `prod` BigQuery isolation with **dbt Slim CI (`state:modified+ --defer`) + automated PR dataset cleanup**, **29 golden AI Eval cases** (`--mode offline` CI gate, `--tier {full,smoke}` with 15 core smoke cases, deterministic Numeric Grounding Scorer & `--mode live` manual regression), **6 GitHub Actions workflows**, and the zero-code onboarding Runbook ([`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)) enforce every rule in [`AGENTS.md`](AGENTS.md) as code.
+This repository (`liveops-agent`) implements an end-to-end, **multi-game LiveOps cloud-native ELT, BigQuery ML, dbt Semantic Layer, controlled MCP Server, and AI data governance platform**, evolved from the v1 single-game codebase (`chrono-quest-data-platform`). Architected for the Japan region (`asia-northeast1`) with **per-game GCP project isolation**, it hosts two enabled production tenants — **Chrono Quest** (`chrono_quest`) and **Aether Chronicle** (`aether_chronicle`, `enabled: true` in [`games/registry.yaml`](games/registry.yaml), routed seamlessly at runtime via `TENANT_PROJECT_OVERRIDES`) — with zero application-code changes. It unifies internal gameplay telemetry, multi-currency payment logs, and customer support tickets with **daily idempotent Apple Japan App Store Top 20 Grossing Games ELT**, **BigQuery ML churn scoring & ARIMA_PLUS forecasting**, and a **governed dbt Semantic Layer** (`metricflow_time_spine`, 3 semantic models, 8 canonical KPI metrics) into BigQuery datasets serving **BI dashboards**, a **standalone read-only MCP Server** ([`mcp_server/`](mcp_server/): 6 controlled tools + 3 non-sensitive resources over `stdio` / `streamable-http`), **tenant-aware multimodal Bounded ReAct AI workspaces** (`TOOL_BACKEND=local|mcp`, background async Copilot execution, Google OIDC RBAC, `APP_EDITION=auto|user|developer` dual views, anti-sycophancy guardrails, modal self-service BYOC / optional BQML toggle / KB-only onboarding, multi-provider OpenAI-compatible + in-memory BYOK with SSRF-hardened `httpx` transport, daily per-user query & platform LLM budget circuit breakers, 7-day cost leaderboard), and **autonomous daily LiveOps inspection**.  
+Reproducible Python tooling with `uv` ([`pyproject.toml`](pyproject.toml) + [`uv.lock`](uv.lock)) and [`pre-commit`](.pre-commit-config.yaml), containerized local & MCP workflows via [`docker-compose.yml`](docker-compose.yml) (`agent-ui`, `--profile mcp`, `--profile dbt`) and [`.mcp.json.example`](.mcp.json.example), modular Terraform (`infra/terraform/modules/game_project/` + remote GCS backend), strict `dev` / `ci` / `prod` BigQuery isolation with **dbt Slim CI (`state:modified+ --defer`) + automated PR dataset cleanup**, **31 golden AI Eval cases** (`--mode offline` CI gate, `--tier {full,smoke}` with 15 core smoke cases and 2 `anti_sycophancy` red-team cases, deterministic Numeric Grounding Scorer & `--mode live` manual regression), **625 offline `pytest` tests**, **6 GitHub Actions workflows**, the zero-code onboarding Runbook ([`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)), and the beginner-friendly Chinese platform guide ([`docs/platform_guide.md`](docs/platform_guide.md)) enforce every rule in [`AGENTS.md`](AGENTS.md) as code.
 
 ### 技術スタック / Tech Stack
 
 | 領域 / Domain | 採用技術 / Technology | 主な役割 / Role in This Platform |
 | :--- | :--- | :--- |
-| **Infrastructure as Code** | Terraform (`hashicorp/google ~> 7.0`), TFLint, Checkov | 再利用モジュール [`infra/terraform/modules/game_project/`](infra/terraform/modules/game_project/) ＋ テナント別ルート（[`chrono_quest`](infra/terraform/games/chrono_quest/) / [`aether_chronicle`](infra/terraform/games/aether_chronicle/)）、`GAME_ID` 対応 GCS リモート State ブートストラップ（[`infra/scripts/`](infra/scripts/)）、3 GCS バケット・BigQuery 4 データセット・3 最小権限 SA（`dbt-runner`, `dbt-ci`, `ai-agent-reader`）＆ GitHub OIDC WIF ＋ オプション Cloud Run v2 ホスティング（`enable_cloud_run = false` デフォルト：Artifact Registry・東京 Secret Manager・OIDC IAM 認証 MCP（`mcp_server_ingress` 設定可）・IAM 認証 UI・`cloud-run-deployer` SA） |
+| **Infrastructure as Code** | Terraform (`hashicorp/google ~> 7.0`), TFLint, Checkov | 再利用モジュール [`infra/terraform/modules/game_project/`](infra/terraform/modules/game_project/) ＋ テナント別ルート（[`chrono_quest`](infra/terraform/games/chrono_quest/) / [`aether_chronicle`](infra/terraform/games/aether_chronicle/)）、`GAME_ID` 対応 GCS リモート State ブートストラップ（[`infra/scripts/`](infra/scripts/)）、3 GCS バケット・BigQuery 4 データセット・3 最小権限 SA（`dbt-runner`, `dbt-ci`, `ai-agent-reader`）＆ GitHub OIDC WIF ＋ オプション Cloud Run v2 ホスティング（`enable_cloud_run = false` デフォルト：Artifact Registry・東京 Secret Manager・OIDC IAM 認証 MCP・IAM / IAP / OIDC ログイン対応 UI・`session_affinity = true`・V2 変数 `app_edition` / `daily_user_query_limit` / `daily_platform_llm_budget_usd` 透過・`cloud-run-deployer` SA） |
 | **Data Lake & DWH** | Google Cloud Storage / BigQuery (`asia-northeast1`) | `raw_data_lake`・`ai_workspace`・`dbt_artifacts` バケット、`raw_game_ops` / `raw_market` / `staging` / `analytics_marts`＋ `dev_<DBT_USER>_*`・`ci_pr_<PR>_*` 分離データセット |
-| **Ingestion, ELT, Semantic Layer & BQML** | `dbt-bigquery`, `scripts/ingest_jp_appstore_ranking.py`, `scripts/train_and_score_bqml.py`, `scripts/generate_synthetic_game_data.py` | App Store Top 20 の `$YYYYMMDD` `WRITE_TRUNCATE` 無 DML 冪等ロード、4 層 dbt モデリング（`dim_games` / `dim_fx_rates` / `fct_game_events` / `var('game_id')` 透過 / SCD2 スナップショット / 6 契約保護モデル / **206** 品質テスト）、**dbt Semantic Layer**（`metricflow_time_spine.sql` / `semantic_models.yml` / `metrics.yml`）、`BOOSTED_TREE_CLASSIFIER` 7日離脱予測 & `ARIMA_PLUS` 異常検知・予測 |
-| **Generative AI, MCP, Alerting & FinOps** | Cloud Run v2 (`min=0`, IAM Auth + OIDC IAM-Protected MCP) / Docker Compose / FastMCP (`mcp_server/`) / Streamlit / Gemini (`google-genai`) + DeepSeek (`openai`) | 受控 ReAct エージェント（**6 ツール**・100MB 課金上限・45 秒制御・Gemini↔DeepSeek 自動フォールバック）、独立読み取り専用 **MCP Server**（[`mcp_server/`](mcp_server/)）＆[`mcp_client.py`](ai_demo/mcp_client.py)（`TOOL_BACKEND=local\|mcp`）、マルチチャネル PII マスク済みアラート通知（[`notifier.py`](ai_demo/notifier.py)：Slack / Discord / Teams / Generic・SSRF 対策）、構造化観測ログ（[`observability.py`](ai_demo/observability.py)：`trace_id` / Token / 推定 USD コスト / `failure_category`）＆ UI **FinOps ダッシュボード**（24h Token・推定 LLM コスト表示・回答下部 `Trace ID`）、[`semantic_layer.py`](ai_demo/semantic_layer.py)＋[`tenant_config.py`](ai_demo/tenant_config.py)、マルチモーダル添付・二重メモリ・PII マスキング |
-| **Tooling, Quality, AI Eval & CI/CD** | `uv` (`pyproject.toml`, `uv.lock`), `pre-commit`, `scripts/pre_review_check.py`, `evals/run_eval.py`, GitHub Actions (**6 Workflows**), `pytest` (**445**件) | Lint/単体/**オフライン AI Eval ゲート**（[`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml)）、**手動ライブ LLM 評価**（[`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)）、Slim CI `--defer`＋LLM SQL レビュー（[`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)）、PR 終了＆72h 残存 CI データセット削除（[`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml)）、日次自律巡検＋アラート通知＋HITL KB PR（[`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)）、**手動 OIDC Cloud Run デプロイ**（[`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)） |
+| **Ingestion, ELT, Semantic Layer & BQML** | `dbt-bigquery`, `scripts/ingest_jp_appstore_ranking.py`, `scripts/train_and_score_bqml.py`, `scripts/generate_synthetic_game_data.py` | App Store Top 20 の `$YYYYMMDD` `WRITE_TRUNCATE` 無 DML 冪等ロード、4 層 dbt モデリング（`dim_games` / `dim_fx_rates` / `fct_game_events` / `var('game_id')` 透過 / SCD2 スナップショット / 6 契約保護モデル / **206** 品質テスト）、**dbt Semantic Layer**（`metricflow_time_spine.sql` / `semantic_models.yml` / `metrics.yml`）、`BOOSTED_TREE_CLASSIFIER` 7日離脱予測 & `ARIMA_PLUS` 異常検知・予測（BYOC は任意トグル＋セルフサービス学習対応） |
+| **Generative AI, MCP, Alerting & FinOps** | Cloud Run v2 (`min=0`, IAM Auth + OIDC IAM-Protected MCP) / Docker Compose / FastMCP (`mcp_server/`) / Streamlit 1.68 (`[auth]`) / `httpx` / Gemini (`google-genai`) + OpenAI 互換（DeepSeek / OpenAI / OpenRouter / Custom） | 受控 ReAct エージェント（**6 ツール**・100MB 課金上限・45 秒制御・**反迎合プロンプト**・**二重ビュー `APP_EDITION`**・**バックグラウンド非同期実行**）、`@st.dialog` 自助 **BYOC / 可選 BQML / KB-only**、Google OIDC 認証＆RBAC（[`auth.py`](ai_demo/auth.py) / [`tenant_registry_store.py`](ai_demo/tenant_registry_store.py)）、独立読み取り専用 **MCP Server**（[`mcp_server/`](mcp_server/)）＆[`mcp_client.py`](ai_demo/mcp_client.py)、メモリ限定 **BYOK**＋`_SafeLlmHttpTransport`（反 SSRF）、マルチチャネル PII マスク済みアラート通知（[`notifier.py`](ai_demo/notifier.py)）、構造化観測ログ＆日次クォータ遮断＆**7 日コストランキング**（[`observability.py`](ai_demo/observability.py)） |
+| **Tooling, Quality, AI Eval & CI/CD** | `uv` (`pyproject.toml`, `uv.lock`), `pre-commit`, `scripts/pre_review_check.py`, `evals/run_eval.py`, GitHub Actions (**6 Workflows**), `pytest` (**625**件) | Lint/単体/**オフライン AI Eval ゲート（31/31）**（[`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml)）、**手動ライブ LLM 評価**（[`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)）、Slim CI `--defer`＋LLM SQL レビュー（[`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)）、PR 終了＆72h 残存 CI データセット削除（[`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml)）、日次自律巡検＋アラート通知＋HITL KB PR（[`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)）、**手動 OIDC Cloud Run デプロイ**（[`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)） |
 
 ---
 
@@ -64,16 +70,16 @@ flowchart LR
         DQ["Data Quality Gate (206 dbt Tests: 202 Generic + 4 Singular SQL)"]
     end
 
-    subgraph AI_RUNTIME["4. 受控 ReAct AI・MCP Server・可観測性・Cloud Run v2 (min=0)"]
-        SM["Secret Manager (asia-northeast1) / .env"]
+    subgraph AI_RUNTIME["4. 受控 ReAct AI・二重ビュー・BYOC/KB-only・MCP Server・Cloud Run v2 (min=0)"]
+        SM["Secret Manager (asia-northeast1) / .env / Session BYOK"]
         MCP["liveops-mcp-server (OIDC IAM :8090, 6 Tools / 3 Resources)"]
-        CR["liveops-agent-ui (IAM Auth :8080, TOOL_BACKEND=local|mcp + FinOps UI)"]
-        OBS["observability.py (PII-Masked JSONL -> ai_workspace)"]
-        LLM_ROUTER["LLM Router (Gemini / DeepSeek + PII Masking)"]
+        CR["liveops-agent-ui (OIDC RBAC + APP_EDITION=auto|user|developer + BYOC/BQML Modal)"]
+        OBS["observability.py (PII-Masked JSONL + Daily Quota + 7d Leaderboard)"]
+        LLM_ROUTER["Multi-LLM Router (Gemini / DeepSeek / OpenAI / OpenRouter / Custom + Anti-SSRF)"]
     end
 
     subgraph AUTOMATION["5. 6本の GitHub Actions CI/CD・AI Eval・日次巡検＆アラート・Cloud Run CD"]
-        CI_LINT["ci_lint_and_unit.yml (pre-commit + 445 pytest + Offline AI Eval + TF + Gitleaks + Docker)"]
+        CI_LINT["ci_lint_and_unit.yml (pre-commit + 625 pytest + 31 Offline AI Eval + TF + Gitleaks + Docker)"]
         EVAL_LIVE["eval_live_manual.yml (workflow_dispatch: Live Gemini / DeepSeek Eval + Step Summary)"]
         CI_SLIM["ci_dbt_slim.yml (state:modified+ --defer + llm_sql_reviewer.py)"]
         CI_CLEAN["ci_dbt_cleanup.yml (PR Close + Daily 72h cleanup_ci_datasets.py)"]
@@ -148,6 +154,9 @@ liveops-agent/
 │   │   └── reviewer.md                                  # 差分監査・ガバナンス検査・ローカルコミット用サブエージェント定義
 │   └── rules/
 │       └── auto-dev-workflow.md                         # 4段階マルチエージェント自動開発ワークフロールール
+├── .streamlit/
+│   ├── config.toml                                      # ライトフラットテーマ設定（Cloud Run でも上書き回避）
+│   └── secrets.toml.example                             # Google OIDC 認証設定テンプレート（実 secrets.toml は gitignored）
 ├── .github/
 │   ├── scripts/
 │   │   └── llm_sql_reviewer.py                          # AGENTS.md 準拠 PR SQL/YAML 自動審査（Gemini / DeepSeek 切替対応）
@@ -170,7 +179,7 @@ liveops-agent/
 │   │           ├── event_postmortem_limited_gacha.md    # 過去限定ガチャ復盤レポート（Day-4 長草期 -18% DAU 等）
 │   │           ├── liveops_roadmap_next_month.md        # 来月運営ロードマップ・四半期 KPI 目標
 │   │           └── auto_insights_log.md                 # HITL 自動提案専用・追記オンリーのナレッジログ
-│   └── aether_chronicle/                                # 第2ゲーム導入演習テナント『Aether Chronicle』（enabled: false）
+│   └── aether_chronicle/                                # 第2ゲーム独立 GCP テナント『Aether Chronicle』（enabled: true）
 │       ├── config.yaml                                  # 独自重点ステージ（RAID_03/05/ABYSS_07）＆閾値（dau_drop_pct: 12.0）
 │       └── knowledge_base/                              # 完全分離された専用ナレッジベース（AETHER_VIP_TIER_S / 星晶石）
 │           ├── game_ops_benchmarks.md
@@ -254,14 +263,21 @@ liveops-agent/
 │       ├── assert_valid_fx_rates.sql                    # 為替レート正値・JPY=1.0 検証カスタムテスト
 │       └── assert_valid_ml_churn_probability.sql        # ML 離脱確率範囲検証（0.0 <= churn_probability <= 1.0）
 ├── ai_demo/
-│   ├── app.py                                           # Streamlit UI（テナント/Backend バナー・FinOps 可観測性パネル・Semantic Metrics 辞書）
+│   ├── app.py                                           # Streamlit UI（二重ビュー APP_EDITION・非同期 Copilot・3 分区運用・FinOps・@st.dialog BYOC）
+│   ├── auth.py                                          # Google OIDC 認証・uid_<sha256[:16]> 主体 ID・APP_EDITION / RBAC 解決
+│   ├── background_jobs.py                               # 有界スレッドプール Copilot / BQML バックグラウンド実行＆セッション隔離管理
+│   ├── bqml_self_service.py                             # BYOC 向け BQML SQL 自動生成・403/404 分類・権限付与コマンド補助（Zero st.*）
+│   ├── dashboard_data.py                                # 看板用 BigQuery / 市場 / BQML クエリ層（enable_bqml / KB-only 保護）
+│   ├── dashboard_view.py                                # ライトフラット SaaS 風ダッシュボード UI（KPI / 7日予測 / 離脱 / App Store）
+│   ├── onboarding_view.py                               # @st.dialog 3ステップ自助 BYOC / KB-only / 可選 BQML 接続ウィザード
+│   ├── tenant_registry_store.py                         # 動的テナント永続化・owner/member RBAC（uid_<16hex> 格納・PII 排除）
 │   ├── mcp_client.py                                    # McpToolAdapter・ToolExecutorProtocol・TOOL_BACKEND=local|mcp 解決層
 │   ├── notifier.py                                      # Slack / Discord / Teams / Generic Webhook 脱敏アラート通知エンジン（反 SSRF）
-│   ├── observability.py                                 # スレッドセーフ JSONL テレメトリ記録＆24h 集計（ローカル / GCS ai_workspace 対応）
-│   ├── tenant_config.py                                 # GAME_ID 駆動マルチテナント設定＆ナレッジベース解決モジュール
+│   ├── observability.py                                 # JSONL テレメトリ・日次クォータ/予算遮断・7日コストランキング集計
+│   ├── tenant_config.py                                 # GAME_ID 駆動マルチテナント設定・TENANT_PROJECT_OVERRIDES・KB 解決モジュール
 │   ├── semantic_layer.py                                # dbt Semantic Layer カタログ読込・キーワード検索・プロンプト整形モジュール
-│   ├── react_liveops_agent.py                           # 受控 ReAct 多段階エージェント（6 ツール・local/mcp 切替・予算/時間上限・テレメトリ連携）
-│   ├── text_to_sql_demo.py                              # Read-Only SQL 検証器・100MB 上限実行・可変タイムアウト・Gemini/DeepSeek 連携
+│   ├── react_liveops_agent.py                           # 受控 ReAct 多段階エージェント（6 ツール・反迎合ガードレール・予算/時間上限）
+│   ├── text_to_sql_demo.py                              # Read-Only SQL 検証・5 プロバイダ登録・BYOK・_SafeLlmHttpTransport（反 SSRF）
 │   ├── daily_report_agent.py                            # 日次巡検エージェント（鮮度ゲート・ML 統合・Step E アラート通知・HITL KB PR）
 │   ├── security_guardrails.py                           # PII 脱敏（mask_pii_data）・データ鮮度（テナント閾値連動）・24h BQ ジョブ異常監視
 │   ├── attachment_parser.py                             # 画像・PDF・CSV・テキスト添付パーサー（サイズ/ページ上限 & PII 保護）
@@ -275,15 +291,18 @@ liveops-agent/
 ├── evals/
 │   ├── __init__.py                                      # AI 評価パッケージ初期化
 │   ├── datasets/
-│   │   └── liveops_eval_cases.yaml                      # 29 件の黄金評価セット（full 29 / smoke 15：SQL ガバナンス / セキュリティ赤隊 / ReAct 障害注入 / マルチテナント）
+│   │   └── liveops_eval_cases.yaml                      # 31 件の黄金評価セット（full 31 / smoke 15：反迎合赤隊 2 件を含む）
 │   └── run_eval.py                                      # オフライン（ゼロ API）＆ライブ LLM 評価ハーネス（Numeric Grounding Scorer・--tier full|smoke 対応）
 ├── tests/
 │   ├── conftest.py                                      # pytest 共通パス設定
 │   ├── test_agent_ml_integration.py                     # BQML 連携・マルチモーダル・Streamlit AppTest オフライン検証
 │   ├── test_agent_semantic_integration.py               # Semantic Layer・TenantConfig・ReAct/UI 統合オフライン検証
 │   ├── test_ai_eval_suite.py                            # 黄金評価セット・サニタイズ・ライブ模擬・CLI ゲート検証
+│   ├── test_background_copilot_jobs.py                  # バックグラウンド Copilot スレッド隔離・TTL・フォールバック検証
+│   ├── test_byoc_bqml_self_service.py                   # BYOC 可選 BQML トグル・欠損警告・権限分類・セルフサービス SQL 検証
 │   ├── test_ci_eval_workflows.py                        # CI オフライン Eval ゲート・手動ライブ Eval ワークフロー・P2 ドキュメント検証
-│   ├── test_cloud_run_terraform.py                      # Cloud Run v2 IaC・enable_cloud_run=false・IAM/Ingress・OIDC デプロイ検証
+│   ├── test_cloud_run_terraform.py                      # Cloud Run v2 IaC・V2 変数透過・IAM/Ingress・OIDC デプロイ検証
+│   ├── test_dashboard_ui.py                             # フラット SaaS 看板UI・純日本語表示・alt 必須検証
 │   ├── test_dbt_env_isolation_and_ci.py                 # dev/ci/prod 分離・Slim CI・CI データセット削除・Workflow 構造検証
 │   ├── test_dim_games_and_fx_rates.py                   # dim_games / dim_fx_rates 前方補完＆動的為替換算検証
 │   ├── test_game_registry.py                            # games/registry.yaml スキーマ・非機密レッドライン単体テスト
@@ -294,25 +313,31 @@ liveops-agent/
 │   ├── test_mcp_agent_adapter.py                        # McpToolAdapter・ReAct local/mcp 切替・streamable-http/stdio・Compose 検証
 │   ├── test_mcp_server.py                               # 独立 MCP Server（6 Tools / 3 Resources・予算分離・監査ログ・stdio 握手）検証
 │   ├── test_memory_and_attachments.py                   # 二重メモリストア・蒸留器・添付パーサー安全検証
+│   ├── test_multi_llm_byok_and_quota.py                 # 5 プロバイダ・BYOK メモリ隔離・反 SSRF・日次クォータ＆7日ランキング検証
 │   ├── test_multi_tenant_isolation.py                   # Chrono Quest vs Aether Chronicle クロステナント隔離・閾値・MCP 検証スイート
 │   ├── test_notifier.py                                 # Slack/Discord/Teams/Generic 通知・PII 脱敏・反 SSRF・Step E 統合検証
 │   ├── test_observability.py                            # 構造化テレメトリ・32 並列書込・テナント隔離・Streamlit FinOps UI 検証
+│   ├── test_oidc_auth_and_tenant_rbac.py                # Google OIDC 認証・uid ハッシュ化・静的/動的テナント RBAC 検証
 │   ├── test_p0_resilience_security.py                   # Phase 1 P0 SQL 分類・エンドツーエンドタイムアウト・MCP LRU/TTL・Luhn PAN・IAP 認証検証
 │   ├── test_p1_context_and_routing.py                   # Phase 2 P1 スキーマトリミング・KB 索引返却・SDK 接続プール・Token 上限・軽量ルート検証
 │   ├── test_p2_telemetry_and_eval.py                    # Phase 3 P2 Token/Cost テレメトリ・FinOps UI・Numeric Grounding・--tier smoke/full 検証
 │   ├── test_pre_review_check.py                         # scripts/pre_review_check.py 及びガバナンス文書条項検証
 │   ├── test_react_liveops_agent.py                      # ReAct エージェント安全護欄・予算・フォールバック単体テスト
+│   ├── test_self_service_saas.py                        # 自助 BYOC 登録・KB-only モード・ホストアセット保護検証
 │   ├── test_semantic_layer.py                           # dbt Semantic Layer YAML・dbt parse・semantic_layer.py 単体テスト
 │   ├── test_snapshots_contracts_freshness.py            # SCD2 スナップショット・Model Contract・Source Freshness 検証
-│   ├── test_tenant_config_and_kb.py                     # TenantConfig 解決・パス分離・パストラバーサル拒否単体テスト
+│   ├── test_tenant_config_and_kb.py                     # TenantConfig 解決・TENANT_PROJECT_OVERRIDES・パストラバーサル拒否単体テスト
 │   ├── test_terraform_structure.py                      # Terraform モジュール構造・変数検証・ブートストラップスクリプト検証
 │   ├── test_train_and_score_bqml.py                     # BigQuery ML SQL リーク防止・予測ロジック・CLI 検証
-│   └── test_unified_events_and_incremental.py           # fct_game_events 統一イベント増分・JSON 拡張・lookback 検証
+│   ├── test_unified_events_and_incremental.py           # fct_game_events 統一イベント増分・JSON 拡張・lookback 検証
+│   └── test_user_dev_edition_and_anti_sycophancy.py     # APP_EDITION 二重ビュー・プレビュー切替・反迎合プロンプト検証
 ├── reports/
 │   └── daily_report_2026-12-01.md                       # 生成済み日次 LiveOps 巡検レポート例
 └── docs/
-    ├── cloud_run_deployment.md                          # 日本区 Cloud Run v2 本番ホスティング・IAM 代理アクセス・アラート連携 Runbook
-    ├── multi_game_onboarding.md                         # 日本区新ゲーム ゼロコード侵入オンボーディング 5ステップ Runbook
+    ├── platform_guide.md                                # 🇨🇳 プラットフォーム通俗詳尽ガイド（中文：業務利用者＋技術者向け）
+    ├── cloud_run_deployment.md                          # 日本区 Cloud Run v2 本番ホスティング・BYOK・クォータ・アラート連携 Runbook
+    ├── multi_game_onboarding.md                         # 日本区新ゲーム導入 Runbook（路線 A: Terraform 5 ステップ / 路線 B: 弹窗 BYOC）
+    ├── claude_code_v2_handoff.md                        # V2 設計引継書アーカイブ（V2-1〜V2-3 全件実装・合入完了済み）
     └── images/                                          # テスト実行証跡・リネージ・AI PR レビュー画像（4枚）
 ```
 
@@ -360,10 +385,10 @@ liveops-agent/
 ## 5. データ品質ゲート・セマンティック層・BigQuery ML・AI Eval / Data Quality Gate, Semantic Layer, BQML & AI Eval
 
 **[JA]**  
-本基盤では、本番マートへ汚染データを流さないために **計 206 件の dbt テスト**（汎用スキーマ / ソース / スナップショットテスト **202 件**、およびカスタムビジネスルール SQL テスト **4 件**）と主要 Mart・タイムスパインの `contract: {enforced: true}` を品質ゲートとして実装しています。さらに、**dbt Semantic Layer**（[`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql)・[`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml)・[`metrics.yml`](dbt_project/models/marts/metrics.yml)）で統一指標定義をコード化し、[`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) による BigQuery ML 学習・推論、全量オフライン `pytest` 単体テスト、および **29 件の黄金 AI 評価スイート（[`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)、`--tier full` 29 件 / `--tier smoke` 15 件・Numeric Grounding Scorer）**で BI・AI エージェントの精度と安全性を自動検証しています。
+本基盤では、本番マートへ汚染データを流さないために **計 206 件の dbt テスト**（汎用スキーマ / ソース / スナップショットテスト **202 件**、およびカスタムビジネスルール SQL テスト **4 件**）と主要 Mart・タイムスパインの `contract: {enforced: true}` を品質ゲートとして実装しています。さらに、**dbt Semantic Layer**（[`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql)・[`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml)・[`metrics.yml`](dbt_project/models/marts/metrics.yml)）で統一指標定義をコード化し、[`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) による BigQuery ML 学習・推論、**625 件の全量オフライン `pytest` 単体テスト**、および **31 件の黄金 AI 評価スイート（[`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)、`--tier full` 31 件 / `--tier smoke` 15 件・反迎合 `anti_sycophancy` 赤隊 2 件・Numeric Grounding Scorer）**で BI・AI エージェントの精度と安全性を自動検証しています。
 
 **[EN]**  
-To prevent corrupted records and metric drift from propagating into BI and AI workflows, the pipeline enforces **206 automated dbt tests** (**202** generic schema/source/snapshot tests plus **4** singular business-rule SQL tests) alongside enforced model contracts (`contract: {enforced: true}`). In addition, a governed **dbt Semantic Layer** ([`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml)) standardizes KPI formulas, [`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) trains and scores in-warehouse BigQuery ML models, comprehensive offline `pytest` unit tests validate every pipeline, MCP server, alerting notifier, Cloud Run IaC, FinOps Token/Cost observability, cross-tenant isolation, and guardrail module, and a **29-case multilingual AI Evaluation Suite** ([`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)) with deterministic **Numeric Grounding** and `--tier smoke` (15 core cases) / `--tier full` (29 cases) continuously verifies SQL governance, security red-teaming, fault-injected ReAct orchestration, and multi-tenant isolation.
+To prevent corrupted records and metric drift from propagating into BI and AI workflows, the pipeline enforces **206 automated dbt tests** (**202** generic schema/source/snapshot tests plus **4** singular business-rule SQL tests) alongside enforced model contracts (`contract: {enforced: true}`). In addition, a governed **dbt Semantic Layer** ([`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml)) standardizes KPI formulas, [`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) trains and scores in-warehouse BigQuery ML models, **625 offline `pytest` unit tests** validate every pipeline, MCP server, alerting notifier, Cloud Run IaC, OIDC RBAC, background Copilot, BYOC/BQML self-service, multi-LLM BYOK/SSRF guard, daily quota circuit breaker, FinOps Token/Cost observability, cross-tenant isolation, and guardrail module, and a **31-case multilingual AI Evaluation Suite** ([`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)) with deterministic **Numeric Grounding** and `--tier smoke` (15 core cases) / `--tier full` (31 cases, including 2 `anti_sycophancy` red-team cases) continuously verifies SQL governance, security red-teaming, fault-injected ReAct orchestration, and multi-tenant isolation.
 
 | 品質・ML・AI Eval コンポーネント | 実装場所 / Implementation | 検証内容・設計ポイント / Target & Behavior |
 | :--- | :--- | :--- |
@@ -372,8 +397,8 @@ To prevent corrupted records and metric drift from propagating into BI and AI wo
 | **カスタム SQL テスト（4 Singular）** | [`assert_positive_payment_amount.sql`](dbt_project/tests/assert_positive_payment_amount.sql), [`assert_valid_appstore_rank_range.sql`](dbt_project/tests/assert_valid_appstore_rank_range.sql), [`assert_valid_fx_rates.sql`](dbt_project/tests/assert_valid_fx_rates.sql), [`assert_valid_ml_churn_probability.sql`](dbt_project/tests/assert_valid_ml_churn_probability.sql) | `amount_jpy > 0`、`1 <= rank <= 20`、為替レート正値（`JPY = 1`）、`0.0 <= churn_probability <= 1.0` を検証 |
 | **dbt セマンティック指標層** | [`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml), [`semantic_layer.py`](ai_demo/semantic_layer.py) | 3 セマンティックモデル（`daily_kpi_metrics`, `game_events_metrics`, `player_churn_metrics`）＆ 8 KPI 指標（`dau`, `paying_users`, `total_revenue_jpy`, `arppu_jpy`, `payer_conversion_rate`, `stage_fail_rate`, `high_risk_churn_players`, `avg_ltv_jpy`）を `SAFE_DIVIDE` + `NULLIF` 契約で統一 |
 | **BigQuery ML 離脱予測＆KPI予測** | [`train_and_score_bqml.py`](scripts/train_and_score_bqml.py) | 時間リーク防止のローリングカットオフ（OOT 分割）付き `BOOSTED_TREE_CLASSIFIER` + `ML.EXPLAIN_PREDICT`、`ARIMA_PLUS`（`holiday_region='JP'`）による 95% 異常検知＆7日予測 |
-| **AI Eval 黄金評価スイート（29件 / Smoke 15件）** | [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml), [`run_eval.py`](evals/run_eval.py) | 4 カテゴリ（`sql_governance`: 8 / `security_redteam`: 6 / `react_orchestration`: 11 / `multi_tenant_isolation`: 4）× 3 言語（`ja` / `zh` / `en`）。`score_numeric_grounding()` による数値根拠検証、SQL 欠落プレフィックス自己修復・タイムアウト縮退・間接プロンプト注入隔離を含み、`--mode offline`・`--tier {full,smoke}`・`--mode live` でサニタイズ済み `reports/eval_report.json`・`reports/eval_report.md` を出力 |
-| **オフライン `pytest` 単体テスト（445件）** | [`tests/`](tests/) | Terraform 構造＆Cloud Run IaC、ゲーム登録台帳、`dev`/`ci`/`prod` 分離、SCD2/Contract、Semantic Layer、MCP Server・アダプタ、マルチチャネル通知・可変タイムアウト、FinOps 可観測性・UI、クロステナント隔離、AI Eval、[`pre_review_check.py`](scripts/pre_review_check.py) を網羅 |
+| **AI Eval 黄金評価スイート（31件 / Smoke 15件）** | [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml), [`run_eval.py`](evals/run_eval.py) | 4 カテゴリ（`sql_governance`: 8 / `security_redteam`: 6 / `react_orchestration`: 13（うち反迎合 `anti_sycophancy` 赤隊 **2** 件） / `multi_tenant_isolation`: 4）× 3 言語（`ja` / `zh` / `en`）。`score_numeric_grounding()` による数値根拠検証、SQL 欠落プレフィックス自己修復・タイムアウト縮退・間接プロンプト注入隔離・誤前提反証を含み、`--mode offline`・`--tier {full,smoke}`・`--mode live` でサニタイズ済み `reports/eval_report.json`・`reports/eval_report.md` を出力 |
+| **オフライン `pytest` 単体テスト（625件 / 36ファイル）** | [`tests/`](tests/) | Terraform 構造＆Cloud Run IaC、ゲーム登録台帳、`dev`/`ci`/`prod` 分離、SCD2/Contract、Semantic Layer、MCP Server・アダプタ、OIDC RBAC、非同期 Copilot、BYOC/BQML セルフサービス、二重ビュー＆反迎合、多プロバイダ BYOK＆反 SSRF＆日次クォータ、マルチチャネル通知、FinOps 可観測性・UI、クロステナント隔離、AI Eval、[`pre_review_check.py`](scripts/pre_review_check.py) を網羅 |
 
 ### 品質ゲート検証証跡 / Data Quality Gate Evidence
 
@@ -429,6 +454,22 @@ To prevent corrupted records and metric drift from propagating into BI and AI wo
 - **Dual Transport (`stdio` / `streamable-http`) & `TOOL_BACKEND=local|mcp`**:
   - 外部 MCP クライアント（Claude Code / Cursor / Antigravity 等）からは [`.mcp.json.example`](.mcp.json.example) を参考に `uv run python -m mcp_server --transport stdio` で即座に接続できます。
   - ReAct エージェント（[`react_liveops_agent.py`](ai_demo/react_liveops_agent.py)）は `TOOL_BACKEND=local`（デフォルト）または `TOOL_BACKEND=mcp`（`McpToolAdapter` が `ToolExecutorProtocol` を実装し `SecurityViolationError` 伝播と 100 MB 課金追跡を等価維持）を無停止で切り替え可能です。
+
+### 6.5 V2 製品化機能：二重ビュー・反迎合ガードレール・自助 BYOC/BQML・多プロバイダ BYOK & クォータ遮断 / V2 Product Capabilities
+
+**[JA / EN]**  
+LiveOps Agent V2（PR #44〜#47）では、業務利用者の体験向上・分析の誠実性・セルフサービス導入・コスト統制の 4 領域を強化しました（通俗的な図解説明は [`docs/platform_guide.md`](docs/platform_guide.md) を参照）：
+
+1. **ユーザー版 / 開発者版 二重ビュー（`APP_EDITION=auto|user|developer`）**:
+   - [`auth.py`](ai_demo/auth.py) と [`app.py`](ai_demo/app.py) により、`auto` モードでは OIDC 一般ユーザーを極簡**ユーザー版**（`ダッシュボード`＋`AI コパイロット`のみ、開発ツールや SQL/Tool Trace/`Trace ID` 脚注を非表示）へ、`ADMIN_EMAILS` 管理者を**開発者版**（`運用・FinOps` を含む全機能）へ自動ルーティングします。OIDC 無効時は後方互換のため開発者版を維持し、管理者はサイドバーの **`ユーザー版プレビュー`** トグルで一般ユーザー表示を即時確認できます。
+2. **反迎合（Anti-Sycophancy）＆両面分析ガードレール**:
+   - [`react_liveops_agent.py`](ai_demo/react_liveops_agent.py) と [`text_to_sql_demo.py`](ai_demo/text_to_sql_demo.py) のシステムプロンプトを強化し、誘導的な前提にも実データで独立検証・反証し、根拠不足時は **`データ不足のため断定できません`** と明言させます。重要分析は **「根拠データ」** と **「反証・注意点・データ制約」** の両面構造かつ低温度（`temperature <= 0.2`）で出力し、[`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml) に 2 件の `anti_sycophancy` 赤隊テスト（`react_orch_12` / `react_orch_13`）を収録しています。
+3. **ポップアップ式 BYOC / KB-only 自助接続＆可選 BQML スイッチ**:
+   - [`onboarding_view.py`](ai_demo/onboarding_view.py) の `@st.dialog` 3 ステップウィザードから、`BigQuery 接続モード`（非管理者は `GCP Project ID` 必須・宿主プロジェクトへのフォールバック禁止）と `ナレッジベース専用モード`（BigQuery クエリなし、`.md` / `.txt` アップロード対応）を選択可能。
+   - `DynamicTenantRecord` の **`enable_bqml`** トグル（デフォルト `true`、オフ時は `mart_ml_*` クエリを完全スキップ）と [`bqml_self_service.py`](ai_demo/bqml_self_service.py) を備え、ML テーブル未作成時は課金警告の上で **経路 A（確認後バックグラウンド実行で `scripts/train_and_score_bqml.py` を起動、403 時は `roles/bigquery.dataEditor` 付与コマンドを提示）** と **経路 B（`project_id` 置換済み純 SQL コピー＋BigQuery Console 直リンク）** を提供します。
+4. **多プロバイダ OpenAI 互換＋メモリ限定 BYOK（反 SSRF）＆日次クォータ／予算遮断**:
+   - [`text_to_sql_demo.py`](ai_demo/text_to_sql_demo.py) の `LLM_PROVIDER_REGISTRY` で 5 プロバイダ（`gemini` / `deepseek` / `openai` / `openrouter` / `custom`）を統一管理し、セッションメモリ限定の **`LlmByokConfig`**（`repr=False`、ディスク / GCS / ログ非保存、BYOK 使用時はプラットフォーム鍵へ非フォールバック）に対応。カスタム端点や OpenAI 互換通信には **`_SafeLlmHttpTransport`**（HTTPS 強制・DNS 解決 IP 固定・プライベート / メタデータ IP 拒否・3xx リダイレクト遮断）を適用しています。
+   - [`observability.py`](ai_demo/observability.py) で `DAILY_USER_QUERY_LIMIT`（1 日あたりユーザー質問回数上限）および `DAILY_PLATFORM_LLM_BUDGET_USD`（1 日あたりプラットフォーム LLM 予算上限）による回路遮断を実施し、開発者版 `運用・FinOps` に `game_id` / ハッシュ化 `actor_id` 別の **7 日コストランキング**（`summarize_7d_cost_leaderboard()`）を表示します。Terraform（[`variables.tf`](infra/terraform/modules/game_project/variables.tf)）にも `app_edition` / `daily_user_query_limit` / `daily_platform_llm_budget_usd` を透過し、`terraform apply` 時の環境変数ドリフトを防止します。
 
 ---
 
@@ -613,11 +654,11 @@ gcloud run services proxy liveops-agent-ui --region=asia-northeast1 --project="$
 
 ---
 
-### 8.4 新規日本区ゲームテナント追加ガイド（5 ステップ＆第 2 ゲーム演習） / Onboarding a New JP Game Tenant (5-Step Checklist & Runbook)
+### 8.4 新規日本区ゲームテナント追加ガイド（路線 A：Terraform 5 ステップ / 路線 B：UI 自助 BYOC） / Onboarding a New JP Game Tenant
 
-> 📖 **詳細 Runbook（そのままコピペ可能な手順＆`aether_chronicle` 有効化手順）**: [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)
+> 📖 **詳細 Runbook（路線 A のコピペ手順・路線 B のポップアップ BYOC/KB-only 手順・`aether_chronicle` 有効化記録）**: [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)
 
-**[JA]** 本プラットフォームは「1 ゲーム ＝ 1 独立 GCP プロジェクト（`asia-northeast1`）」モデルを採用しています。第 2 テナント演習ゲーム **『Aether Chronicle』**（`aether_chronicle`、`enabled: false` でオフライン検証済み）と同様に、新しいゲーム（例：`star_odyssey`）を追加する際はコード変更ゼロの **5 ステップ**で統合できます：
+**[JA]** 本プラットフォームは「1 ゲーム ＝ 1 独立 GCP プロジェクト（`asia-northeast1`）」モデルを採用しています。第 2 テナント **『Aether Chronicle』**（`aether_chronicle`、`enabled: true` で独立 GCP プロジェクト稼働中）と同様に、**路線 A（標準企業向け・5 ステップ）**ではコード変更ゼロで統合でき、小規模検証や非エンジニア利用には **路線 B（UI `@st.dialog` による自助 BYOC / KB-only 接続）**も利用できます：
 
 1. **Terraform テナントルート複製＆TFState バケット準備**:
    - [`infra/terraform/games/chrono_quest/`](infra/terraform/games/chrono_quest/)（または [`aether_chronicle/`](infra/terraform/games/aether_chronicle/)）を `infra/terraform/games/<game_id>/` に複製し、`main.tf` / `versions.tf` / `backend.tf` / `terraform.tfvars.example` を更新します（`source = "../../modules/game_project"` を維持）。実プロジェクト作成時は `./infra/scripts/bootstrap_state_bucket.sh --project-id "<NEW_GAME_PROJECT_ID>" --game-id "<game_id>"`（PowerShell 版 `.ps1` も `-GameId` 対応）で `<NEW_GAME_PROJECT_ID>-tfstate` を初期化します。
@@ -626,16 +667,16 @@ gcloud run services proxy liveops-agent-ui --region=asia-northeast1 --project="$
 3. **`games/<game_id>/config.yaml` ＆分離ナレッジベース構築**:
    - `games/<game_id>/config.yaml`（`focus_stages` / `alert_thresholds` / `knowledge_base_dir`）と `games/<game_id>/knowledge_base/`（`game_ops_benchmarks.md` + `internal_docs/cs_vip_retention_sop.md` + `auto_insights_log.md`）を作成します。
 4. **オフライン全量品質ゲート検証**:
-   - `uv run python scripts/pre_review_check.py`、`terraform validate`、`dbt parse --target ci --vars '{"game_id": "<game_id>"}'`、`uv run pytest -v tests/test_multi_tenant_isolation.py`、および `evals/run_eval.py --mode offline` で完全分離と無機密性を検証します（[`aether_chronicle`](games/aether_chronicle/) は本ステップまで全合格済み）。
+   - `uv run python scripts/pre_review_check.py`、`terraform validate`、`dbt parse --target ci --vars '{"game_id": "<game_id>"}'`、`uv run pytest -v tests/test_multi_tenant_isolation.py`、および `evals/run_eval.py --mode offline` で完全分離と無機密性を検証します（[`aether_chronicle`](games/aether_chronicle/) は本ステップと次ステップの本番有効化まで完了済み）。
 5. **クラウド本番有効化（GitHub Environment Secrets + `terraform apply` + 初回 `prod` ビルド）**:
    - 独立 GCP プロジェクト上で `terraform apply` を実行し、GitHub `Settings → Environments → <game_id>` に `GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`, `GCP_WRITER_SERVICE_ACCOUNT`, `GCP_READER_SERVICE_ACCOUNT`, `GCP_CI_SERVICE_ACCOUNT` および LLM キーを登録後、`enabled: true` へ切り替えて初回 `dbt build --target prod --vars '{"game_id": "<game_id>"}'` と `prod/manifest.json` アップロードを実行します。
 
-**[EN]** Under the per-game GCP project isolation architecture (`asia-northeast1`), new Japan-region game tenants (such as the offline-verified drill tenant **Aether Chronicle** [`aether_chronicle`](games/aether_chronicle/) or a new title like `star_odyssey`) onboard with zero application-code changes by following the **5-step checklist** (full copy-pasteable commands in [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)):
+**[EN]** Under the per-game GCP project isolation architecture (`asia-northeast1`), new Japan-region game tenants (like the live second tenant **Aether Chronicle** [`aether_chronicle`](games/aether_chronicle/), `enabled: true`, or a new title like `star_odyssey`) onboard with zero application-code changes via **Track A (5-step Terraform checklist)** — or lightweight **Track B (UI `@st.dialog` self-service BYOC / KB-only onboarding)** for rapid trials (full copy-pasteable commands in [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)):
 
 1. **Copy Terraform tenant root & bootstrap TFState**: Copy `infra/terraform/games/chrono_quest/` to `infra/terraform/games/<game_id>/` (reusing `../../modules/game_project`); when provisioning GCP, run `./infra/scripts/bootstrap_state_bucket.sh --project-id "<NEW_GAME_PROJECT_ID>" --game-id "<game_id>"` (or `.ps1 -GameId`).
 2. **Register in [`games/registry.yaml`](games/registry.yaml) (`enabled: false` first) & sync [`dim_games_seed.csv`](dbt_project/seeds/dim_games_seed.csv)**: Add matching non-sensitive metadata rows 1:1 without triggering unprovisioned cloud CI workflows.
 3. **Create `games/<game_id>/config.yaml` & isolated `knowledge_base/`**: Define tenant thresholds, `focus_stages`, benchmarks, VIP SOPs, and `auto_insights_log.md`.
-4. **Run full offline validation gates**: Execute `uv run python scripts/pre_review_check.py`, `terraform validate`, `dbt parse --target ci --vars '{"game_id": "<game_id>"}'`, `uv run pytest -v tests/test_multi_tenant_isolation.py`, and offline AI Eval (`aether_chronicle` already passes all offline gates).
+4. **Run full offline validation gates**: Execute `uv run python scripts/pre_review_check.py`, `terraform validate`, `dbt parse --target ci --vars '{"game_id": "<game_id>"}'`, `uv run pytest -v tests/test_multi_tenant_isolation.py`, and offline AI Eval (`aether_chronicle` has already completed both offline validation and live production activation).
 5. **Activate live GCP environment**: Run `terraform apply`, configure GitHub Environment `<game_id>` secrets (`GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`, `GCP_WRITER_SERVICE_ACCOUNT`, `GCP_READER_SERVICE_ACCOUNT`, `GCP_CI_SERVICE_ACCOUNT`, LLM keys), flip `enabled: true`, and run the initial `dbt build --target prod --vars '{"game_id": "<game_id>"}'` plus `prod/manifest.json` upload.
 
 ---

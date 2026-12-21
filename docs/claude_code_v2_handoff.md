@@ -1,4 +1,9 @@
-# LiveOps Agent V2 开发交接文档（Claude Code 续接指南）
+# LiveOps Agent V2 开发交接文档（历史归档 / Claude Code 续接指南）
+
+> [!NOTE]
+> **状态归档横幅（Archived — All V2 Milestones Merged & Verified）**  
+> 本文档规划的 **V2-1（PR #44：`APP_EDITION` 双视图 + 反谄媚 Prompt & 红队 Eval）**、**V2-2（PR #45：BYOC 可选 BQML 开关与双路径自助训练）**、**V2-3（PR #46：多厂商 BYOK、反 SSRF 传输层、每日配额熔断与 7 日成本排行）** 及发布收尾（**PR #47**：Cloud Run 环境变量防漂移 + `httpx` 显式声明，合入 `main` @ `7e79618`）**已全部实现、经独立审阅合并入 `main` 并完成线上验证**（全量 `625 pytest passed`、离线 AI Eval `31/31 PASS`）。  
+> 本文档仅保留作为 **历史设计归档**；平台最新全景与使用指南请参阅 [`docs/platform_guide.md`](platform_guide.md)，最新工程交接状态请参阅 [`handover.md`](../handover.md)。
 
 本文档用于将 `liveops-agent` 平台的当前基线、不可变治理红线与 **V2 产品化升级路线** 无缝交接给 **Claude Code** 继续推进。
 
