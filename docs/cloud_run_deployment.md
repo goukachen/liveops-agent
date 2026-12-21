@@ -45,7 +45,14 @@ cloud_run_max_instances = 2
 # enable_oidc_login         = true
 # admin_emails              = "<ADMIN_EMAIL>"
 # static_tenant_access_mode = "admin_only"  # admin_only (仅管理员) | all_readonly (所有登录用户只读)
+
+# 可选：V2 视图模式与每日平台托管成本熔断（防止 terraform apply 产生环境变量漂移）
+# app_edition                   = "auto"  # auto | user | developer
+# daily_user_query_limit        = 30      # 0 表示不限制；当前推荐生产基线示例 30
+# daily_platform_llm_budget_usd = 5.0     # 0 表示不限制；当前推荐生产基线示例 5.0
 ```
+
+> **防漂移提示**：若已通过 `gcloud run services update` 在线上 `liveops-agent-ui` 配置过 `APP_EDITION`、`DAILY_USER_QUERY_LIMIT` 或 `DAILY_PLATFORM_LLM_BUDGET_USD`，后续执行 `terraform plan/apply` 前务必在本地 `terraform.tfvars`（或 `-var`）显式传入对应值，避免被模块默认值（`auto` / `0` / `0`）覆盖回退。
 
 > 若首次在项目内启用 `iap.googleapis.com` 且尚未自动生成 IAP 服务代理账号，可执行一次：
 > `gcloud beta services identity create --service=iap.googleapis.com --project="$env:GCP_PROJECT_ID"`，然后再执行 `terraform apply` 为 `service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com` 授予 `roles/run.invoker`。
@@ -244,6 +251,10 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | **`ENABLE_OIDC_LOGIN`** | `agent-ui` | `false`（Terraform `enable_oidc_login=true` 时设为 `true`） | 开启后在 UI 顶部强制执行 Google OIDC 登录门禁并启用账号级租户隔离与 `actor_id = uid_<sha256[:16]>` 锁定。 |
 | **`ADMIN_EMAILS`** | `agent-ui` | 空 | 逗号分隔的管理员邮箱白名单（仅在内存中与登录邮箱比对以判定 `is_admin`，绝不持久化至磁盘/GCS）。 |
 | **`STATIC_TENANT_ACCESS_MODE`** | `agent-ui` | `admin_only` | 控制开启 OIDC 后内置静态租户（`games/registry.yaml`）的可见性：`admin_only`（仅管理员可见）或 `all_readonly`（所有登录用户只读）。 |
+| **`APP_EDITION`** | `agent-ui` | `auto`（Terraform 变量 `app_edition` 透传） | 控制双视图模式：`auto`（OIDC 开启时普通用户默认极简用户版、管理员默认开发者版且可预览切换；OIDC 关闭时保持开发者版）、`user`（强制极简用户版）、`developer`（强制完整开发者版）。 |
+| **`DAILY_USER_QUERY_LIMIT`** | `agent-ui` | 不限制（Terraform 变量 `daily_user_query_limit > 0` 时注入） | 每日单用户使用**平台托管 Key** 的提问次数上限（正整数；用户切换会话 BYOK 时不受平台托管配额限制）。 |
+| **`DAILY_PLATFORM_LLM_BUDGET_USD`** | `agent-ui` | 不限制（Terraform 变量 `daily_platform_llm_budget_usd > 0` 时注入） | 每日平台托管 LLM 预算熔断阈值（美元浮点数；达阈值后自动引导次日重置或使用用户自己的 BYOK Key）。 |
+| **`OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `CUSTOM_LLM_*`** | `agent-ui` | 空 | 可选多厂商服务端 API Key（仅当希望平台托管对应厂商时注入；支持 `CUSTOM_LLM_API_KEY` / `CUSTOM_LLM_BASE_URL` / `CUSTOM_LLM_MODEL`）。 |
 | **`STREAMLIT_SECRETS_FILES`** | `agent-ui` | 空（开启 OIDC 时 Terraform 自动设为 `/etc/liveops/secrets.toml`） | 指定 Streamlit 读取只读 Secret 挂载路径 `/etc/liveops/secrets.toml`，避免挂载 `/root/.streamlit` 触发 `machine_id_v4` 只读报错并保留 `/app/.streamlit/config.toml`。 |
 | **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
 | **`TRUST_IAP_HEADERS`** | `agent-ui` | 当 `REQUIRE_AUTH_HEADER=true` 时默认 `true`，否则 `false` | 显式控制是否采信 `X-Goog-Authenticated-User-Email`；为 `false` 时完全忽略该请求头（保留下拉框），防止非 IAP 反代场景伪造头锁定身份。`X-Goog-IAP-JWT-Assertion` 签名校验作为后续可选项保留。 |
@@ -258,6 +269,23 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | **`MCP_MAX_SESSIONS`** | `mcp-server` | `256` | 会话预算与工具缓存的 LRU 最大容量（超限同步淘汰 budget 与 toolkit）。 |
 | **`MCP_SESSION_TTL_SECONDS`** | `mcp-server` | `1800` | 会话空闲淘汰 TTL（秒）。 |
 | **`MCP_GLOBAL_HOURLY_BYTES_CAP`** | `mcp-server` | `2147483648`（2 GiB） | 进程级 1 小时滑动窗口 BigQuery 字节总上限（防伪造 `x-session-id` 刷爆账单）。 |
+
+---
+
+## 4.6 多厂商 BYOK 会话内存隔离与反 SSRF 安全边界
+
+V2 版本在 [`ai_demo/text_to_sql_demo.py`](../ai_demo/text_to_sql_demo.py) 中统一抽象了 `LLM_PROVIDER_REGISTRY`，支持 **5 种接入方式**：`gemini`（Google Gemini 原生 SDK）、`deepseek`、`openai`、`openrouter` 以及 `custom`（任意 OpenAI-Compatible HTTPS 端点，如自有网关或兼容代理）。
+
+- **会话级内存 BYOK（`LlmByokConfig`）**：
+  - 用户输入的 API Key **仅存于当前浏览器会话内存（`st.session_state`）**，`LlmByokConfig.api_key` 标记 `repr=False`，严禁写入本地磁盘、GCS、遥测 JSONL 或日志；切换角色或关闭会话即自动清除。
+  - 当用户显式启用 BYOK 时，若请求失败**绝不静默回退至平台托管 API Key**，避免误扣平台费用或数据意外流向非预期厂商。
+- **反 SSRF 传输层加固（`_SafeLlmHttpTransport`）**：
+  - 所有 OpenAI-Compatible 请求统一通过 `_create_safe_openai_http_client()` 创建的 `httpx.Client` 发送，强制执行：
+    1. 仅允许 `https://` 协议，拒绝内嵌账号密码（`userinfo`）、`query` 或 `fragment` 的端点 URL；
+    2. 发起请求前解析 DNS 并校验目标 IP，拒绝回环（`127.0.0.1` / `::1`）、内网私有段、链路本地及云元数据地址（如 `169.254.169.254`），并将解析后的公网 IP **固定（IP pinning）**配合原始 `Host` / TLS `sni_hostname` 发起连接，防止 DNS Rebinding；
+    3. 强制 `follow_redirects=False`，拦截所有 `3xx` 重定向（防止开放重定向绕过域名校验）。
+- **成本熔断与分账**：
+  - 开发者版 `運用・FinOps` 内置按 `game_id` 与不可逆哈希 `actor_id`（`uid_<16hex>`）聚合的 **7 日成本排行表**（`summarize_7d_cost_leaderboard()`），便于及时定位高频调用租户与预算消耗热点。
 
 ---
 
@@ -308,3 +336,5 @@ uv run python -c "from ai_demo.notifier import AlertSummary, send_liveops_alert;
 | **直接打开 Cloud Run URL 报 `403 Forbidden`** | 预期安全行为（`liveops-agent-ui` 禁止 `allUsers` 公开访问） | 请按第 4 节授予本人 `roles/run.invoker` 并通过 `gcloud run services proxy` 访问。 |
 | **`agent-ui` 调用 MCP 报 `HTTPStatusError: ... 404 Not Found`** | `liveops-mcp-server` 设置了 `INGRESS_TRAFFIC_INTERNAL_ONLY`，但 `liveops-agent-ui` 未配置 Direct VPC Egress / VPC Connector，导致 Cloud Run 前端直接拦截跨服务请求 | 使用默认 `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（仍强制 `ai-agent-reader` OIDC IAM 校验），或先为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 再切换为 `INGRESS_TRAFFIC_INTERNAL_ONLY`。（`McpToolAdapter` 已展开 `ExceptionGroup`，UI 与日志会直接显示底层 HTTP 状态码。） |
 | **开启原生 IAP 后访问 UI 报 `You don't have access`** | 个人 `@gmail.com` / 无组织（No organization）项目启用原生 `--iap` 时，Google 托管默认 OAuth 客户端拒绝外部/个人账号 | 在 Google Auth Platform 配置 External 自定义 OAuth Client 并将账号加入 Test users，或将 `enable_iap` 设为 `false` 改用第 4 节方式 B `gcloud run services proxy`。 |
+| **Copilot 提示已达每日提问次数或平台预算上限** | 触发 `DAILY_USER_QUERY_LIMIT` 或 `DAILY_PLATFORM_LLM_BUDGET_USD` 平台托管熔断 | 次日自动重置；急需继续分析时可在界面输入自己的临时 BYOK API Key（仅存内存、不落盘），或由管理员按需调整 Terraform 变量后重新应用。 |
+| **自定义 LLM 端点报 SSRF 拦截错误** | Custom `base_url` 非 `https://`、包含 `userinfo`/`query`/`fragment`、解析到内网/元数据 IP，或返回 `3xx` 重定向 | `_SafeLlmHttpTransport` 默认拦截不安全端点；请使用公网直连的合法 `https://` OpenAI-Compatible API 根路径（如 `https://api.example.com/v1`）。 |
