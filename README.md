@@ -41,7 +41,18 @@ Reproducible Python tooling with `uv` ([`pyproject.toml`](pyproject.toml) + [`uv
 | **Data Lake & DWH** | Google Cloud Storage / BigQuery (`asia-northeast1`) | `raw_data_lake`・`ai_workspace`・`dbt_artifacts` バケット、`raw_game_ops` / `raw_market` / `staging` / `analytics_marts`＋ `dev_<DBT_USER>_*`・`ci_pr_<PR>_*` 分離データセット |
 | **Ingestion, ELT, Semantic Layer & BQML** | `dbt-bigquery`, `scripts/ingest_jp_appstore_ranking.py`, `scripts/train_and_score_bqml.py`, `scripts/generate_synthetic_game_data.py` | App Store Top 20 の `$YYYYMMDD` `WRITE_TRUNCATE` 無 DML 冪等ロード、4 層 dbt モデリング（`dim_games` / `dim_fx_rates` / `fct_game_events` / `var('game_id')` 透過 / SCD2 スナップショット / 6 契約保護モデル / **206** 品質テスト）、**dbt Semantic Layer**（`metricflow_time_spine.sql` / `semantic_models.yml` / `metrics.yml`）、`BOOSTED_TREE_CLASSIFIER` 7日離脱予測 & `ARIMA_PLUS` 異常検知・予測（BYOC は任意トグル＋セルフサービス学習対応） |
 | **Generative AI, MCP, Alerting & FinOps** | Cloud Run v2 (`min=0`, IAM Auth + OIDC IAM-Protected MCP) / Docker Compose / FastMCP (`mcp_server/`) / Streamlit 1.68 (`[auth]`) / `httpx` / Gemini (`google-genai`) + OpenAI 互換（DeepSeek / OpenAI / OpenRouter / Custom） | 受控 ReAct エージェント（**6 ツール**・100MB 課金上限・45 秒制御・**反迎合プロンプト**・**二重ビュー `APP_EDITION`**・**バックグラウンド非同期実行**）、`@st.dialog` 自助 **BYOC / 可選 BQML / KB-only**、Google OIDC 認証＆RBAC（[`auth.py`](ai_demo/auth.py) / [`tenant_registry_store.py`](ai_demo/tenant_registry_store.py)）、独立読み取り専用 **MCP Server**（[`mcp_server/`](mcp_server/)）＆[`mcp_client.py`](ai_demo/mcp_client.py)、メモリ限定 **BYOK**＋`_SafeLlmHttpTransport`（反 SSRF）、マルチチャネル PII マスク済みアラート通知（[`notifier.py`](ai_demo/notifier.py)）、構造化観測ログ＆日次クォータ遮断＆**7 日コストランキング**（[`observability.py`](ai_demo/observability.py)） |
-| **Tooling, Quality, AI Eval & CI/CD** | `uv` (`pyproject.toml`, `uv.lock`), `pre-commit`, `scripts/pre_review_check.py`, `evals/run_eval.py`, GitHub Actions (**6 Workflows**), `pytest` (**625**件) | Lint/単体/**オフライン AI Eval ゲート（31/31）**（[`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml)）、**手動ライブ LLM 評価**（[`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)）、Slim CI `--defer`＋LLM SQL レビュー（[`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)）、PR 終了＆72h 残存 CI データセット削除（[`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml)）、日次自律巡検＋アラート通知＋HITL KB PR（[`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)）、**手動 OIDC Cloud Run デプロイ**（[`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)） |
+| **Tooling, Quality, AI Eval & CI/CD** | `uv` (`pyproject.toml`, `uv.lock`), `pre-commit`, `scripts/pre_review_check.py`, `evals/run_eval.py`, GitHub Actions (**6 Workflows**), `pytest` (**627**件) | Lint/単体/**オフライン AI Eval ゲート（31/31）**（[`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml)）、**手動ライブ LLM 評価**（[`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)）、Slim CI `--defer`＋LLM SQL レビュー（[`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)）、PR 終了＆72h 残存 CI データセット削除（[`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml)）、日次自律巡検＋アラート通知＋HITL KB PR（[`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)）、**手動 OIDC Cloud Run デプロイ**（[`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)） |
+
+### 製品画面プレビュー / V2 Product Showcase
+
+#### 1. ライトフラット SaaS ダッシュボード（KPI・7日 BQML 予測・重点ステージ失敗率・マルチゲーム切替）
+![LiveOps Agent V2 Dashboard with KPI cards, 7-day BQML forecast, and focus stage fail rates](docs/images/v2_dashboard.png)
+
+#### 2. AI コパイロット：迎合防止（Anti-Sycophancy）＋実データ根拠提示＋MCP / 多プロバイダ BYOK
+![LiveOps Agent V2 AI Copilot rejecting false premise with BigQuery ML forecast evidence](docs/images/v2_copilot_anti_sycophancy.png)
+
+#### 3. Google OIDC RBAC 分離＆セルフサービス BYOC / ナレッジベース専用接続ウィザード
+![LiveOps Agent V2 OIDC RBAC tenant isolation and BYOC / KB-only onboarding wizard](docs/images/v2_byoc_onboarding.png)
 
 ---
 
@@ -342,7 +353,7 @@ liveops-agent/
     ├── cloud_run_deployment.md                          # 日本リージョン Cloud Run v2 本番ホスティング・BYOK・クォータ・アラート連携 Runbook
     ├── multi_game_onboarding.md                         # 日本リージョン新規ゲーム導入 Runbook（ルート A: Terraform 5 ステップ / ルート B: ポップアップ BYOC）
     ├── claude_code_v2_handoff.md                        # V2 設計引継書アーカイブ（V2-1〜V2-3 全件実装・合入完了済み）
-    └── images/                                          # テスト実行証跡・リネージ・AI PR レビュー画像（4枚）
+    └── images/                                          # V2 UI 製品プレビュー（3枚）＋ テスト証跡・リネージ・AI PR レビュー画像（4枚）
 ```
 
 ---
