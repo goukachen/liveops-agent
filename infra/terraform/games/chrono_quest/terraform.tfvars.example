@@ -17,3 +17,9 @@ github_repository = "goukachen/liveops-agent"
 # enable_oidc_login         = true
 # admin_emails              = "<ADMIN_EMAIL>"
 # static_tenant_access_mode = "admin_only"
+
+# Optional V2 edition, daily platform LLM quotas, and cross-project routing (prevents terraform apply drift)
+# app_edition                   = "auto"
+# daily_user_query_limit        = 30
+# daily_platform_llm_budget_usd = 5.0
+# tenant_project_overrides      = { aether_chronicle = "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>" }

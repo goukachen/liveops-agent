@@ -11,8 +11,8 @@
 | 组件 / 维度 | 默认配置 / 安全红线 | 说明 |
 | :--- | :--- | :--- |
 | **Terraform 开关** | `enable_cloud_run = false`、`enable_iap = false`、`enable_oidc_login = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；按需开启 Cloud Run、原生 IAP 与 Google OIDC 应用内登录。 |
-| **`liveops-mcp-server`** | `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（默认）+ 严格 `ai-agent-reader` OIDC IAM / 可选 `MCP_AUTH_TOKEN` | `roles/run.invoker` **仅授予 `ai-agent-reader` SA（严禁 `allUsers`）**，客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token）；因无 Direct VPC Egress / VPC Connector 时 `INGRESS_TRAFFIC_INTERNAL_ONLY` 会导致 `agent-ui` 请求被 Cloud Run 前端直接以 HTTP 404 拦截，默认采用 `INGRESS_TRAFFIC_ALL` + 严格 OIDC IAM；仅当为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 后才开启 `INGRESS_TRAFFIC_INTERNAL_ONLY`。服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
-| **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**）+ `session_affinity = true` | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；`template` 块启用 `session_affinity = true` 确保 AI コパイロット 后台任务线程与浏览器 WebSocket / 2 秒局部轮询始终路由至同一容器实例；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true` 与 `TRUST_IAP_HEADERS=true`）。 |
+| **`liveops-mcp-server`** | `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（默认）+ 严格 `ai-agent-reader` OIDC IAM / 可选 `MCP_AUTH_TOKEN` + 镜像防回退 | `roles/run.invoker` **仅授予 `ai-agent-reader` SA（严禁 `allUsers`）**，客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token）；因无 Direct VPC Egress / VPC Connector 时 `INGRESS_TRAFFIC_INTERNAL_ONLY` 会导致 `agent-ui` 请求被 Cloud Run 前端直接以 HTTP 404 拦截，默认采用 `INGRESS_TRAFFIC_ALL` + 严格 OIDC IAM；仅当为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 后才开启 `INGRESS_TRAFFIC_INTERNAL_ONLY`。配置 `lifecycle { ignore_changes = [template[0].containers[0].image] }` 防止后续 `terraform apply` 将 CI/CD 发布的镜像回退为占位 `hello`。服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
+| **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**）+ `session_affinity = true` + 镜像防回退 | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；`template` 块启用 `session_affinity = true` 确保 AI コパイロット 后台任务线程与浏览器 WebSocket / 2 秒局部轮询始终路由至同一容器实例；配置 `lifecycle { ignore_changes = [template[0].containers[0].image] }` 避免 `terraform apply` 覆盖 `deploy_cloud_run.yml` 滚动更新的镜像标签；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true` 与 `TRUST_IAP_HEADERS=true`）。 |
 | **弹性缩容（Scale-to-Zero）** | `min_instance_count = 0`，`max_instance_count = 2` | 闲时自动缩容至 0 实例，避免空转计费。 |
 | **Secret Manager** | 仅 Terraform 创建密钥容器（**严禁 `secret_version`**） | 副本锁定日本区 `asia-northeast1`，仅向 `ai-agent-reader` 授予资源级 `roles/secretmanager.secretAccessor`；真实 API Key 由运维人员通过 CLI 写入。 |
 | **OIDC 无密钥部署** | `cloud-run-deployer` SA + GitHub WIF | 仅授予仓库级 `artifactregistry.writer`、项目级 `run.developer`、`ai-agent-reader` 级 `iam.serviceAccountUser` 与本仓库 WIF 绑定，**零静态 JSON 密钥**。 |
@@ -46,13 +46,16 @@ cloud_run_max_instances = 2
 # admin_emails              = "<ADMIN_EMAIL>"
 # static_tenant_access_mode = "admin_only"  # admin_only (仅管理员) | all_readonly (所有登录用户只读)
 
-# 可选：V2 视图模式与每日平台托管成本熔断（防止 terraform apply 产生环境变量漂移）
+# 可选：V2 视图模式、每日平台托管成本熔断与跨项目静态租户路由（防止 terraform apply 产生环境变量漂移）
 # app_edition                   = "auto"  # auto | user | developer
 # daily_user_query_limit        = 30      # 0 表示不限制；当前推荐生产基线示例 30
 # daily_platform_llm_budget_usd = 5.0     # 0 表示不限制；当前推荐生产基线示例 5.0
+# tenant_project_overrides      = { aether_chronicle = "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>" }
 ```
 
-> **防漂移提示**：若已通过 `gcloud run services update` 在线上 `liveops-agent-ui` 配置过 `APP_EDITION`、`DAILY_USER_QUERY_LIMIT` 或 `DAILY_PLATFORM_LLM_BUDGET_USD`，后续执行 `terraform plan/apply` 前务必在本地 `terraform.tfvars`（或 `-var`）显式传入对应值，避免被模块默认值（`auto` / `0` / `0`）覆盖回退。
+> **防漂移提示**：
+> - 若已通过 `gcloud run services update` 在线上 `liveops-agent-ui` 配置过 `APP_EDITION`、`DAILY_USER_QUERY_LIMIT`、`DAILY_PLATFORM_LLM_BUDGET_USD` 或 `TENANT_PROJECT_OVERRIDES`，后续执行 `terraform plan/apply` 前务必在本地 `terraform.tfvars`（或 `-var`）显式传入对应值，避免被模块默认值（`auto` / `0` / `0` / `{}`）覆盖回退（`tenant_project_overrides` 仅注入 `liveops-agent-ui`，不注入 `liveops-mcp-server`，且严禁在提交至仓库的文件中硬编码真实 GCP Project ID）。
+> - `google_cloud_run_v2_service.mcp_server` 与 `google_cloud_run_v2_service.agent_ui` 均已启用 `lifecycle { ignore_changes = [template[0].containers[0].image] }`，首次创建使用占位镜像 `var.cloud_run_image` 后，后续执行 `terraform apply` 不会将 `deploy_cloud_run.yml` 滚动发布的生产镜像回退为 `hello`。
 
 > 若首次在项目内启用 `iap.googleapis.com` 且尚未自动生成 IAP 服务代理账号，可执行一次：
 > `gcloud beta services identity create --service=iap.googleapis.com --project="$env:GCP_PROJECT_ID"`，然后再执行 `terraform apply` 为 `service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com` 授予 `roles/run.invoker`。
@@ -259,7 +262,7 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
 | **`TRUST_IAP_HEADERS`** | `agent-ui` | 当 `REQUIRE_AUTH_HEADER=true` 时默认 `true`，否则 `false` | 显式控制是否采信 `X-Goog-Authenticated-User-Email`；为 `false` 时完全忽略该请求头（保留下拉框），防止非 IAP 反代场景伪造头锁定身份。`X-Goog-IAP-JWT-Assertion` 签名校验作为后续可选项保留。 |
 | **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | JSON 映射 `{"<EMAIL>": "<actor_id>"}`，仅支持白名单 `ACTOR_ROLES`；未命中则回退 `default_operator`。 |
-| **`TENANT_PROJECT_OVERRIDES`** | `agent-ui` | 空 | 运行时 JSON 映射 `{"aether_chronicle": "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"}`，将内置静态租户透明路由至各自独立 GCP 项目（不写入仓库配置文件）。解析优先级：`BYOC gcp_project_id` > `TENANT_PROJECT_OVERRIDES[game_id]` > `GCP_PROJECT_ID`；目标项目与默认 `GCP_PROJECT_ID` 不同时自动安全切换至 `local` 隔离执行器。 |
+| **`TENANT_PROJECT_OVERRIDES`** | `agent-ui` | 空（Terraform 变量 `tenant_project_overrides` 非空时 `jsonencode` 注入） | 运行时 JSON 映射 `{"aether_chronicle": "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"}`，将内置静态租户透明路由至各自独立 GCP 项目（不写入仓库配置文件）。解析优先级：`BYOC gcp_project_id` > `TENANT_PROJECT_OVERRIDES[game_id]` > `GCP_PROJECT_ID`；目标项目与默认 `GCP_PROJECT_ID` 不同时自动安全切换至 `local` 隔离执行器（仅注入 `liveops-agent-ui`，不注入 `liveops-mcp-server`）。 |
 | **`ENABLE_BACKGROUND_COPILOT`** | `agent-ui` | `true` | 是否开启 AI コパイロット 后台异步执行（切换 Tab / 浏览看板期间持续在后台运行，并通过按需 `@st.fragment(run_every="2s")` 局部轮询自动回填结果；配合 `liveops-agent-ui` 的 `session_affinity = true` 确保同一浏览器会话始终命中同一实例与内存任务管理器）。设为 `false` 时回退为阻塞式同步执行。 |
 | **`AGENT_MAX_INPUT_TOKENS`** | `agent-ui` | `80000` | 单次 ReAct 请求累计输入 Token 软上限；达到后停止工具循环并进入最终合成（非法值自动回退 `80000`）。 |
 | **`ENABLE_DETERMINISTIC_ROUTING`** | `agent-ui` | `true` | 是否开启单一语义指标确定性提示路由（命中且无多跳关键词/附件时注入 `canonical_sql` 并将 `max_steps` 收紧为 `min(max_steps, 3)`，仍受全部 SQL 护栏约束）。 |

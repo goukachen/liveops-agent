@@ -43,6 +43,7 @@ CLOUD_RUN_VARIABLES: tuple[str, ...] = (
     "app_edition",
     "daily_user_query_limit",
     "daily_platform_llm_budget_usd",
+    "tenant_project_overrides",
 )
 
 CLOUD_RUN_OUTPUTS: tuple[str, ...] = (
@@ -195,6 +196,15 @@ def test_cloud_run_variables_defaults_validations_and_length(tf_dir: Path) -> No
     assert re.search(r"default\s*=\s*0\b", budget_block)
     assert re.search(r"nullable\s*=\s*false\b", budget_block)
     assert "var.daily_platform_llm_budget_usd >= 0" in budget_block
+
+    overrides_block = _extract_hcl_block(vars_tf, r'variable\s+"tenant_project_overrides"\s*\{')
+    assert re.search(r"type\s*=\s*map\(string\)", overrides_block)
+    assert re.search(r"default\s*=\s*\{\}", overrides_block)
+    assert re.search(r"nullable\s*=\s*false\b", overrides_block)
+    assert "var.tenant_project_overrides" in overrides_block
+    assert "^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$" in overrides_block
+    assert "^[a-z][a-z0-9-]{4,28}[a-z0-9]$" in overrides_block
+    assert "TENANT_PROJECT_OVERRIDES" in overrides_block
 
 
 @pytest.mark.parametrize(
@@ -385,6 +395,10 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     assert "container_port = 8090" in mcp_block
     for env_name in ("GAME_ID", "GCP_PROJECT_ID", "BQ_LOCATION"):
         assert f'name  = "{env_name}"' in mcp_block
+    assert "TENANT_PROJECT_OVERRIDES" not in mcp_block
+    mcp_lifecycle = _extract_hcl_block(mcp_block, r"lifecycle\s*\{")
+    assert "ignore_changes" in mcp_lifecycle
+    assert "template[0].containers[0].image" in mcp_lifecycle
 
     invoker_block = _extract_hcl_block(
         main_tf,
@@ -431,6 +445,12 @@ def test_cloud_run_services_ingress_iam_and_env_configuration() -> None:
     assert 'name  = "DAILY_PLATFORM_LLM_BUDGET_USD"' in ui_block
     assert "value = tostring(var.daily_platform_llm_budget_usd)" in ui_block
     assert "DAILY_PLATFORM_LLM_BUDGET_USD" not in mcp_block
+    assert "length(var.tenant_project_overrides) > 0 ? [1] : []" in ui_block
+    assert 'name  = "TENANT_PROJECT_OVERRIDES"' in ui_block
+    assert "value = jsonencode(var.tenant_project_overrides)" in ui_block
+    ui_lifecycle = _extract_hcl_block(ui_block, r"lifecycle\s*\{")
+    assert "ignore_changes" in ui_lifecycle
+    assert "template[0].containers[0].image" in ui_lifecycle
     assert "google_secret_manager_secret.gemini_api_key[0].secret_id" in ui_block
     assert "google_secret_manager_secret.deepseek_api_key[0].secret_id" in ui_block
     assert 'version = "latest"' in ui_block
@@ -769,3 +789,42 @@ def test_resolve_tenant_script_validates_registry_and_blocks_injection(tmp_path:
     for bad_tag in ("v1;whoami", "$(id)", "v1 && rm -rf /", "bad tag", ".leadingdot", "a/b"):
         rc, _, _ = _run_validator("chrono_quest", bad_tag)
         assert rc != 0, f"Unsafe image_tag {bad_tag!r} should fail validation"
+
+
+@pytest.mark.parametrize(
+    ("root_dir", "self_placeholder", "peer_game", "peer_placeholder"),
+    [
+        (
+            TERRAFORM_ROOT / "games" / "chrono_quest",
+            "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>",
+            "aether_chronicle",
+            "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>",
+        ),
+        (
+            TERRAFORM_ROOT / "games" / "aether_chronicle",
+            "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>",
+            "chrono_quest",
+            "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>",
+        ),
+    ],
+    ids=["chrono_quest", "aether_chronicle"],
+)
+def test_tfvars_examples_include_drift_protection_without_real_secrets(
+    root_dir: Path,
+    self_placeholder: str,
+    peer_game: str,
+    peer_placeholder: str,
+) -> None:
+    """Verify terraform.tfvars.example templates document V2 drift vars using placeholders only."""
+    content = _read(root_dir / "terraform.tfvars.example")
+    assert f'project_id        = "{self_placeholder}"' in content
+    assert '# app_edition                   = "auto"' in content
+    assert "# daily_user_query_limit        = 30" in content
+    assert "# daily_platform_llm_budget_usd = 5.0" in content
+    assert f'# tenant_project_overrides      = {{ {peer_game} = "{peer_placeholder}" }}' in content
+
+    for sig in CREDENTIAL_SIGNATURES:
+        assert sig not in content, f"Forbidden credential signature {sig!r} in {root_dir}"
+    assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", content), (
+        f"Real email address must not appear in {root_dir / 'terraform.tfvars.example'}"
+    )
