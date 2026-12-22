@@ -473,14 +473,22 @@ def _can_access_static_tenant(
     principal_id: str | None,
     is_admin: bool,
     static_access_mode: str,
+    *,
+    game_id: str | None = None,
+    static_member_map: Mapping[str, Sequence[str]] | None = None,
 ) -> bool:
     """Return True if principal/admin may access built-in static tenants under RBAC."""
     if is_admin:
         return True
-    if static_access_mode != "all_readonly":
-        return False
     pid = str(principal_id or "").strip()
-    return bool(pid and _PRINCIPAL_ID_RE.fullmatch(pid))
+    if not pid or not _PRINCIPAL_ID_RE.fullmatch(pid):
+        return False
+    if static_access_mode == "all_readonly":
+        return True
+    if game_id and static_member_map:
+        allowed_members = static_member_map.get(game_id.strip().lower(), ())
+        return pid in {str(m).strip() for m in allowed_members if str(m).strip()}
+    return False
 
 
 def _can_view_dynamic_obj(
@@ -528,6 +536,7 @@ def list_available_tenants(
     is_admin: bool = False,
     enforce_ownership: bool = False,
     static_access_mode: str | None = None,
+    static_member_map: Mapping[str, Sequence[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge static games/registry.yaml and dynamic TenantRegistryStore into a unified list."""
     resolved_root = (project_root or PROJECT_ROOT).resolve()
@@ -535,55 +544,67 @@ def list_available_tenants(
     static_registry = load_registry(registry_path) if registry_path.is_file() else {}
     normalized_ensure = (ensure_game_id or "").strip().lower()
     resolved_mode = resolve_static_tenant_access_mode(static_access_mode)
-    can_access_static = (
-        True
-        if not enforce_ownership
-        else _can_access_static_tenant(principal_id, is_admin, resolved_mode)
-    )
 
     entries: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
-    if can_access_static:
-        project_overrides = resolve_tenant_project_overrides()
-        for gid, reg_entry in static_registry.items():
-            is_enabled = bool(reg_entry.get("enabled", False))
-            if (
-                not include_disabled_static
-                and not is_enabled
-                and (enforce_ownership or gid != normalized_ensure)
-            ):
-                continue
-            base_currency = "JPY"
-            timezone = "Asia/Tokyo"
-            display_name = str(reg_entry.get("display_name") or gid).strip()
-            region = str(reg_entry.get("region") or "asia-northeast1").strip()
-            enable_bqml = True
-            try:
-                static_cfg = load_tenant_config(gid, project_root=resolved_root)
-                base_currency = static_cfg.base_currency
-                timezone = static_cfg.timezone
-                display_name = static_cfg.display_name
-                enable_bqml = bool(getattr(static_cfg, "enable_bqml", True))
-            except (FileNotFoundError, ValueError):
-                pass
-            seen_ids.add(gid)
-            entries.append(
-                {
-                    "game_id": gid,
-                    "display_name": display_name,
-                    "region": region,
-                    "bq_location": region or "asia-northeast1",
-                    "base_currency": base_currency,
-                    "timezone": timezone,
-                    "gcp_project_id": project_overrides.get(gid, ""),
-                    "enabled": is_enabled,
-                    "enable_bqml": enable_bqml,
-                    "is_dynamic": False,
-                    "owner_id": "",
-                    "member_ids": (),
-                }
+    project_overrides: dict[str, str] | None = None
+    for gid, reg_entry in static_registry.items():
+        if enforce_ownership and not _can_access_static_tenant(
+            principal_id,
+            is_admin,
+            resolved_mode,
+            game_id=gid,
+            static_member_map=static_member_map,
+        ):
+            continue
+        is_enabled = bool(reg_entry.get("enabled", False))
+        if (
+            not include_disabled_static
+            and not is_enabled
+            and (enforce_ownership or gid != normalized_ensure)
+        ):
+            continue
+        if project_overrides is None:
+            project_overrides = resolve_tenant_project_overrides()
+        base_currency = "JPY"
+        timezone = "Asia/Tokyo"
+        display_name = str(reg_entry.get("display_name") or gid).strip()
+        region = str(reg_entry.get("region") or "asia-northeast1").strip()
+        enable_bqml = True
+        try:
+            static_cfg = load_tenant_config(gid, project_root=resolved_root)
+            base_currency = static_cfg.base_currency
+            timezone = static_cfg.timezone
+            display_name = static_cfg.display_name
+            enable_bqml = bool(getattr(static_cfg, "enable_bqml", True))
+        except (FileNotFoundError, ValueError):
+            pass
+        raw_static_members = (static_member_map or {}).get(gid, ())
+        static_members = tuple(
+            dict.fromkeys(
+                str(m).strip()
+                for m in raw_static_members
+                if str(m).strip() and _PRINCIPAL_ID_RE.fullmatch(str(m).strip())
             )
+        )
+        seen_ids.add(gid)
+        entries.append(
+            {
+                "game_id": gid,
+                "display_name": display_name,
+                "region": region,
+                "bq_location": region or "asia-northeast1",
+                "base_currency": base_currency,
+                "timezone": timezone,
+                "gcp_project_id": project_overrides.get(gid, ""),
+                "enabled": is_enabled,
+                "enable_bqml": enable_bqml,
+                "is_dynamic": False,
+                "owner_id": "",
+                "member_ids": static_members,
+            }
+        )
 
     if registry_store is not None:
         dynamic_list = _call_store_method(
@@ -633,6 +654,7 @@ def load_unified_tenant_config(
     is_admin: bool = False,
     enforce_ownership: bool = False,
     static_access_mode: str | None = None,
+    static_member_map: Mapping[str, Sequence[str]] | None = None,
 ) -> TenantConfig:
     """Resolve static or dynamic tenant config while enforcing RBAC & cross-tenant isolation."""
     raw_arg = (game_id or "").strip() if game_id is not None else ""
@@ -652,7 +674,11 @@ def load_unified_tenant_config(
 
     if candidate in static_registry:
         if enforce_ownership and not _can_access_static_tenant(
-            principal_id, is_admin, resolved_mode
+            principal_id,
+            is_admin,
+            resolved_mode,
+            game_id=candidate,
+            static_member_map=static_member_map,
         ):
             raise PermissionError(
                 f"Permission denied to access static built-in tenant {candidate!r}."

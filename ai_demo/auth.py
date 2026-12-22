@@ -7,7 +7,8 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -47,6 +48,7 @@ class Principal:
     display_name: str
     is_admin: bool
     auth_source: AuthSource
+    is_root: bool = False
 
 
 def is_oidc_login_enabled() -> bool:
@@ -166,33 +168,57 @@ def mask_email_for_display(email: str) -> str:
     return f"{local[0]}***@{domain}"
 
 
-def get_admin_emails() -> frozenset[str]:
-    """Parse comma-separated ADMIN_EMAILS allowlist in memory (never persisted to disk)."""
-    raw = os.environ.get("ADMIN_EMAILS", "").strip()
+def _parse_email_allowlist(env_name: str) -> frozenset[str]:
+    """Parse a comma-separated email allowlist env var in memory (never persisted to disk)."""
+    raw = os.environ.get(env_name, "").strip()
     if not raw:
         return frozenset()
-    admins: set[str] = set()
+    emails: set[str] = set()
     for token in raw.split(","):
         candidate = token.strip()
         if not candidate:
             continue
         try:
-            admins.add(normalize_email(candidate))
+            emails.add(normalize_email(candidate))
         except ValueError:
             print(
-                "[Auth Warning] Ignoring malformed entry in ADMIN_EMAILS.",
+                f"[Auth Warning] Ignoring malformed entry in {env_name}.",
                 file=sys.stderr,
             )
-    return frozenset(admins)
+    return frozenset(emails)
+
+
+def get_admin_emails() -> frozenset[str]:
+    """Parse comma-separated ADMIN_EMAILS allowlist in memory (never persisted to disk)."""
+    return _parse_email_allowlist("ADMIN_EMAILS")
+
+
+def get_root_admin_emails() -> frozenset[str]:
+    """Parse ROOT_ADMIN_EMAILS allowlist; fall back to ADMIN_EMAILS when unset or blank."""
+    if not os.environ.get("ROOT_ADMIN_EMAILS", "").strip():
+        return get_admin_emails()
+    return _parse_email_allowlist("ROOT_ADMIN_EMAILS")
 
 
 def is_admin_email(email: str) -> bool:
-    """Return True if normalized email is in the in-memory ADMIN_EMAILS allowlist."""
+    """Return True if normalized email is in ROOT_ADMIN_EMAILS or ADMIN_EMAILS."""
     try:
         normalized = normalize_email(email)
     except ValueError:
         return False
-    return normalized in get_admin_emails()
+    return normalized in (get_root_admin_emails() | get_admin_emails())
+
+
+def apply_dynamic_admins(
+    principal: Principal | None,
+    extra_admin_ids: AbstractSet[str] | None,
+) -> Principal | None:
+    """Promote principal to is_admin=True if in dynamic admin IDs (never modifies is_root)."""
+    if principal is None or principal.is_admin or not extra_admin_ids:
+        return principal
+    if principal.principal_id in extra_admin_ids:
+        return replace(principal, is_admin=True)
+    return principal
 
 
 def _read_user_claim(user_obj: Any, key: str) -> Any:
@@ -221,7 +247,9 @@ def _mask_display_name(raw_name: str) -> str:
     return masked_name
 
 
-def resolve_oidc_principal() -> Principal | None:
+def resolve_oidc_principal(
+    extra_admin_ids: AbstractSet[str] | None = None,
+) -> Principal | None:
     """Resolve authenticated Principal from st.user claims; return None when unauthenticated."""
     user_obj = getattr(st, "user", None)
     is_logged_in = _read_user_claim(user_obj, "is_logged_in")
@@ -250,12 +278,17 @@ def resolve_oidc_principal() -> Principal | None:
     else:
         display_name = masked_email
 
+    is_root = normalized_email in get_root_admin_emails()
+    env_is_admin = is_root or (normalized_email in get_admin_emails())
+    dynamic_is_admin = bool(extra_admin_ids and principal_id in extra_admin_ids)
+
     return Principal(
         principal_id=principal_id,
         masked_email=masked_email,
         display_name=display_name,
-        is_admin=normalized_email in get_admin_emails(),
+        is_admin=(env_is_admin or dynamic_is_admin),
         auth_source="oidc",
+        is_root=is_root,
     )
 
 
@@ -320,10 +353,12 @@ __all__ = [
     "AuthSource",
     "Principal",
     "StaticTenantAccessMode",
+    "apply_dynamic_admins",
     "can_toggle_user_edition_preview",
     "derive_principal_id",
     "get_admin_emails",
     "get_app_edition_setting",
+    "get_root_admin_emails",
     "get_static_tenant_access_mode",
     "is_admin_email",
     "is_oidc_login_enabled",

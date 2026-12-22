@@ -63,6 +63,8 @@ from text_to_sql_demo import (  # noqa: E402
 )
 
 try:
+    from ai_demo import access_control_store as _access_control_store  # noqa: E402
+    from ai_demo import access_control_view as _access_control_view  # noqa: E402
     from ai_demo import auth as _auth  # noqa: E402
     from ai_demo import background_jobs as _background_jobs  # noqa: E402
     from ai_demo import dashboard_view as _dashboard_view  # noqa: E402
@@ -76,6 +78,8 @@ try:
         resolve_tool_backend,
     )
 except ImportError:
+    import access_control_store as _access_control_store  # noqa: E402
+    import access_control_view as _access_control_view  # noqa: E402
     import auth as _auth  # noqa: E402
     import background_jobs as _background_jobs  # noqa: E402
     import dashboard_view as _dashboard_view  # noqa: E402
@@ -504,6 +508,13 @@ def _create_tenant_registry_store(
     )
 
 
+def _create_access_control_store(
+    store: WorkspaceStore | None = None,
+) -> _access_control_store.AccessControlStore:
+    """Create an AccessControlStore bound to the active WorkspaceStore."""
+    return _access_control_store.AccessControlStore(workspace_store=store)
+
+
 def _resolve_effective_tool_backend(
     tenant_cfg: _tenant_config.TenantConfig | None = None,
     *,
@@ -617,6 +628,8 @@ def _switch_active_tenant(
     st.session_state.pop("copilot_retry_pending_turn", None)
     st.session_state.pop("copilot_failed_job_notice", None)
     st.session_state["onboarding_dialog_open"] = False
+    st.session_state["access_dialog_open"] = False
+    _access_control_view.reset_access_control_state()
     _clear_distill_state()
     _dashboard_view.clear_dashboard_cache()
     st.rerun()
@@ -1535,6 +1548,11 @@ def _render_sidebar(
     tenant_entries = available_tenants
     if tenant_entries is None:
         active_registry = registry_store or _create_tenant_registry_store(store)
+        static_member_map = (
+            _create_access_control_store(store).get_static_member_map()
+            if enforce_ownership
+            else None
+        )
         tenant_entries = _tenant_config.list_available_tenants(
             registry_store=active_registry,
             project_root=_tenant_config.PROJECT_ROOT,
@@ -1547,6 +1565,7 @@ def _render_sidebar(
             principal_id=principal.principal_id if principal is not None else None,
             is_admin=principal.is_admin if principal is not None else False,
             enforce_ownership=enforce_ownership,
+            static_member_map=static_member_map,
         )
     entry_by_id = {str(item["game_id"]): item for item in tenant_entries}
     menu_options = [str(item["game_id"]) for item in tenant_entries]
@@ -1640,8 +1659,28 @@ def _render_sidebar(
             type="secondary",
         ):
             _onboarding_view.reset_onboarding_form()
+            _access_control_view.reset_access_control_state()
+            st.session_state["access_dialog_open"] = False
             st.session_state["onboarding_dialog_open"] = active_tenant is not None
             st.rerun()
+
+        if (
+            enforce_ownership
+            and principal is not None
+            and principal.is_admin
+            and not is_user_edition
+        ):
+            if st.button(
+                "メンバー・権限管理",
+                key="sidebar_access_mgmt_btn",
+                icon=":material/group_add:",
+                width="stretch",
+                type="secondary",
+            ):
+                _access_control_view.reset_access_control_state()
+                st.session_state["onboarding_dialog_open"] = False
+                st.session_state["access_dialog_open"] = True
+                st.rerun()
 
         if principal is not None:
             selected_actor = principal.principal_id
@@ -1649,11 +1688,17 @@ def _render_sidebar(
                 id_row = st.container(horizontal=True, vertical_alignment="center")
                 with id_row:
                     st.markdown(f"**{principal.display_name}**")
-                    if principal.is_admin:
+                    if principal.is_root:
+                        st.badge(
+                            "ルート管理者",
+                            icon=":material/verified_user:",
+                            color="violet",
+                        )
+                    elif principal.is_admin:
                         st.badge(
                             "管理者",
                             icon=":material/admin_panel_settings:",
-                            color="violet",
+                            color="blue",
                         )
                 st.caption(f"認証アカウント: `{principal.masked_email}`")
                 st.caption(f"識別 ID: `{principal.principal_id}`")
@@ -1673,6 +1718,8 @@ def _render_sidebar(
                     st.session_state.pop("ops_subtab", None)
                     st.session_state.pop("preview_user_edition", None)
                     st.session_state["onboarding_dialog_open"] = False
+                    st.session_state["access_dialog_open"] = False
+                    _access_control_view.reset_access_control_state()
                     _clear_distill_state()
                     _clear_byok_state()
                     _onboarding_view.reset_onboarding_form()
@@ -3942,6 +3989,53 @@ def _open_onboarding_dialog(
     )
 
 
+def _close_access_dialog() -> None:
+    """Close the unified member & root-admin management modal dialog."""
+    st.session_state["access_dialog_open"] = False
+    _access_control_view.reset_access_control_state()
+
+
+@st.dialog(
+    "メンバー・権限管理",
+    width="large",
+    icon=":material/admin_panel_settings:",
+    on_dismiss=_close_access_dialog,
+)
+def _open_access_dialog(
+    *,
+    access_store: _access_control_store.AccessControlStore,
+    registry_store: _tenant_registry_store.TenantRegistryStore,
+    principal: _auth.Principal,
+) -> None:
+    """Render unified member management and root-admin account management modal."""
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(
+            "組み込みゲーム・BYOC ゲームの閲覧メンバー管理と、"
+            "ルート管理者による管理者アカウント管理を実行できます。"
+        )
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="right",
+            width="content",
+            vertical_alignment="center",
+        ):
+            if st.button(
+                "閉じる",
+                key="access_close_dialog_btn",
+                icon=":material/close:",
+                type="secondary",
+                width="content",
+            ):
+                _close_access_dialog()
+                st.rerun()
+
+    _access_control_view.render_access_control_panel(
+        access_store=access_store,
+        registry_store=registry_store,
+        principal=principal,
+    )
+
+
 def _render_ops_view(
     *,
     tenant_cfg: _tenant_config.TenantConfig,
@@ -4261,8 +4355,10 @@ def _render_empty_tenant_onboarding(
 def main() -> None:
     """Render the Streamlit multi-tenant LiveOps SaaS workspace."""
     st.session_state.setdefault("onboarding_dialog_open", False)
+    st.session_state.setdefault("access_dialog_open", False)
     oidc_enabled = _auth.is_oidc_login_enabled()
     principal: _auth.Principal | None = None
+    access_store: _access_control_store.AccessControlStore | None = None
 
     if oidc_enabled:
         st.set_page_config(
@@ -4294,6 +4390,8 @@ def main() -> None:
             st.session_state.pop("ops_subtab", None)
             st.session_state.pop("preview_user_edition", None)
             st.session_state["onboarding_dialog_open"] = False
+            st.session_state["access_dialog_open"] = False
+            _access_control_view.reset_access_control_state()
             _clear_distill_state()
             _clear_byok_state()
             _onboarding_view.reset_onboarding_form()
@@ -4303,6 +4401,12 @@ def main() -> None:
             st.error(f"WorkspaceStore の初期化に失敗しました：{store_error}")
             return
 
+        access_store = _create_access_control_store(store)
+        resolved_principal = _auth.apply_dynamic_admins(principal, access_store.list_admin_ids())
+        assert resolved_principal is not None
+        principal = resolved_principal
+        static_member_map = access_store.get_static_member_map()
+
         registry_store = _create_tenant_registry_store(store)
         available_tenants = _tenant_config.list_available_tenants(
             registry_store=registry_store,
@@ -4311,6 +4415,7 @@ def main() -> None:
             principal_id=principal.principal_id,
             is_admin=principal.is_admin,
             enforce_ownership=True,
+            static_member_map=static_member_map,
         )
         allowed_ids = {str(item["game_id"]) for item in available_tenants}
         requested_game_id = str(st.session_state.get("active_game_id") or "").strip().lower()
@@ -4331,6 +4436,7 @@ def main() -> None:
                     principal_id=principal.principal_id,
                     is_admin=principal.is_admin,
                     enforce_ownership=True,
+                    static_member_map=static_member_map,
                 )
             except (ValueError, PermissionError):
                 fallback_gid = str(available_tenants[0]["game_id"])
@@ -4343,6 +4449,7 @@ def main() -> None:
                         principal_id=principal.principal_id,
                         is_admin=principal.is_admin,
                         enforce_ownership=True,
+                        static_member_map=static_member_map,
                     )
                 except (ValueError, PermissionError):
                     tenant_cfg = None
@@ -4652,6 +4759,10 @@ def main() -> None:
             game_ids=sorted(allowed_ids) if allowed_ids else [tenant_cfg.game_id],
         )
 
+    if is_user_edition and st.session_state.get("access_dialog_open"):
+        st.session_state["access_dialog_open"] = False
+        _access_control_view.reset_access_control_state()
+
     if st.session_state.get("onboarding_dialog_open"):
         dialog_default_project = (
             os.environ.get("GCP_PROJECT_ID", "").strip()
@@ -4667,6 +4778,18 @@ def main() -> None:
             is_admin=principal.is_admin if principal is not None else False,
             enforce_ownership=enforce_ownership,
             allowed_game_ids=allowed_ids,
+        )
+    elif (
+        st.session_state.get("access_dialog_open")
+        and enforce_ownership
+        and principal is not None
+        and principal.is_admin
+        and not is_user_edition
+    ):
+        _open_access_dialog(
+            access_store=access_store or _create_access_control_store(store),
+            registry_store=registry_store or _create_tenant_registry_store(store),
+            principal=principal,
         )
 
 
