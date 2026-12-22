@@ -632,6 +632,12 @@ resource "google_cloud_run_v2_service" "mcp_server" {
     data_domain = "liveops_agent"
   }
 
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+    ]
+  }
+
   depends_on = [google_project_service.cloud_run_apis]
 }
 
@@ -739,6 +745,14 @@ resource "google_cloud_run_v2_service" "agent_ui" {
       }
 
       dynamic "env" {
+        for_each = length(var.tenant_project_overrides) > 0 ? [1] : []
+        content {
+          name  = "TENANT_PROJECT_OVERRIDES"
+          value = jsonencode(var.tenant_project_overrides)
+        }
+      }
+
+      dynamic "env" {
         for_each = var.enable_iap ? [1] : []
         content {
           name  = "REQUIRE_AUTH_HEADER"
@@ -822,6 +836,12 @@ resource "google_cloud_run_v2_service" "agent_ui" {
     game_id     = var.game_id
     layer       = "serving"
     data_domain = "liveops_agent"
+  }
+
+  lifecycle {
+    ignore_changes = [
+      template[0].containers[0].image,
+    ]
   }
 
   depends_on = [

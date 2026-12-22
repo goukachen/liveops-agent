@@ -297,3 +297,18 @@ variable "daily_platform_llm_budget_usd" {
     error_message = "daily_platform_llm_budget_usd must be non-negative."
   }
 }
+
+variable "tenant_project_overrides" {
+  type        = map(string)
+  default     = {}
+  nullable    = false
+  description = "Optional mapping of built-in game_id to target GCP project ID injected as JSON env var TENANT_PROJECT_OVERRIDES into liveops-agent-ui for cross-project routing (never hardcode real project IDs in committed files)."
+
+  validation {
+    condition = alltrue([
+      for game_id, project_id in var.tenant_project_overrides :
+      can(regex("^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$", game_id)) && can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", project_id))
+    ])
+    error_message = "tenant_project_overrides keys must be lowercase snake_case game_ids and values must be valid GCP project IDs."
+  }
+}

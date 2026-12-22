@@ -32,4 +32,5 @@ module "game_project" {
   app_edition                             = var.app_edition
   daily_user_query_limit                  = var.daily_user_query_limit
   daily_platform_llm_budget_usd           = var.daily_platform_llm_budget_usd
+  tenant_project_overrides                = var.tenant_project_overrides
 }

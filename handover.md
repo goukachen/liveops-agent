@@ -11,9 +11,9 @@
 
 ## 当前项目基线快照（2026-12-21）
 
-- **主干最新基线**：`main` @ `7e79618`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由、PR #42 弹窗式 BYOC / KB-only、PR #44 双视图 + 反谄媚 Prompt & 红队 Eval、PR #45 BYOC 可选 BQML 开关与自助训练、PR #46 多厂商 BYOK + 反 SSRF 传输层 + 每日配额熔断 & 7 日成本排行、PR #47 V2 交接文档 + Cloud Run 环境变量防漂移 + `httpx` 显式声明）。
-- **自动化验证基线（`main` @ `7e79618`）**：全量 `pytest` **625 passed**，离线 AI Eval（`evals/run_eval.py --mode offline --tier full`）**31/31 PASS**，`pre_review_check.py` / `ruff` / `pre-commit` 全绿。
-- **当前文档收尾分支**：`docs/sync-v2-readme-and-platform-guide`（同步 V2 全量 `README.md` / Runbook / 归档横幅、新增中文综合指南 `docs/platform_guide.md` 与面向业务/管理层的中日双语业务说明文档 `docs/business_overview_zh.md` / `docs/business_overview_ja.md`）。
+- **主干最新基线**：`main` @ `008f632`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由、PR #42 弹窗式 BYOC / KB-only、PR #43 `aether_chronicle` 初始 KB 自动洞察、PR #44 双视图 + 反谄媚 Prompt & 红队 Eval、PR #45 BYOC 可选 BQML 开关与自助训练、PR #46 多厂商 BYOK + 反 SSRF 传输层 + 每日配额熔断 & 7 日成本排行、PR #47 V2 交接文档 + Cloud Run 环境变量防漂移 + `httpx` 显式声明、PR #48 V2 全景文档与中日双语业务说明）。
+- **自动化验证基线（`main` @ `008f632`）**：本分支清理 PR #43 跨租户仿真关卡术语重叠条目后，全量 `pytest` **627 passed**（含 `test_cloud_run_terraform.py` + `test_terraform_structure.py` **25 passed**），`pre_review_check.py` / `ruff` / `pre-commit` 全绿；离线 AI Eval 沿用 `7e79618` 基线 **31/31 PASS**。
+- **当前功能分支**：`feat/terraform-cloud-run-drift-protection`（Cloud Run Terraform 防漂移加固：`tenant_project_overrides` 变量透传与条件注入 + 双服务 `lifecycle.ignore_changes` 防镜像回退 + `terraform.tfvars.example` 模板与文档同步；`chrono_quest` GitHub Environment `GCP_PROJECT_ID` Secret 已对齐，占位符 `<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）。
 - **生产双游戏 GCP 隔离环境（`asia-northeast1`）**：
   - 首款租户 `chrono_quest`（`<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）：生产数仓、BQML、Cloud Run 双服务最新 Revision 为 `liveops-agent-ui-00020-gj2` 与 `liveops-mcp-server-00012-j8l`（镜像 tag `35894a9`），已配置 `APP_EDITION=auto`、`DAILY_USER_QUERY_LIMIT=30` 与 `DAILY_PLATFORM_LLM_BUDGET_USD=5.0`；Google OIDC 登录（`/etc/liveops/secrets.toml` + `STREAMLIT_SECRETS_FILES`）、`--session-affinity` 与 `TENANT_PROJECT_OVERRIDES` 均已上线实测通过。
   - 第二款租户 `aether_chronicle`（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）：独立 GCP 项目、TFState 与全套 Terraform 资源（3 GCS 桶 / 4 BigQuery 数据集 / 3 SA / GitHub OIDC WIF）、45 天仿真数据、`dbt build --target prod`（194/194 PASS）、BQML 模型与 27/27 ML 测试、Slim CI `prod/manifest.json`、GitHub Environment Secrets 与跨项目只读 IAM 均已上线验证通过。
@@ -51,24 +51,30 @@
   - 在 `ai_demo/text_to_sql_demo.py` 抽象 5 厂商注册表（Gemini / DeepSeek / OpenAI / OpenRouter / Custom）、会话内存级 BYOK 与 IP 固定防重定向反 SSRF `httpx.Client` 传输层；
   - 在 `ai_demo/observability.py` 实现 `DAILY_USER_QUERY_LIMIT` 与 `DAILY_PLATFORM_LLM_BUDGET_USD` 每日配额熔断以及按 `game_id` / `actor_id`（哈希主体）聚合的 7 日成本排行；已部署至 Cloud Run `liveops-agent-ui-00020-gj2` / `liveops-mcp-server-00012-j8l`（镜像 tag `35894a9`），全量基线 **625 passed**、离线 Eval **31/31 PASS**。
 
-- `[已验证]` **V2 文档全景同步与中日文业务说明（分支 `docs/sync-v2-readme-and-platform-guide`）**：
+- `[已验证]` **V2 文档全景同步与中日文业务说明（PR #48 `docs/sync-v2-readme-and-platform-guide`，`main` @ `008f632`）**：
   - 同步 `README.md`、`docs/cloud_run_deployment.md`、`docs/multi_game_onboarding.md` 与 `docs/claude_code_v2_handoff.md` 归档横幅；
   - 新增通俗综合指南 [`docs/platform_guide.md`](docs/platform_guide.md) 与面向制作人/运营/策划/CS 的中日双语业务说明文档 [`docs/business_overview_zh.md`](docs/business_overview_zh.md) / [`docs/business_overview_ja.md`](docs/business_overview_ja.md)。
+- `[已验证]` **Cloud Run Terraform 防漂移加固与 Environment Secret 对齐（分支 `feat/terraform-cloud-run-drift-protection`，本地全量门禁全绿；线上 `terraform plan/apply` 待执行）**：
+  - `infra/terraform/modules/game_project/` 与 `games/{chrono_quest,aether_chronicle}/` 新增 `tenant_project_overrides`（`map(string)`、`default = {}`、`nullable = false`、`snake_case` + GCP Project ID 正则校验）并透传至模块，仅在非空时向 `liveops-agent-ui` 注入 `TENANT_PROJECT_OVERRIDES`（绝不注入 `liveops-mcp-server`）；
+  - 为 `google_cloud_run_v2_service.mcp_server` 与 `google_cloud_run_v2_service.agent_ui` 均添加 `lifecycle { ignore_changes = [template[0].containers[0].image] }`，防止后续 `terraform apply` 将 CI/CD 滚动发布的镜像回退为占位 `hello`；
+  - 清理 `games/aether_chronicle/knowledge_base/internal_docs/auto_insights_log.md` 中 PR #43（`54eaeab`）引入的含 `STG_08`/`STG_12` 仿真关卡术语重叠条目（恢复干净初始模板，未放宽任何跨租户隔离测试断言），恢复全量门禁全绿；
+  - 同步更新两份 `terraform.tfvars.example`（仅使用占位符）、`tests/test_cloud_run_terraform.py` 与 `docs/cloud_run_deployment.md`；记录 `chrono_quest` GitHub Environment `GCP_PROJECT_ID` Secret 已对齐（占位符 `<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`，零硬编码项目 ID）。
 
 ---
 
 ## Next Step（下次开局直接执行）
 
-1. **合入本次文档分支 PR**：审阅并合并分支 `docs/sync-v2-readme-and-platform-guide` 至 `main`，本地同步：
+1. **审阅并合入本次 Terraform 防漂移加固分支**：完成分支 `feat/terraform-cloud-run-drift-protection` PR 审阅并合并至 `main`，本地同步：
    ```powershell
    git checkout main
    git pull --ff-only origin main
    ```
-2. **对齐 GitHub Environment `chrono_quest` 的 GCP Project Secret 与 Terraform 环境变量防漂移**：
-   - 在 GitHub Repository Settings → Environments → `chrono_quest` 中核对并对齐 `GCP_PROJECT_ID` Secret（对应占位符 `<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`，严禁写入仓库代码或文档）；
-   - 执行 `infra/terraform/games/chrono_quest/` 变更前，通过 `-var` 或本地 `.tfvars` 显式传入当前生产值 `app_edition="auto"`、`daily_user_query_limit=30`、`daily_platform_llm_budget_usd=5.0`，确认 `terraform plan` 不会将 Cloud Run `liveops-agent-ui` 的运行时配额与视图环境变量回退漂移。
-3. **处理遗留知识库自动更新 PR（#24 / #43）**：逐一检查这两个自动生成的 KB PR diff，确认内容准确性与脱敏合规后决定合并、rebase 或关闭清理。
+2. **执行线上 `terraform plan` 核验零漂移（`chrono_quest` Environment `GCP_PROJECT_ID` Secret 已对齐）**：
+   - `chrono_quest` GitHub Environment `GCP_PROJECT_ID` Secret 已对齐（对应占位符 `<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`，严禁写入仓库代码或文档）；
+   - 执行 `infra/terraform/games/chrono_quest/` `terraform plan/apply` 前，通过本地 `.tfvars`（参考 `terraform.tfvars.example`）或 `-var` 显式传入当前生产值 `app_edition="auto"`、`daily_user_query_limit=30`、`daily_platform_llm_budget_usd=5.0` 与 `tenant_project_overrides={ aether_chronicle = "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>" }`，确认 `liveops-agent-ui` / `liveops-mcp-server` 不会发生镜像回退或环境变量回退漂移。
+3. **处理遗留知识库自动更新 PR（#24）**：检查 PR #24 diff，确认内容准确性与脱敏合规后决定合并、rebase 或关闭清理（PR #43 引入的 `STG_08`/`STG_12` 重叠条目已在本分支清理恢复全绿）。
 4. **后续演进方向**：
+   - 后续可将 `aether_chronicle` 仿真数据改为产出 `RAID_03` / `RAID_05` / `ABYSS_07` 关卡 ID，从源头避免日次巡检自动洞察与 `chrono_quest` 关卡命名重叠；
    - 按需手动触发 `.github/workflows/eval_live_manual.yml` 复测多厂商模型在线 Eval 与反谄媚红队表现；
    - 按 [`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md) 推进后续新游戏租户零代码侵入接入；
    - 评估将每日配额熔断与 7 日成本汇总接入 `daily_liveops_report.yml` 主动告警，并持续推进 Checkov / TFLint 静态基线收敛。
