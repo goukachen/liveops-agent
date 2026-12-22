@@ -220,12 +220,12 @@ V2 在 [`ai_demo/text_to_sql_demo.py`](../ai_demo/text_to_sql_demo.py) 中统一
   - `ci`：`ci_pr_<PR号>_staging` / `ci_pr_<PR号>_analytics_marts`（1 GB 上限，PR 关闭即删 + 每日清理超 72h 残留）；
   - `prod`：`staging` / `analytics_marts`（GitHub OIDC WIF 无密钥认证）。
 
-### 7.2 自动化质量门禁：206 dbt + 625 pytest + 31 AI Eval
+### 7.2 自动化质量门禁：206 dbt + 637 pytest + 31 AI Eval
 
 | 门禁类型 | 数量与覆盖范围 |
 | :--- | :--- |
 | **dbt 数据质量测试** | **206 条**（202 Generic 主键/非空/枚举/Contract/快照 + 4 Singular 自定义业务规则 SQL） |
-| **离线 `pytest` 单体测试** | **625 条**（36 个测试文件，涵盖 Terraform IaC、OIDC RBAC、双视图、反谄媚、BYOC/BQML、BYOK/SSRF、配额、MCP、跨租户隔离等） |
+| **离线 `pytest` 单体测试** | **637 条**（37 个测试文件，涵盖 Terraform IaC、OIDC RBAC、统一 UI 权限管理、双视图、反谄媚、BYOC/BQML、BYOK/SSRF、配额、MCP、App Store RSS 重试韧性、跨租户隔离等） |
 | **黄金 AI Eval 评测集** | **31 条**（`--tier full` 31 / `--tier smoke` 15，横跨日/中/英 3 语，包含 2 条反谄媚红队用例 `react_orch_12` / `react_orch_13`；PR 自动跑离线 100% 门禁） |
 
 ### 7.3 独立只读 MCP Server（Claude Code / Cursor 也能直连）
@@ -239,7 +239,7 @@ V2 在 [`ai_demo/text_to_sql_demo.py`](../ai_demo/text_to_sql_demo.py) 中统一
 
 | 工作流文件 | 什么时候跑 | 干什么活 |
 | :--- | :--- | :--- |
-| `ci_lint_and_unit.yml` | PR / Push `main` / 手动 | `pre-commit` + 625 `pytest` + 31 条离线 AI Eval 门禁 + Terraform/TFLint/Checkov + Gitleaks + Docker 构建 |
+| `ci_lint_and_unit.yml` | PR / Push `main` / 手动 | `pre-commit` + 637 `pytest` + 31 条离线 AI Eval 门禁 + Terraform/TFLint/Checkov + Gitleaks + Docker 构建 |
 | `eval_live_manual.yml` | 手动触发 | 真调在线 LLM 跑 `smoke`/`full` 回归评测并生成汇总报告 |
 | `ci_dbt_slim.yml` | dbt/SQL/YAML/注册表变更 PR | 只构建变更下游（`state:modified+ --defer`）+ LLM 自动审查 SQL 治理规范 |
 | `ci_dbt_cleanup.yml` | PR 关闭 & 每天 `03:00 JST` | 白名单安全删除 `ci_pr_*` 临时数据集及超 72h 残留 |
@@ -270,7 +270,7 @@ V2 在 [`ai_demo/text_to_sql_demo.py`](../ai_demo/text_to_sql_demo.py) 中统一
 # 1. 本地同步依赖（开发测试）
 uv sync --frozen --all-groups
 
-# 2. 运行前置检查（硬编码扫描 + Ruff + 625 pytest）
+# 2. 运行前置检查（硬编码扫描 + Ruff + 637 pytest）
 uv run python scripts/pre_review_check.py
 
 # 3. 跑离线 AI Eval（无需 API Key，31/31 全绿）

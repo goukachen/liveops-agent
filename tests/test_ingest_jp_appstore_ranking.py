@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -127,6 +128,108 @@ def test_fetch_rss_entries_empty_raises_value_error(
 
     with pytest.raises(ValueError, match="no ranking entries"):
         ingest_jp_appstore_ranking.fetch_rss_entries()
+
+
+def test_fetch_rss_entries_retries_transient_errors_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Transient HTTP 503 and URLError trigger exponential backoff retries and succeed."""
+    expected_entry = {
+        "id": {"attributes": {"im:id": "777777"}},
+        "im:name": {"label": "Resilient RPG"},
+    }
+    err_503 = urllib.error.HTTPError(
+        url=ingest_jp_appstore_ranking.JP_APPSTORE_RSS_URL,
+        code=503,
+        msg="Service Unavailable",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=None,
+    )
+    err_url = urllib.error.URLError("temporary DNS failure")
+    outcomes: list[Any] = [
+        err_503,
+        err_url,
+        _FakeHTTPResponse({"feed": {"entry": [expected_entry]}}),
+    ]
+    timeouts: list[int] = []
+    sleep_calls: list[float] = []
+
+    def _fake_urlopen(req: Any, timeout: int = 10) -> Any:
+        timeouts.append(timeout)
+        item = outcomes.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(ingest_jp_appstore_ranking.urllib.request, "urlopen", _fake_urlopen)
+
+    entries = ingest_jp_appstore_ranking.fetch_rss_entries(sleep_fn=sleep_calls.append)
+
+    assert entries == [expected_entry]
+    assert timeouts == [15, 15, 15]
+    assert sleep_calls == [2.0, 4.0]
+    stderr = capsys.readouterr().err
+    assert "Transient HTTP 503" in stderr
+    assert "URLError" in stderr
+
+
+def test_fetch_rss_entries_raises_after_exhausting_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persistent transient errors re-raise the original exception after max retries."""
+    err_503 = urllib.error.HTTPError(
+        url=ingest_jp_appstore_ranking.JP_APPSTORE_RSS_URL,
+        code=503,
+        msg="Service Unavailable",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=None,
+    )
+    call_count = 0
+    sleep_calls: list[float] = []
+
+    def _fake_urlopen(req: Any, timeout: int = 10) -> Any:
+        nonlocal call_count
+        call_count += 1
+        raise err_503
+
+    monkeypatch.setattr(ingest_jp_appstore_ranking.urllib.request, "urlopen", _fake_urlopen)
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        ingest_jp_appstore_ranking.fetch_rss_entries(sleep_fn=sleep_calls.append)
+
+    assert exc_info.value is err_503
+    assert call_count == ingest_jp_appstore_ranking.DEFAULT_MAX_RETRIES + 1
+    assert sleep_calls == [2.0, 4.0, 8.0]
+
+
+def test_fetch_rss_entries_non_transient_404_fails_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-transient HTTP 404 fails on the first attempt without retrying."""
+    err_404 = urllib.error.HTTPError(
+        url=ingest_jp_appstore_ranking.JP_APPSTORE_RSS_URL,
+        code=404,
+        msg="Not Found",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=None,
+    )
+    call_count = 0
+    sleep_calls: list[float] = []
+
+    def _fake_urlopen(req: Any, timeout: int = 10) -> Any:
+        nonlocal call_count
+        call_count += 1
+        raise err_404
+
+    monkeypatch.setattr(ingest_jp_appstore_ranking.urllib.request, "urlopen", _fake_urlopen)
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        ingest_jp_appstore_ranking.fetch_rss_entries(sleep_fn=sleep_calls.append)
+
+    assert exc_info.value is err_404
+    assert call_count == 1
+    assert sleep_calls == []
 
 
 def test_load_partition_idempotent_configures_daily_truncate_load() -> None:
