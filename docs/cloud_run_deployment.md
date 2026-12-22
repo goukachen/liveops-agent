@@ -241,9 +241,10 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | :--- | :--- | :--- |
 | **普通登录用户（自己创建的 BYOC 游戏）** | 完整权限（查看、分析、编辑、删除、管理共有メンバー） | 同左 |
 | **普通登录用户（他人加入 `member_ids` 的共有ゲーム）** | 只读查看 Dashboard / Copilot（不可编辑/删除租户或增删 KB） | 同左 |
-| **普通登录用户（内置静态租户如 `chrono_quest`）** | **不可见**（0 租户时显示纯日语「最初のゲームを接続」引导页） | 可只读切换查看与分析 |
+| **普通登录用户（内置静态租户如 `chrono_quest`）** | 默认**不可见**（0 租户时显示纯日语「最初のゲームを接続」引导页）；若管理员在侧边栏 **`メンバー・権限管理`** 弹窗中将其加入该游戏只读成员，则可**仅只读访问被授权的那款内置游戏** | 可只读切换查看与分析所有已启用内置游戏 |
 | **普通登录用户（历史无 `owner_id` 动态租户）** | **完全不可见、不可访问、不可修改或删除** | 同左 |
-| **`ADMIN_EMAILS` 管理员** | 全部可见，且可在「編集」界面认领（「自分が引き継ぐ」）或输入目标邮箱再分配（自动 SHA-256 哈希为 `uid_<16hex>` 存储，绝不落盘明文邮箱） | 同左 |
+| **`ADMIN_EMAILS` / UI 动态管理员** | 全部可见，可在侧边栏 **`メンバー・権限管理`** 一站式管理内置与 BYOC 游戏只读成员（即时保存、零明文邮箱落盘），并可在「編集」界面认领/再分配历史动态租户 | 同左 |
+| **`ROOT_ADMIN_EMAILS` ルート管理者**（未设置时自动回退 `ADMIN_EMAILS`） | 拥有管理员全部权限，且可在 **`メンバー・権限管理`** 中任命/解除 UI 动态管理员（环境变量管理员不可从 UI 解除） | 同左 |
 
 ---
 
@@ -253,7 +254,8 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
 | :--- | :--- | :--- | :--- |
 | **`ENABLE_OIDC_LOGIN`** | `agent-ui` | `false`（Terraform `enable_oidc_login=true` 时设为 `true`） | 开启后在 UI 顶部强制执行 Google OIDC 登录门禁并启用账号级租户隔离与 `actor_id = uid_<sha256[:16]>` 锁定。 |
 | **`ADMIN_EMAILS`** | `agent-ui` | 空 | 逗号分隔的管理员邮箱白名单（仅在内存中与登录邮箱比对以判定 `is_admin`，绝不持久化至磁盘/GCS）。 |
-| **`STATIC_TENANT_ACCESS_MODE`** | `agent-ui` | `admin_only` | 控制开启 OIDC 后内置静态租户（`games/registry.yaml`）的可见性：`admin_only`（仅管理员可见）或 `all_readonly`（所有登录用户只读）。 |
+| **`ROOT_ADMIN_EMAILS`** | `agent-ui` | 空（未设置或全空白时自动回退 `ADMIN_EMAILS`） | 可选。逗号分隔的ルート管理者邮箱白名单（仅内存比对）。拥有在 UI **`メンバー・権限管理`** 弹窗中任命/解除动态管理员的专属权限；与 `ADMIN_EMAILS` 并存时，环境变量级有效管理员集合为二者并集。 |
+| **`STATIC_TENANT_ACCESS_MODE`** | `agent-ui` | `admin_only` | 控制开启 OIDC 后内置静态租户（`games/registry.yaml`）的可见性：`admin_only`（仅管理员及 **`メンバー・権限管理`** 单独授权的只读成员可见）或 `all_readonly`（所有登录用户只读）。 |
 | **`APP_EDITION`** | `agent-ui` | `auto`（Terraform 变量 `app_edition` 透传） | 控制双视图模式：`auto`（OIDC 开启时普通用户默认极简用户版、管理员默认开发者版且可预览切换；OIDC 关闭时保持开发者版）、`user`（强制极简用户版）、`developer`（强制完整开发者版）。 |
 | **`DAILY_USER_QUERY_LIMIT`** | `agent-ui` | 不限制（Terraform 变量 `daily_user_query_limit > 0` 时注入） | 每日单用户使用**平台托管 Key** 的提问次数上限（正整数；用户切换会话 BYOK 时不受平台托管配额限制）。 |
 | **`DAILY_PLATFORM_LLM_BUDGET_USD`** | `agent-ui` | 不限制（Terraform 变量 `daily_platform_llm_budget_usd > 0` 时注入） | 每日平台托管 LLM 预算熔断阈值（美元浮点数；达阈值后自动引导次日重置或使用用户自己的 BYOK Key）。 |

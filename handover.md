@@ -13,7 +13,7 @@
 
 - **主干最新基线**：`main` @ `008f632`（已合入 P0~P4、PR #34 浅色扁平 SaaS 看板、PR #36 自助 BYOC 接入、PR #37 Google OIDC 登录与账号级 RBAC、PR #38 循环导入修复 + Copilot 对话持久化 + Ops 分区 + Cloud Run `/etc/liveops/secrets.toml` 挂载修复、PR #39 Copilot 后台异步执行与 Session Affinity、PR #40/#41 `aether_chronicle` 启用与运行时 `TENANT_PROJECT_OVERRIDES` 跨项目路由、PR #42 弹窗式 BYOC / KB-only、PR #43 `aether_chronicle` 初始 KB 自动洞察、PR #44 双视图 + 反谄媚 Prompt & 红队 Eval、PR #45 BYOC 可选 BQML 开关与自助训练、PR #46 多厂商 BYOK + 反 SSRF 传输层 + 每日配额熔断 & 7 日成本排行、PR #47 V2 交接文档 + Cloud Run 环境变量防漂移 + `httpx` 显式声明、PR #48 V2 全景文档与中日双语业务说明）。
 - **自动化验证基线（`main` @ `008f632`）**：本分支清理 PR #43 跨租户仿真关卡术语重叠条目后，全量 `pytest` **627 passed**（含 `test_cloud_run_terraform.py` + `test_terraform_structure.py` **25 passed**），`pre_review_check.py` / `ruff` / `pre-commit` 全绿；离线 AI Eval 沿用 `7e79618` 基线 **31/31 PASS**。
-- **当前功能分支**：`feat/terraform-cloud-run-drift-protection`（Cloud Run Terraform 防漂移加固：`tenant_project_overrides` 变量透传与条件注入 + 双服务 `lifecycle.ignore_changes` 防镜像回退 + `terraform.tfvars.example` 模板与文档同步；`chrono_quest` GitHub Environment `GCP_PROJECT_ID` Secret 已对齐，占位符 `<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）。
+- **当前功能分支**：`feat/ui-rbac-member-and-root-admin-management`（统一 UI 成员管理 + Root 管理员 UI 任命/解除动态管理员；前序 Terraform 防漂移加固已见下节）。
 - **生产双游戏 GCP 隔离环境（`asia-northeast1`）**：
   - 首款租户 `chrono_quest`（`<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`）：生产数仓、BQML、Cloud Run 双服务最新 Revision 为 `liveops-agent-ui-00020-gj2` 与 `liveops-mcp-server-00012-j8l`（镜像 tag `35894a9`），已配置 `APP_EDITION=auto`、`DAILY_USER_QUERY_LIMIT=30` 与 `DAILY_PLATFORM_LLM_BUDGET_USD=5.0`；Google OIDC 登录（`/etc/liveops/secrets.toml` + `STREAMLIT_SECRETS_FILES`）、`--session-affinity` 与 `TENANT_PROJECT_OVERRIDES` 均已上线实测通过。
   - 第二款租户 `aether_chronicle`（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）：独立 GCP 项目、TFState 与全套 Terraform 资源（3 GCS 桶 / 4 BigQuery 数据集 / 3 SA / GitHub OIDC WIF）、45 天仿真数据、`dbt build --target prod`（194/194 PASS）、BQML 模型与 27/27 ML 测试、Slim CI `prod/manifest.json`、GitHub Environment Secrets 与跨项目只读 IAM 均已上线验证通过。
@@ -59,6 +59,10 @@
   - 为 `google_cloud_run_v2_service.mcp_server` 与 `google_cloud_run_v2_service.agent_ui` 均添加 `lifecycle { ignore_changes = [template[0].containers[0].image] }`，防止后续 `terraform apply` 将 CI/CD 滚动发布的镜像回退为占位 `hello`；
   - 清理 `games/aether_chronicle/knowledge_base/internal_docs/auto_insights_log.md` 中 PR #43（`54eaeab`）引入的含 `STG_08`/`STG_12` 仿真关卡术语重叠条目（恢复干净初始模板，未放宽任何跨租户隔离测试断言），恢复全量门禁全绿；
   - 同步更新两份 `terraform.tfvars.example`（仅使用占位符）、`tests/test_cloud_run_terraform.py` 与 `docs/cloud_run_deployment.md`；记录 `chrono_quest` GitHub Environment `GCP_PROJECT_ID` Secret 已对齐（占位符 `<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>`，零硬编码项目 ID）。
+- `[已编写未验证]` **统一 UI 成员管理与 Root 管理员 UI 任命/解除动态管理员（分支 `feat/ui-rbac-member-and-root-admin-management`）**：
+  - 新增 `ai_demo/access_control_store.py`（基于 `WorkspaceStore` 的 `access_control/rbac.json` 原子持久化，零 `st.*` 依赖、线程安全、零明文邮箱落盘）与 `ai_demo/access_control_view.py`（纯日语 `@st.dialog` 面板）；
+  - 扩展 `ai_demo/auth.py`（可选 `ROOT_ADMIN_EMAILS` 回退 `ADMIN_EMAILS`、`Principal.is_root`、`apply_dynamic_admins`）与 `ai_demo/tenant_config.py`（按 `game_id` 的 `static_member_map` 只读授权，保持零 `st.*`/零 `auth.py` 顶层依赖）；
+  - `ai_demo/app.py` 接入侧边栏 **`メンバー・権限管理`** 按钮与 `@st.dialog` 弹窗（内置 + 动态 BYOC 一站式只读成员即时管理 + Root 专用动态管理员增删）、`ルート管理者` / `管理者` 徽章展示与登出/切号/预览模式状态清理；`docs/cloud_run_deployment.md` 已同步 `ROOT_ADMIN_EMAILS` 说明（Cloud Run 实测待上线后执行）。
 
 ---
 
