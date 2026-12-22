@@ -887,8 +887,7 @@ def render_onboarding_panel(
     )
     st.markdown(f"#### {form_title}")
     st.info(
-        "赤い :red[*] マークは必須入力項目です。"
-        "未入力や形式エラーがある場合は即座に警告が表示されます。",
+        "赤い :red[*] マークは必須入力項目です。",
         icon=":material/info:",
     )
 

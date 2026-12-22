@@ -6,7 +6,10 @@ import datetime
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 from google.cloud import bigquery
@@ -14,7 +17,10 @@ from google.cloud import bigquery
 JP_APPSTORE_RSS_URL = (
     "https://itunes.apple.com/jp/rss/topgrossingapplications/limit=20/genre=6014/json"
 )
-REQUEST_TIMEOUT_SECONDS = 10
+REQUEST_TIMEOUT_SECONDS = 15
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
+TRANSIENT_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 TARGET_DATASET = "raw_market"
 TARGET_TABLE = "jp_appstore_daily_ranking"
 TARGET_LOCATION = "asia-northeast1"
@@ -34,14 +40,43 @@ TABLE_SCHEMA = [
 def fetch_rss_entries(
     url: str = JP_APPSTORE_RSS_URL,
     timeout_seconds: int = REQUEST_TIMEOUT_SECONDS,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     """Fetch and parse Apple JP App Store Top Grossing Games RSS feed entries."""
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "ChronoQuestDataPlatform/1.0"},
     )
-    with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    max_retries = max(0, max_retries)
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in TRANSIENT_HTTP_STATUS_CODES or attempt >= max_retries:
+                raise
+            delay = backoff_seconds * (2**attempt)
+            print(
+                f"Transient HTTP {exc.code} fetching Apple RSS "
+                f"(attempt {attempt + 1}/{max_retries + 1}); retrying in {delay:.1f}s.",
+                file=sys.stderr,
+            )
+            sleep_fn(delay)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt >= max_retries:
+                raise
+            delay = backoff_seconds * (2**attempt)
+            print(
+                f"Transient network error ({type(exc).__name__}) fetching Apple RSS "
+                f"(attempt {attempt + 1}/{max_retries + 1}); retrying in {delay:.1f}s.",
+                file=sys.stderr,
+            )
+            sleep_fn(delay)
+    else:
+        raise RuntimeError("Apple RSS fetch loop exited unexpectedly without payload.")
 
     entries = payload.get("feed", {}).get("entry", [])
     if isinstance(entries, dict):
