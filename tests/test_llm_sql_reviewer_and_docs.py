@@ -478,10 +478,9 @@ def test_main_gemini_503_without_fallback_key_exits_1(
     monkeypatch.setattr(reviewer.genai, "Client", MagicMock(return_value=mock_gemini))
 
     sleep_calls: list[float] = []
-    monkeypatch.setattr(reviewer.time, "sleep", sleep_calls.append)
 
     with pytest.raises(SystemExit) as exc_info:
-        reviewer.main()
+        reviewer.main(sleep_fn=sleep_calls.append)
 
     assert exc_info.value.code == 1
     assert mock_gemini.models.generate_content.call_count == reviewer.DEFAULT_MAX_RETRIES + 1

@@ -20,8 +20,6 @@
 
 > 📖 **クイックナビゲーション**  
 > - **💼 ビジネス価値・ゲーム運営活用ガイド（日本語・非エンジニア向け）**：[`docs/business_overview_ja.md`](docs/business_overview_ja.md)  
-> - **💼 ビジネス価値・ゲーム運営活用ガイド（中国語版）**：[`docs/business_overview_zh.md`](docs/business_overview_zh.md)  
-> - **📘 プラットフォーム総合ガイド（中国語版・概要＆FAQ）**：[`docs/platform_guide.md`](docs/platform_guide.md)  
 > - **☁️ Cloud Run ホスティング・BYOK・クォータ＆アラート運用 Runbook**：[`docs/cloud_run_deployment.md`](docs/cloud_run_deployment.md)  
 > - **🎮 新規ゲーム導入 Runbook（Terraform ルート A / ポップアップ BYOC ルート B）**：[`docs/multi_game_onboarding.md`](docs/multi_game_onboarding.md)  
 > - **📝 エンジニアリング引継ぎ記録**：[`handover.md`](handover.md)
@@ -354,10 +352,8 @@ liveops-agent/
 │   └── daily_report_2026-12-01.md                       # 生成済み日次 LiveOps チェックレポート例
 └── docs/
     ├── business_overview_ja.md                          # 🇯🇵 ビジネス価値・ゲーム運営活用ガイド（日本語・業務向け）
-    ├── business_overview_zh.md                          # 🇨🇳 ビジネス価値・ゲーム運営活用ガイド（中国語版）
-    ├── platform_guide.md                                # 📘 プラットフォーム総合ガイド（中国語版・概要＆FAQ）
-    ├── cloud_run_deployment.md                          # 日本リージョン Cloud Run v2 ホスティング・BYOK・クォータ・アラート連携 Runbook
-    ├── multi_game_onboarding.md                         # 日本リージョン新規ゲーム導入 Runbook（ルート A: Terraform 5 ステップ / ルート B: ポップアップ BYOC）
+    ├── cloud_run_deployment.md                          # 東京リージョン Cloud Run v2 ホスティング・BYOK・クォータ・アラート連携 Runbook
+    ├── multi_game_onboarding.md                         # 東京リージョン新規ゲーム導入 Runbook（ルート A: Terraform 5 ステップ / ルート B: ポップアップ BYOC）
     ├── claude_code_v2_handoff.md                        # V2 設計引継書アーカイブ（V2-1〜V2-3 全件実装・マージ済み）
     └── images/                                          # V2 UI 製品プレビュー（3枚）＋ テスト証跡・リネージ画像（3枚）
 ```

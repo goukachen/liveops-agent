@@ -44,3 +44,7 @@ local_ai_workspace/
 
 # Local AI evaluation reports
 reports/
+
+# Local-only Chinese documentation (kept on disk, excluded from repository)
+docs/business_overview_zh.md
+docs/platform_guide.md
