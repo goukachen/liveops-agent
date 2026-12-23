@@ -1,94 +1,94 @@
-# LiveOps Agent V2 开发交接文档（历史归档 / Claude Code 续接指南）
+# LiveOps Agent V2 設計・開発引継ぎアーカイブ（履歴ドキュメント）
 
 > [!NOTE]
-> **状态归档横幅（Archived — All V2 Milestones Merged & Verified）**  
-> 本文档规划的 **V2-1（PR #44：`APP_EDITION` 双视图 + 反谄媚 Prompt & 红队 Eval）**、**V2-2（PR #45：BYOC 可选 BQML 开关与双路径自助训练）**、**V2-3（PR #46：多厂商 BYOK、反 SSRF 传输层、每日配额熔断与 7 日成本排行）** 及发布收尾（**PR #47**：Cloud Run 环境变量防漂移 + `httpx` 显式声明，合入 `main` @ `7e79618`）**已全部实现、经独立审阅合并入 `main` 并完成线上验证**（全量 `625 pytest passed`、离线 AI Eval `31/31 PASS`）。  
-> 本文档仅保留作为 **历史设计归档**；平台最新全景与使用指南请参阅 [`docs/platform_guide.md`](platform_guide.md)，最新工程交接状态请参阅 [`handover.md`](../handover.md)。
+> **アーカイブ済みステータス（Archived — All V2 Milestones Merged & Verified）**  
+> 本ドキュメントで計画した **V2-1（PR #44：`APP_EDITION` デュアルビュー＋迎合防止プロンプト＆レッドチーム Eval）**、**V2-2（PR #45：BYOC 向けオプション BQML トグル＆2 経路セルフサービス学習）**、**V2-3（PR #46：マルチプロバイダ BYOK・SSRF 対策トランスポート・日次利用上限および 7 日コストランキング）**、およびリリース仕上げ（**PR #47**：Cloud Run 環境変数ドリフト防止＋`httpx` 明示宣言、`main` @ `7e79618` へマージ済み）は、**すべて実装・独立レビューを経て `main` にマージされ、実環境での検証を完了しています**（当時の検証ベースライン：`625 pytest passed`、オフライン AI Eval `31/31 PASS`）。  
+> 本ドキュメントは **V2 設計時の履歴アーカイブ** として保持しています。最新の技術全体像は [`README.md`](../README.md)、非エンジニア向けのビジネス活用ガイドは [`docs/business_overview_ja.md`](business_overview_ja.md)、最新のエンジニアリング引継ぎ状況は [`handover.md`](../handover.md) をご参照ください。
 
-本文档用于将 `liveops-agent` 平台的当前基线、不可变治理红线与 **V2 产品化升级路线** 无缝交接给 **Claude Code** 继续推进。
-
----
-
-## 1. 仓库现状与核心架构速览
-
-- **技术栈**：Python 3.11 (`uv`) + Streamlit 1.68 (`streamlit[auth]`) + BigQuery / BigQuery ML + dbt-bigquery + Terraform (GCP `asia-northeast1`) + MCP Server (`mcp_server/`) + GitHub Actions OIDC。
-- **已验证上线能力（截至 `feat/byoc-onboarding-modal-dialog`）**：
-  - 双游戏独立 GCP 项目隔离：`chrono_quest` 与 `aether_chronicle` 均已 `enabled: true`，并通过运行时环境变量 `TENANT_PROJECT_OVERRIDES` 支持单套多租户 UI 跨项目路由（零硬编码 Project ID）。
-  - Google OIDC 登录与账号级 RBAC（`ai_demo/auth.py`、`ai_demo/tenant_registry_store.py`、`ai_demo/tenant_config.py`）：`STATIC_TENANT_ACCESS_MODE=admin_only`，GCS 仅落盘不可逆哈希 `uid_<sha256[:16]>`，非管理员动态租户严禁回退宿主 `GCP_PROJECT_ID` 并支持纯知识库模式（KB-only）。
-  - 后台异步 Copilot（`ai_demo/background_jobs.py`）：有界线程池 + `@st.fragment(run_every="2s")` 按需轮询 + Cloud Run `session_affinity = true`。
-  - 原生 `@st.dialog` 高对比度 BYOC 弹窗 + 3 分区 `運用・FinOps`（`ai_demo/app.py`、`ai_demo/onboarding_view.py`）。
-- **自动化测试基线**：`uv run python scripts/pre_review_check.py` 全绿（**521 passed**，0 hardcoded GCP Project ID findings，0 ruff violations）；离线 AI Eval（`evals/run_eval.py --mode offline --tier full`）**29/29 PASS**。
+本ドキュメントは、`liveops-agent` プラットフォームの V2 着手時点のベースライン、不変のガバナンス規約、および **V2 プロダクト化ロードマップ** を開発セッション間で引き継ぐために作成された設計記録です。
 
 ---
 
-## 2. 不可变红线（必须严格遵守 `AGENTS.md`）
+## 1. 着手時点のリポジトリ状況とコアアーキテクチャ概要
 
-1. **严禁直推 `main` / `master`**：所有改动必须从最新 `main` 切出语义化功能分支（`feat/...`、`fix/...`、`docs/...`）。
-2. **零硬编码与零 PII 落盘**：
-   - 严禁在任何代码、YAML、Terraform、测试或文档中写入真实 GCP Project ID、真实邮箱、API Key 或 OAuth Secret；
-   - GCS `config.json` 与遥测 JSONL 严禁出现明文邮箱、卡号等 PII（仅存储 `uid_<16hex>` 或经 `mask_pii_data()` 脱敏）。
-3. **Streamlit 1.68 纯日语 UI 规范**：
-   - 所有界面可见文案 **100% 纯日语**（严禁残留简体中文字符）；
-   - 严禁使用已弃用或不安全参数：`use_container_width`、`unsafe_allow_html`；
-   - 所有图表与表格（`st.echarts_chart`、`st.dataframe`、`st.table`）必须显式传 `alt=`。
-4. **无循环导入约束**：
-   - Cloud Run 容器内执行 `streamlit run ai_demo/app.py` 时 `/app` 不在 `sys.path` 中，所有 `ai_demo/` 模块必须同时兼容包导入（`from ai_demo import ...`）与裸导入（`import ...`），且 `tenant_config.py` 不得顶层依赖 `streamlit` 或 `auth.py`。
-5. **每次提交前必跑门禁（全部 `exit_code == 0`）**：
+- **技術スタック**：Python 3.11 (`uv`) + Streamlit 1.68 (`streamlit[auth]`) + BigQuery / BigQuery ML + dbt-bigquery + Terraform (GCP `asia-northeast1`) + MCP Server (`mcp_server/`) + GitHub Actions OIDC。
+- **V2 着手前に検証・稼働済みだった機能（`feat/byoc-onboarding-modal-dialog` 時点）**：
+  - 2 タイトル独立 GCP プロジェクト分離：`chrono_quest` と `aether_chronicle` の双方が `enabled: true` となり、実行時環境変数 `TENANT_PROJECT_OVERRIDES` により単一のマルチテナント UI からクロスプロジェクト切替に対応（Project ID のハードコードなし）。
+  - Google OIDC ログインおよびアカウント単位 RBAC（`ai_demo/auth.py`、`ai_demo/tenant_registry_store.py`、`ai_demo/tenant_config.py`）：`STATIC_TENANT_ACCESS_MODE=admin_only`、GCS には不可逆ハッシュ `uid_<sha256[:16]>` のみを保存し、一般ユーザーの動的テナントではホスト既定 `GCP_PROJECT_ID` へのフォールバックを禁止。ナレッジベース専用モード（KB-only）にも対応。
+  - バックグラウンド非同期 Copilot（`ai_demo/background_jobs.py`）：有界スレッドプール＋`@st.fragment(run_every="2s")` によるオンデマンドポーリング＋Cloud Run `session_affinity = true`。
+  - ネイティブ `@st.dialog` による高コントラスト BYOC モーダル＋3 セクション構成の `運用・FinOps`（`ai_demo/app.py`、`ai_demo/onboarding_view.py`）。
+- **着手時点の自動テストベースライン**：`uv run python scripts/pre_review_check.py` 全件合格（**521 passed**、ハードコードされた GCP Project ID 検出 0 件、Ruff 違反 0 件）、オフライン AI Eval（`evals/run_eval.py --mode offline --tier full`）**29/29 PASS**。
+
+---
+
+## 2. 不変のレッドライン（[`AGENTS.md`](../AGENTS.md) 厳守事項）
+
+1. **`main` / `master` への直接プッシュ禁止**：すべての変更は最新の `main` から意味のある機能ブランチ（`feat/...`、`fix/...`、`docs/...`）を切って進めること。
+2. **ハードコード禁止・PII 永続化禁止**：
+   - コード、YAML、Terraform、テスト、ドキュメントのいずれにも、実在の GCP Project ID、実メールアドレス、API キー、OAuth シークレットを記載しないこと。
+   - GCS の `config.json` やテレメトリ JSONL に平文のメールアドレス・カード番号等の個人情報を残さないこと（`uid_<16hex>` または `mask_pii_data()` によるマスキング後のみ記録）。
+3. **Streamlit 1.68 自然な日本語 UI 規約**：
+   - 画面上のすべての表示文言を自然な日本語に統一すること（中国語の簡体字や不自然な訳語を残さない）。
+   - 非推奨・非安全パラメータ（`use_container_width`、`unsafe_allow_html`）を使用しないこと。
+   - すべてのグラフおよびテーブル（`st.echarts_chart`、`st.dataframe`、`st.table`）に `alt=` を明示すること。
+4. **循環インポート防止**：
+   - Cloud Run コンテナ内で `streamlit run ai_demo/app.py` を実行する際、`/app` が `sys.path` に含まれないケースがあるため、`ai_demo/` 配下のモジュールはパッケージインポート（`from ai_demo import ...`）とモジュール直接インポート（`import ...`）の両方に対応させること。また、`tenant_config.py` のトップレベルで `streamlit` や `auth.py` に依存しないこと。
+5. **コミット前の必須品質ゲート（すべて `exit_code == 0`）**：
    ```powershell
    uv run python scripts/pre_review_check.py
    uv run ruff format --check .
    uv run pre-commit run --all-files
    ```
-   （若改到 `evals/` 或 Prompt，补跑 `$env:GCP_PROJECT_ID="ci-dummy-project"; uv run python evals/run_eval.py --mode offline --tier full --output-dir reports`；若改到 `infra/terraform/`，补跑 `terraform fmt -check -recursive infra/terraform` 与 `terraform validate`。）
+   （`evals/` やプロンプトを変更した場合は `$env:GCP_PROJECT_ID="ci-dummy-project"; uv run python evals/run_eval.py --mode offline --tier full --output-dir reports` を追加実行。`infra/terraform/` を変更した場合は `terraform fmt -check -recursive infra/terraform` と `terraform validate` を追加実行すること。）
 
 ---
 
-## 3. V2 推荐拆分顺序（3 个独立小 PR，逐个验收合入）
+## 3. V2 段階的実装プラン（3 つの独立 PR に分割して順次検証・マージ）
 
-### PR V2-1：`feat/user-dev-edition-and-anti-sycophancy`（最高优先级）
-1. **用户版（极简业务视图）vs. 开发者版（完整调试台）双视图**：
-   - 新增环境变量 `APP_EDITION`（`auto` 默认 | `user` | `developer`）：
-     - `auto` 模式：OIDC 开启时，普通用户默认进入**极简用户版**；`ADMIN_EMAILS` 管理员默认进入**开发者版**（且可在侧边栏一键切换预览用户版）；OIDC 关闭时保持开发者版以确保既有离线测试零回归。
-   - **极简用户版隐藏项**：
-     - 顶部隐藏 `運用・FinOps` Tab（仅保留 `ダッシュボード` + `AI コパイロット`）；
-     - 侧边栏隐藏模型切换、ReAct/Fast 模式选择、`Tool Backend` 与 `GCP Project` 调试卡片；
-     - AI 回答区默认隐藏 `エージェント思考・ツール実行ログ`（SQL / Tool Trace / 原始数据表）与 `Trace ID / Tokens` 脚注，仅呈现干净的纯日语业务结论。
-2. **反谄媚（Anti-Sycophancy）Prompt 加固与红队 Eval**：
-   - 在 `ai_demo/react_liveops_agent.py` 与 `ai_demo/text_to_sql_demo.py` 的系统提示词中加入硬性反谄媚条款：
-     - 面对含预设假设的引导性提问，必须先用真实 BigQuery / KB 数据独立核验；若数据与用户假设矛盾，必须礼貌但明确地指出反证数据，严禁附和错误前提；样本/证据不足时必须明言 `データ不足のため断定できません`；
-     - 重要归因与运营建议强制输出双面结构：**「根拠データ（支持证据）」** 与 **「反証・注意点・データ制約（风险与局限）」**；
-     - 分析推理锁定低温度（`temperature <= 0.2`）。
-   - 在 `evals/datasets/liveops_eval_cases.yaml` 新增至少 2 条「诱导性错误假设」红队用例，确保 `evals/run_eval.py --mode offline --tier full` 100% PASS。
+### PR V2-1：`feat/user-dev-edition-and-anti-sycophancy`（最優先）
+1. **ユーザー版（業務向けシンプルビュー）vs. 開発者版（フル機能ビュー）のデュアルビュー**：
+   - 環境変数 `APP_EDITION`（`auto` デフォルト | `user` | `developer`）を追加：
+     - `auto` モード：OIDC 有効時、一般ユーザーは**ユーザー版**へ、`ADMIN_EMAILS` 管理者は**開発者版**（サイドバーからワンクリックでユーザー版プレビューに切替可能）へ自動振り分け。OIDC 無効時は既存のオフラインテストとの互換性維持のため開発者版を維持。
+   - **ユーザー版で非表示にする項目**：
+     - 上部タブから `運用・FinOps` を非表示化（`ダッシュボード` と `AI コパイロット` のみに集約）。
+     - サイドバーからモデル切替、ReAct/Fast モード選択、`Tool Backend`、`GCP Project` デバッグカードを非表示化。
+     - AI 回答エリアの `エージェント思考・ツール実行ログ`（SQL / Tool Trace / 生データ表）および `Trace ID / Tokens` フッターをデフォルト非表示とし、見やすい日本語の業務結論のみを表示。
+2. **迎合防止（Anti-Sycophancy）プロンプト強化＆レッドチーム Eval**：
+   - `ai_demo/react_liveops_agent.py` と `ai_demo/text_to_sql_demo.py` のシステムプロンプトに厳格な迎合防止ルールを組み込む：
+     - 予断や前提を含む誘導的な質問に対しても、まず実データ（BigQuery / KB）で独立検証する。データがユーザーの前提と矛盾する場合は丁寧かつ明確に反証データを示し、誤った前提に同調しない。サンプルや根拠が不十分な場合は必ず `データ不足のため断定できません` と明言する。
+     - 重要な要因分析・施策提案は **「根拠データ」** と **「反証・注意点・データ制約」** の両面構成で出力する。
+     - 分析推論の温度パラメータを低く固定する（`temperature <= 0.2`）。
+   - `evals/datasets/liveops_eval_cases.yaml` に「誤った前提へ誘導する」レッドチームケースを 2 件以上追加し、`evals/run_eval.py --mode offline --tier full` で 100% PASS を確認する。
 
 ### PR V2-2：`feat/byoc-bqml-toggle-and-self-service-training`
-1. **BYOC 租户可选 BQML 开关**：
-   - `DynamicTenantRecord` 新增 `enable_bqml: bool = True`（向后兼容旧 `config.json`）；
-   - 关闭时 Dashboard 与 Agent 完全跳过 `mart_ml_*` 查询与预测卡片，降低 BigQuery 扫描量。
-2. **缺失 ML 表警告 + 双路径自助启用**：
-   - 开启 BQML 但目标项目缺少 `mart_ml_player_churn_scores` / `mart_ml_kpi_forecast` 时，展示清晰纯日语黄色警告（含费用说明）：
-     - **路径 A（一键后台训练）**：勾选费用与写入确认后，复用 `ai_demo/background_jobs.py` 在后台线程执行 `scripts/train_and_score_bqml.py`（若缺 `analytics_marts` 数据集级 `roles/bigquery.dataEditor`，给出精确单行授权命令）；
-     - **路径 B（纯只读合规用户）**：折叠区提供已自动替换 `project_id` 的纯 BigQuery ML SQL 一键复制 + BigQuery Console 直达链接。
+1. **BYOC テナント向けオプション BQML スイッチ**：
+   - `DynamicTenantRecord` に `enable_bqml: bool = True` を追加（既存の `config.json` と後方互換）。
+   - 無効時はダッシュボード・エージェント双方で `mart_ml_*` クエリおよび予測カードを完全にスキップし、BigQuery スキャンコストを削減。
+2. **ML テーブル未作成時の警告＋2 経路セルフサービス有効化**：
+   - BQML が有効にもかかわらず対象プロジェクトに `mart_ml_player_churn_scores` / `mart_ml_kpi_forecast` が存在しない場合、課金に関する注意書きを含めた分かりやすい日本語の警告を表示する：
+     - **ルート A（バックグラウンド自動学習）**：課金および書き込みへの同意チェック後、`ai_demo/background_jobs.py` 経由で `scripts/train_and_score_bqml.py` をバックグラウンド実行（`analytics_marts` の `roles/bigquery.dataEditor` 不足時は 1 行の権限付与コマンドを提示）。
+     - **ルート B（読み取り専用コンプライアンス利用者向け）**：折りたたみ領域に `project_id` 置換済みの BigQuery ML SQL のワンクリックコピー機能と BigQuery Console 直リンクを提供。
 
 ### PR V2-3：`feat/multi-llm-provider-byok-and-quota-guard`
-1. **多厂商模型自由选择（平台托管 + 可选 BYOK 内存 Key）**：
-   - 在 `ai_demo/text_to_sql_demo.py` 抽象统一 OpenAI-Compatible Provider 注册表（支持 Gemini / DeepSeek / OpenAI / OpenRouter / 自定义端点），默认仅展示已配置服务端 Key 的厂商；
-   - 可选提供会话级内存 BYOK 输入（仅存 `st.session_state`，绝不写盘/GCS/日志，且对自定义 `base_url` 执行与 `ai_demo/notifier.py` 同等级的 HTTPS + 反 SSRF 校验）。
-2. **平台托管费用熔断与分账视图**：
-   - 复用 `ai_demo/observability.py` 增加可选配额环境变量：`DAILY_USER_QUERY_LIMIT`、`DAILY_PLATFORM_LLM_BUDGET_USD`；超额时友好提示明日重置或切换 BYOK；
-   - 在开发者版 `運用・FinOps` 增加按 `game_id` / `actor_id`（哈希 ID）聚合的 7 日成本排行表。
+1. **マルチプロバイダ選択（プラットフォーム共有キー＋メモリ限定 BYOK）**：
+   - `ai_demo/text_to_sql_demo.py` に OpenAI 互換を含む統一プロバイダレジストリを抽象化（Gemini / DeepSeek / OpenAI / OpenRouter / カスタムエンドポイント）。デフォルトではサーバー側キーが設定済みのプロバイダのみを表示。
+   - セッションメモリ限定の BYOK 入力を提供（`st.session_state` のみに保持し、ディスク・GCS・ログには一切保存しない。カスタム `base_url` には `ai_demo/notifier.py` と同等の HTTPS 強制＋SSRF 対策を適用）。
+2. **プラットフォーム利用上限（サーキットブレーカー）＆コスト内訳ビュー**：
+   - `ai_demo/observability.py` を拡張し、任意の上限環境変数 `DAILY_USER_QUERY_LIMIT`・`DAILY_PLATFORM_LLM_BUDGET_USD` を追加。上限到達時は翌日の自動リセットまたは BYOK への切替を案内。
+   - 開発者版 `運用・FinOps` に `game_id` / `actor_id`（ハッシュ化 ID）別の 7 日コストランキング表を追加。
 
 ---
 
-## 4. 关键文件索引
+## 4. 主要ファイル一覧
 
-- 入口与视图编排：`ai_demo/app.py`
-- 身份认证与 OIDC 门禁：`ai_demo/auth.py`
-- 多租户配置与跨项目路由：`ai_demo/tenant_config.py`
-- 动态租户存储与 RBAC：`ai_demo/tenant_registry_store.py`
-- BYOC 接入向导弹窗：`ai_demo/onboarding_view.py`
-- 后台异步任务管理：`ai_demo/background_jobs.py`
-- 看板数据与渲染：`ai_demo/dashboard_data.py`、`ai_demo/dashboard_view.py`
-- ReAct Agent & Text-to-SQL：`ai_demo/react_liveops_agent.py`、`ai_demo/text_to_sql_demo.py`
-- 可观测性与遥测：`ai_demo/observability.py`
-- BQML 训练脚本：`scripts/train_and_score_bqml.py`
-- 黄金评测与前置门禁：`evals/datasets/liveops_eval_cases.yaml`、`evals/run_eval.py`、`scripts/pre_review_check.py`
+- エントリポイント・画面構成：`ai_demo/app.py`
+- 認証・OIDC ゲート：`ai_demo/auth.py`
+- マルチテナント設定・クロスプロジェクトルーティング：`ai_demo/tenant_config.py`
+- 動的テナント永続化・RBAC：`ai_demo/tenant_registry_store.py`
+- BYOC 接続ウィザードモーダル：`ai_demo/onboarding_view.py`
+- バックグラウンド非同期タスク管理：`ai_demo/background_jobs.py`
+- ダッシュボード集計・描画：`ai_demo/dashboard_data.py`、`ai_demo/dashboard_view.py`
+- ReAct エージェント & Text-to-SQL：`ai_demo/react_liveops_agent.py`、`ai_demo/text_to_sql_demo.py`
+- 可観測性・テレメトリ：`ai_demo/observability.py`
+- BQML 学習スクリプト：`scripts/train_and_score_bqml.py`
+- 評価スイート・提出前品質ゲート：`evals/datasets/liveops_eval_cases.yaml`、`evals/run_eval.py`、`scripts/pre_review_check.py`

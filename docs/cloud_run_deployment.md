@@ -1,66 +1,66 @@
-# 日本区 Cloud Run 生产托管与主动告警接入 Runbook（Cloud Run & Alerting Guide）
+# 東京リージョン Cloud Run ホスティング＆アラート連携 Runbook（Cloud Run & Alerting Guide）
 
-本文档为 `liveops-agent` 平台在 **Google Cloud 东京区域（`asia-northeast1`）** 启用 Cloud Run v2 生产托管（`liveops-mcp-server` + `liveops-agent-ui`）、配置 Secret Manager 与 GitHub OIDC 自动部署、使用 IAM 鉴权安全代理访问 UI，以及接入 Slack / Discord / Microsoft Teams / Generic Webhook 主动巡检告警的标准操作手册。
+本ドキュメントは、`liveops-agent` プラットフォームを **Google Cloud 東京リージョン（`asia-northeast1`）** の Cloud Run v2 上でホスティング（`liveops-mcp-server` + `liveops-agent-ui`）し、Secret Manager・GitHub OIDC キーレスデプロイ・IAM / IAP / Google OIDC による安全な UI アクセス、ならびに Slack / Discord / Microsoft Teams / Generic Webhook への日次アラート通知を構築するための標準運用手順書（Runbook）です。
 
 ---
 
-## 0. 安全与成本架构基线
+## 0. セキュリティ・コスト設計ベースライン
 
-所有云端生产托管资源均严格遵循 [`AGENTS.md`](../AGENTS.md) 与以下默认安全基线：
+クラウド上のホスティングリソースは、すべて [`AGENTS.md`](../AGENTS.md) および以下のデフォルト安全基準に従います。
 
-| 组件 / 维度 | 默认配置 / 安全红线 | 说明 |
+| コンポーネント / 観点 | デフォルト設定 / セキュリティ基準 | 解説 |
 | :--- | :--- | :--- |
-| **Terraform 开关** | `enable_cloud_run = false`、`enable_iap = false`、`enable_oidc_login = false`（默认关闭） | 保持向后兼容，对既有已上线 `chrono_quest` 资源零破坏性变更；按需开启 Cloud Run、原生 IAP 与 Google OIDC 应用内登录。 |
-| **`liveops-mcp-server`** | `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（默认）+ 严格 `ai-agent-reader` OIDC IAM / 可选 `MCP_AUTH_TOKEN` + 镜像防回退 | `roles/run.invoker` **仅授予 `ai-agent-reader` SA（严禁 `allUsers`）**，客户端自动注入 Cloud Run OIDC ID Token（或 `MCP_AUTH_TOKEN` Bearer Token）；因无 Direct VPC Egress / VPC Connector 时 `INGRESS_TRAFFIC_INTERNAL_ONLY` 会导致 `agent-ui` 请求被 Cloud Run 前端直接以 HTTP 404 拦截，默认采用 `INGRESS_TRAFFIC_ALL` + 严格 OIDC IAM；仅当为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 后才开启 `INGRESS_TRAFFIC_INTERNAL_ONLY`。配置 `lifecycle { ignore_changes = [template[0].containers[0].image] }` 防止后续 `terraform apply` 将 CI/CD 发布的镜像回退为占位 `hello`。服务端内置线程安全 LRU+TTL 会话预算与进程级 1 小时字节上限。 |
-| **`liveops-agent-ui`** | IAM 鉴权或原生 IAP（**严禁 `allUsers` / `allAuthenticatedUsers`**）+ `session_affinity = true` + 镜像防回退 | 绑定 `ai-agent-reader` SA，通过 `TOOL_BACKEND=mcp` 调用内网 MCP 服务；`template` 块启用 `session_affinity = true` 确保 AI コパイロット 后台任务线程与浏览器 WebSocket / 2 秒局部轮询始终路由至同一容器实例；配置 `lifecycle { ignore_changes = [template[0].containers[0].image] }` 避免 `terraform apply` 覆盖 `deploy_cloud_run.yml` 滚动更新的镜像标签；可通过 `gcloud run services proxy` 隧道访问，或开启 `enable_iap = true` 通过 Cloud Run 原生 IAP 访问（自动注入 `REQUIRE_AUTH_HEADER=true` 与 `TRUST_IAP_HEADERS=true`）。 |
-| **弹性缩容（Scale-to-Zero）** | `min_instance_count = 0`，`max_instance_count = 2` | 闲时自动缩容至 0 实例，避免空转计费。 |
-| **Secret Manager** | 仅 Terraform 创建密钥容器（**严禁 `secret_version`**） | 副本锁定日本区 `asia-northeast1`，仅向 `ai-agent-reader` 授予资源级 `roles/secretmanager.secretAccessor`；真实 API Key 由运维人员通过 CLI 写入。 |
-| **OIDC 无密钥部署** | `cloud-run-deployer` SA + GitHub WIF | 仅授予仓库级 `artifactregistry.writer`、项目级 `run.developer`、`ai-agent-reader` 级 `iam.serviceAccountUser` 与本仓库 WIF 绑定，**零静态 JSON 密钥**。 |
-| **主动巡检告警** | `ai_demo/notifier.py`（HTTPS + 反 SSRF + 强制 PII 脱敏） | 支持 `slack` / `discord` / `teams` / `generic`；未配置 `ALERT_WEBHOOK_URL` 时静默跳过，绝不阻断日报落盘或 HITL PR。 |
+| **Terraform 機能トグル** | `enable_cloud_run = false`、`enable_iap = false`、`enable_oidc_login = false`（デフォルト無効） | 既存リソースへの破壊的変更を避けるためのオプトイン設計。必要に応じて Cloud Run・ネイティブ IAP・Google OIDC アプリ内ログインを段階的に有効化できます。 |
+| **`liveops-mcp-server`** | `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（デフォルト）＋厳格な `ai-agent-reader` OIDC IAM / 任意 `MCP_AUTH_TOKEN` ＋イメージ保護 | `roles/run.invoker` は **`ai-agent-reader` SA のみに付与（`allUsers` 厳禁）**。クライアントは Cloud Run OIDC ID トークン（または `MCP_AUTH_TOKEN` Bearer トークン）を自動付与します。Direct VPC Egress / VPC Connector 未設定のまま `INGRESS_TRAFFIC_INTERNAL_ONLY` にすると `agent-ui` からの通信が Cloud Run フロントエンドで HTTP 404 として遮断されるため、デフォルトは `INGRESS_TRAFFIC_ALL` ＋厳格な OIDC IAM とし、Direct VPC Egress およびサブネットの Private Google Access を構成した環境でのみ `INGRESS_TRAFFIC_INTERNAL_ONLY` を有効化します。`lifecycle { ignore_changes = [template[0].containers[0].image] }` により、後続の `terraform apply` で CI/CD デプロイ済みイメージが初期プレースホルダ `hello` へ巻き戻る事故を防ぎます。サーバー内ではスレッドセーフな LRU+TTL セッション予算とプロセス単位の 1 時間スキャン上限を適用します。 |
+| **`liveops-agent-ui`** | IAM 認証またはネイティブ IAP（**`allUsers` / `allAuthenticatedUsers` 厳禁**）＋ `session_affinity = true` ＋イメージ保護 | `ai-agent-reader` SA で稼働し、`TOOL_BACKEND=mcp` 経由で MCP サーバーを呼び出します。`template` ブロックで `session_affinity = true` を有効化することで、AI コパイロットのバックグラウンド実行スレッドとブラウザの WebSocket / 2 秒間隔の局所ポーリングが常に同一インスタンスへルーティングされます。`lifecycle { ignore_changes = [template[0].containers[0].image] }` により `deploy_cloud_run.yml` で更新したイメージタグの巻き戻りを防止します。アクセス方式は `gcloud run services proxy` トンネル、または `enable_iap = true` による Cloud Run ネイティブ IAP（`REQUIRE_AUTH_HEADER=true` と `TRUST_IAP_HEADERS=true` を自動注入）を選択できます。 |
+| **スケール・トゥ・ゼロ（Scale-to-Zero）** | `min_instance_count = 0`、`max_instance_count = 2` | アイドル時は自動で 0 インスタンスまで縮小し、常時起動による無駄な課金を防ぎます。 |
+| **Secret Manager** | Terraform ではシークレット容器のみ作成（**`secret_version` 作成禁止**） | レプリケーションは東京リージョン `asia-northeast1` に固定し、リソースレベルの `roles/secretmanager.secretAccessor` を `ai-agent-reader` のみに付与します。実際の API キーは運用者が CLI から登録します。 |
+| **OIDC キーレスデプロイ** | `cloud-run-deployer` SA + GitHub WIF | リポジトリ単位の `artifactregistry.writer`、プロジェクト単位の `run.developer`、`ai-agent-reader` に対する `iam.serviceAccountUser`、および本リポジトリ限定の WIF バインディングのみを付与し、**静的 JSON キーを一切発行しません**。 |
+| **日次アラート通知** | `ai_demo/notifier.py`（HTTPS 強制＋SSRF 対策＋自動 PII マスキング） | `slack` / `discord` / `teams` / `generic` に対応。`ALERT_WEBHOOK_URL` 未設定時は安全にスキップされ、日次レポート保存や HITL PR 作成を妨げません。 |
 
 ---
 
-## 1. 通过 Terraform 开启日本区 Cloud Run 基础设施
+## 1. Terraform による東京リージョン Cloud Run 基盤の有効化
 
-以下以首款生产游戏 `chrono_quest` 为例（其他游戏将 `chrono_quest` 替换为 `<game_id>` 即可）：
+以下は初期検証テナント `chrono_quest` を例にした手順です（他タイトルの場合は `chrono_quest` を `<game_id>` に読み替えてください）。
 
-### Step 1.1：准备本地 `terraform.tfvars`（严禁提交至 Git）
+### Step 1.1：ローカル `terraform.tfvars` の準備（Git コミット厳禁）
 
-确认已完成远端 TFState 桶初始化（参见 [`docs/multi_game_onboarding.md`](multi_game_onboarding.md)），在 `infra/terraform/games/chrono_quest/terraform.tfvars` 中设置：
+リモート TFState バケットの初期化が完了していることを確認し（[`docs/multi_game_onboarding.md`](multi_game_onboarding.md) 参照）、ローカルの `infra/terraform/games/chrono_quest/terraform.tfvars`（またはリポジトリ外に配置した `.tfvars` ファイル）に以下を設定します。
 
 ```hcl
 project_id              = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
 enable_cloud_run        = true
 cloud_run_min_instances = 0
 cloud_run_max_instances = 2
-# 默认 INGRESS_TRAFFIC_ALL 仍严格强制仅允许 ai-agent-reader IAM OIDC 调用（无 allUsers）；
-# 仅当为 liveops-agent-ui 配置了 Direct VPC Egress 与子网 Private Google Access 时才改为 INGRESS_TRAFFIC_INTERNAL_ONLY。
+# デフォルトの INGRESS_TRAFFIC_ALL でも ai-agent-reader の IAM OIDC 認証が必須です（allUsers 不可）。
+# liveops-agent-ui に Direct VPC Egress とサブネット Private Google Access を構成した場合のみ INGRESS_TRAFFIC_INTERNAL_ONLY へ切り替えてください。
 # mcp_server_ingress      = "INGRESS_TRAFFIC_ALL"
 
-# 可选：启用 Cloud Run 原生 IAP（仅允许指定白名单成员通过浏览器直接访问 UI；个人 @gmail.com 无组织项目见第 4 节说明）
+# 任意：Cloud Run ネイティブ IAP を有効化（許可メンバーのみブラウザ直アクセス可。個人の @gmail.com / 組織なしプロジェクトの制約は第 4 節を参照）
 # enable_iap         = true
 # iap_access_members = ["user:<OPERATOR_EMAIL>"]
 
-# 可选：启用应用内 Google OIDC 登录与账号级多租户隔离（默认关闭）
+# 任意：アプリ内 Google OIDC ログインおよびアカウント単位マルチテナント分離を有効化（デフォルト無効）
 # enable_oidc_login         = true
 # admin_emails              = "<ADMIN_EMAIL>"
-# static_tenant_access_mode = "admin_only"  # admin_only (仅管理员) | all_readonly (所有登录用户只读)
+# static_tenant_access_mode = "admin_only"  # admin_only (管理者と許可メンバーのみ) | all_readonly (全ログインユーザー読み取り専用)
 
-# 可选：V2 视图模式、每日平台托管成本熔断与跨项目静态租户路由（防止 terraform apply 产生环境变量漂移）
+# 任意：V2 ビュー切替、日次プラットフォーム利用上限、クロスプロジェクト静的テナントルーティング（terraform apply 時のドリフト防止用）
 # app_edition                   = "auto"  # auto | user | developer
-# daily_user_query_limit        = 30      # 0 表示不限制；当前推荐生产基线示例 30
-# daily_platform_llm_budget_usd = 5.0     # 0 表示不限制；当前推荐生产基线示例 5.0
+# daily_user_query_limit        = 30      # 0 で無制限。推奨ベースライン例: 30
+# daily_platform_llm_budget_usd = 5.0     # 0 で無制限。推奨ベースライン例: 5.0
 # tenant_project_overrides      = { aether_chronicle = "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>" }
 ```
 
-> **防漂移提示**：
-> - 若已通过 `gcloud run services update` 在线上 `liveops-agent-ui` 配置过 `APP_EDITION`、`DAILY_USER_QUERY_LIMIT`、`DAILY_PLATFORM_LLM_BUDGET_USD` 或 `TENANT_PROJECT_OVERRIDES`，后续执行 `terraform plan/apply` 前务必在本地 `terraform.tfvars`（或 `-var`）显式传入对应值，避免被模块默认值（`auto` / `0` / `0` / `{}`）覆盖回退（`tenant_project_overrides` 仅注入 `liveops-agent-ui`，不注入 `liveops-mcp-server`，且严禁在提交至仓库的文件中硬编码真实 GCP Project ID）。
-> - `google_cloud_run_v2_service.mcp_server` 与 `google_cloud_run_v2_service.agent_ui` 均已启用 `lifecycle { ignore_changes = [template[0].containers[0].image] }`，首次创建使用占位镜像 `var.cloud_run_image` 后，后续执行 `terraform apply` 不会将 `deploy_cloud_run.yml` 滚动发布的生产镜像回退为 `hello`。
+> **ドリフト防止の注意点**：
+> - `gcloud run services update` で稼働中の `liveops-agent-ui` に `APP_EDITION`、`DAILY_USER_QUERY_LIMIT`、`DAILY_PLATFORM_LLM_BUDGET_USD`、`TENANT_PROJECT_OVERRIDES` を設定している場合、後続の `terraform plan/apply` 実行前には必ずローカルの `terraform.tfvars`（または `-var`）で同じ値を明示してください。これにより、モジュール既定値（`auto` / `0` / `0` / `{}`）への上書きロールバックを防げます（`tenant_project_overrides` は `liveops-agent-ui` にのみ注入され、`liveops-mcp-server` には注入されません。また、実在の GCP Project ID をリポジトリ管理ファイルへ直接記載することは厳禁です）。
+> - `google_cloud_run_v2_service.mcp_server` と `google_cloud_run_v2_service.agent_ui` はどちらも `lifecycle { ignore_changes = [template[0].containers[0].image] }` を備えているため、初回作成後の `terraform apply` で `deploy_cloud_run.yml` がデプロイしたイメージがプレースホルダ `hello` へ巻き戻ることはありません。
 
-> 若首次在项目内启用 `iap.googleapis.com` 且尚未自动生成 IAP 服务代理账号，可执行一次：
-> `gcloud beta services identity create --service=iap.googleapis.com --project="$env:GCP_PROJECT_ID"`，然后再执行 `terraform apply` 为 `service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com` 授予 `roles/run.invoker`。
+> プロジェクト内で初めて `iap.googleapis.com` を有効化し、IAP サービスエージェントが未生成の場合は、先に一度以下を実行してから `terraform apply` を流して `service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com` へ `roles/run.invoker` を付与してください。  
+> `gcloud beta services identity create --service=iap.googleapis.com --project="$env:GCP_PROJECT_ID"`
 
-### Step 1.2：执行 `terraform init` / `plan` / `apply`
+### Step 1.2：`terraform init` / `plan` / `apply` の実行
 
 ```powershell
 $env:GCP_PROJECT_ID = "<YOUR_CHRONO_QUEST_GCP_PROJECT_ID>"
@@ -73,26 +73,26 @@ terraform -chdir=infra/terraform/games/chrono_quest plan
 terraform -chdir=infra/terraform/games/chrono_quest apply
 ```
 
-执行完成后，记录以下 Terraform outputs 供后续步骤使用：
+適用後、後続ステップで使う Terraform outputs を確認します。
 
 ```powershell
 terraform -chdir=infra/terraform/games/chrono_quest output
 ```
 
-重点关注：
+主な確認項目：
 - `artifact_registry_url`：`asia-northeast1-docker.pkg.dev/<PROJECT_ID>/chrono-quest-liveops`
-- `mcp_server_url`：严格受 `ai-agent-reader` OIDC IAM 保护的 `liveops-mcp-server` 服务地址
-- `agent_ui_url`：IAM / IAP 保护的 `liveops-agent-ui` 服务地址
-- `agent_ui_iap_enabled`：是否已开启 `liveops-agent-ui` 原生 IAP
-- `agent_ui_oidc_login_enabled`：是否已开启 `liveops-agent-ui` 应用内 Google OIDC 登录
-- `streamlit_secrets_secret_id`：开启 OIDC 时创建的 Secret Manager 密钥槽位（如 `chrono-quest-streamlit-secrets-toml`）
+- `mcp_server_url`：`ai-agent-reader` の OIDC IAM で保護された `liveops-mcp-server` エンドポイント
+- `agent_ui_url`：IAM / IAP で保護された `liveops-agent-ui` エンドポイント
+- `agent_ui_iap_enabled`：`liveops-agent-ui` のネイティブ IAP 有効状態
+- `agent_ui_oidc_login_enabled`：`liveops-agent-ui` の Google OIDC アプリ内ログイン有効状態
+- `streamlit_secrets_secret_id`：OIDC 有効時に作成される Secret Manager 容器 ID（例：`chrono-quest-streamlit-secrets-toml`）
 - `cloud_run_deployer_service_account_email`：`cloud-run-deployer@<PROJECT_ID>.iam.gserviceaccount.com`
 
 ---
 
-## 2. 向 Secret Manager 写入 LLM API Key 版本
+## 2. Secret Manager への LLM API キー登録
 
-Terraform 仅创建密钥容器（`chrono-quest-gemini-api-key`、`chrono-quest-deepseek-api-key`），首次部署前需通过 CLI 安全写入密钥值（**严禁将密钥写入代码、`.tfvars` 或 Git 历史**）：
+Terraform が作成するのはシークレット容器（`chrono-quest-gemini-api-key`、`chrono-quest-deepseek-api-key`）のみです。初回デプロイ前に CLI から安全にバージョンを追加してください（**コード、`.tfvars`、Git 履歴へのキー記載は厳禁**）。
 
 - **Bash (Linux/macOS)**:
   ```bash
@@ -120,48 +120,48 @@ Terraform 仅创建密钥容器（`chrono-quest-gemini-api-key`、`chrono-quest-
     --data-file=- --project="$env:GCP_PROJECT_ID"
   ```
 
-> 如仅使用单一 LLM 提供商，另一个密钥容器可写入占位非空值或空值，避免 Cloud Run 启动时因缺少 `latest` Secret 版本而无法挂载。
+> 単一の LLM プロバイダのみ利用する場合でも、Cloud Run 起動時の `latest` バージョン欠如によるマウント失敗を避けるため、もう一方の容器にもプレースホルダ値または空値を登録しておいてください。
 
 ---
 
-## 3. 配置 GitHub OIDC 并一键部署 Cloud Run
+## 3. GitHub OIDC 設定と Cloud Run ワンクリックデプロイ
 
-1. 打开 GitHub 仓库 → **Settings → Environments → `chrono_quest`**。
-2. 确认已存在 `GCP_PROJECT_ID`、`GCP_WIF_PROVIDER`，并新增 Environment Secret：
+1. GitHub リポジトリの **Settings → Environments → `chrono_quest`** を開きます。
+2. `GCP_PROJECT_ID`（リポジトリ共通構成を使う場合はリポジトリ側 Secret）および `GCP_WIF_PROVIDER` が設定済みであることを確認し、以下の Environment Secret を追加します。
    - **Name**: `GCP_DEPLOY_SERVICE_ACCOUNT`
-   - **Secret**: 填入 Step 1.2 输出的 `cloud_run_deployer_service_account_email`
-3. 进入 GitHub **Actions → Deploy LiveOps Cloud Run Services（[`.github/workflows/deploy_cloud_run.yml`](../.github/workflows/deploy_cloud_run.yml)）→ Run workflow**：
-   - `game_id`：`chrono_quest`（须在 [`games/registry.yaml`](../games/registry.yaml) 中为 `enabled: true`）
-   - `image_tag`：留空（自动使用当前 commit 7 位短哈希）或填写自定义版本标签（如 `v2026-12-09`）
-4. 工作流将自动通过 OIDC 无密钥认证：
-   - 构建根目录 [`Dockerfile`](../Dockerfile) 镜像并推送至 `asia-northeast1-docker.pkg.dev`；
-   - 滚动更新 `liveops-mcp-server`（保持 Terraform 配置的 `mcp_server_ingress` 与仅限 `ai-agent-reader` 的 OIDC IAM 鉴权）与 `liveops-agent-ui`（保持 IAM 鉴权，**绝不附加 `--allow-unauthenticated`**）。
+   - **Secret**: Step 1.2 で出力された `cloud_run_deployer_service_account_email`
+3. **Actions → Deploy LiveOps Cloud Run Services（[`.github/workflows/deploy_cloud_run.yml`](../.github/workflows/deploy_cloud_run.yml)）→ Run workflow** を実行します。
+   - `game_id`：`chrono_quest`（[`games/registry.yaml`](../games/registry.yaml) で `enabled: true` であること）
+   - `image_tag`：空欄（現在コミットの 7 桁短縮ハッシュを自動採用）または任意のタグ（例：`v2026-12-09`）
+4. ワークフローは OIDC キーレス認証で以下を自動実行します。
+   - ルートの [`Dockerfile`](../Dockerfile) をビルドし、`asia-northeast1-docker.pkg.dev` へプッシュ
+   - `liveops-mcp-server`（Terraform で構成した `mcp_server_ingress` と `ai-agent-reader` 限定 OIDC IAM を維持）および `liveops-agent-ui`（IAM 認証を維持し、**`--allow-unauthenticated` は一切付与しない**）をローリング更新
 
 ---
 
-## 4. 安全访问 Agent UI（Cloud Run 原生 IAP 与 `gcloud run services proxy`）
+## 4. Agent UI への安全なアクセス（Cloud Run ネイティブ IAP と `gcloud run services proxy`）
 
-因为 `liveops-agent-ui` **严禁授予 `allUsers` 公开访问**，生产环境提供两种安全访问方式：
+`liveops-agent-ui` は **`allUsers` による公開アクセスを禁止**しているため、運用環境では次の 2 通りのアクセス方式を提供します。
 
-### 方式 A：Cloud Run 原生 IAP（推荐浏览器直接访问，`enable_iap = true`）
+### 方式 A：Cloud Run ネイティブ IAP（ブラウザ直アクセス向け、`enable_iap = true`）
 
-当 Terraform 开启 `enable_cloud_run = true` 与 `enable_iap = true` 时：
-1. Terraform 自动启用 `iap.googleapis.com`，在 `liveops-agent-ui` 上设置 `iap_enabled = true` 并同步注入环境变量 `REQUIRE_AUTH_HEADER = "true"` 与 `TRUST_IAP_HEADERS = "true"`；
-2. 自动向 IAP 服务代理（`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`）授予 `roles/run.invoker`，并向 `iap_access_members` 授予 `roles/iap.httpsResourceAccessor`；
-3. 访问 `agent_ui_url` 时，IAP 会在请求头注入 `X-Goog-Authenticated-User-Email: accounts.google.com:<OPERATOR_EMAIL>`，`ai_demo/app.py` 仅在 `TRUST_IAP_HEADERS=true` 时采信该请求头，去前缀后结合 `ACTOR_ROLE_MAP` 映射并锁定只读角色（侧边栏仅展示脱敏邮箱，禁止切换角色；无合法身份头且 `REQUIRE_AUTH_HEADER=true` 时直接拦截；非 IAP 场景默认 `TRUST_IAP_HEADERS=false`，完全忽略伪造请求头并保留本地角色下拉框）。
-   > 注：当前 IAP 依赖 Cloud Run 原生 `iap_enabled = true` 边界剥离外部伪造头；对多跳反代的 `X-Goog-IAP-JWT-Assertion` JWT 签名密码学校验作为后续增强可选项保留。
-4. 如需为特定运营人员分配非默认角色，可在 `liveops-agent-ui` 配置环境变量（JSON 字符串）：
-   - `ACTOR_ROLE_MAP='{"<OPERATOR_EMAIL>": "liveops_lead"}'`（仅允许映射到 `default_operator` / `liveops_lead` / `cs_manager`）。
+Terraform で `enable_cloud_run = true` および `enable_iap = true` を設定すると、以下が自動構成されます。
+1. `iap.googleapis.com` を有効化し、`liveops-agent-ui` に `iap_enabled = true` と環境変数 `REQUIRE_AUTH_HEADER = "true"`・`TRUST_IAP_HEADERS = "true"` を自動設定。
+2. IAP サービスエージェント（`service-<PROJECT_NUMBER>@gcp-sa-iap.iam.gserviceaccount.com`）へ `roles/run.invoker`、指定された `iap_access_members` へ `roles/iap.httpsResourceAccessor` を付与。
+3. `agent_ui_url` へのアクセス時に IAP が `X-Goog-Authenticated-User-Email: accounts.google.com:<OPERATOR_EMAIL>` を付与します。`ai_demo/app.py` は `TRUST_IAP_HEADERS=true` の場合に限りこのヘッダーを信頼し、プレフィックス除去後に `ACTOR_ROLE_MAP` でロールを固定します（サイドバーにはマスク済みメールアドレスのみ表示し、ロール切替を禁止。正規の認証ヘッダーがなく `REQUIRE_AUTH_HEADER=true` の場合は即座にブロック。非 IAP 環境ではデフォルト `TRUST_IAP_HEADERS=false` とし、偽装ヘッダーを無視してローカルのロール切替 UI を維持します）。
+   > 補足：現在は Cloud Run ネイティブ `iap_enabled = true` 境界による外部ヘッダー剥離に依拠しています。多段リバースプロキシ構成向けの `X-Goog-IAP-JWT-Assertion` 署名検証は将来の拡張オプションとして位置づけています。
+4. 特定の運用担当者にデフォルト以外のロールを割り当てる場合は、`liveops-agent-ui` に JSON 形式の環境変数を設定します。
+   - `ACTOR_ROLE_MAP='{"<OPERATOR_EMAIL>": "liveops_lead"}'`（指定可能な値は `default_operator` / `liveops_lead` / `cs_manager` のみ）
 
-> **重要提示（个人 `@gmail.com` / 无组织 No organization 项目 IAP 限制）**：
-> 若操作员使用个人 `@gmail.com` 账号，且目标 GCP 项目未归属 Google Workspace / Cloud Identity 组织（即 **No organization**），开启原生 Cloud Run `--iap`（`enable_iap = true`）后，Google 托管默认 OAuth 客户端会拒绝外部/个人账号并返回 **`You don't have access`**。
-> 遇到该情况时，请二选一处理：
-> 1. 在 **Google Auth Platform（OAuth 同意屏幕）** 配置 **External** 类型自定义 OAuth Client，并在 **Test users** 中加入允许登录的 `@gmail.com` 账号后再绑定至 IAP；或
-> 2. 保持 `enable_iap = false`，使用下方 **方式 B（`gcloud run services proxy`）** 通过 IAM 鉴权隧道安全访问 UI（个人无组织项目可零配置直接打通）。
+> **重要（個人の `@gmail.com` / 組織なしプロジェクトにおける IAP の制限）**：
+> Google Workspace / Cloud Identity 組織に属さない GCP プロジェクト（**No organization**）で個人の `@gmail.com` アカウントからネイティブ Cloud Run `--iap`（`enable_iap = true`）へアクセスすると、Google マネージド既定 OAuth クライアントにより **`You don't have access`** が返されます。
+> この場合は次のいずれかで対応してください。
+> 1. **Google Auth Platform（OAuth 同意画面）** で **External** タイプのカスタム OAuth クライアントを作成し、許可する `@gmail.com` を **Test users** に追加したうえで IAP へ紐付ける。
+> 2. `enable_iap = false` のまま、下記 **方式 B（`gcloud run services proxy`）** で IAM 認証済みトンネル経由アクセスを行う（個人・組織なしプロジェクトでも追加設定なしで利用可能）。
 
-### 方式 B：IAM 隧道代理（`enable_iap = false` 时使用）
+### 方式 B：IAM トンネルプロキシ（`enable_iap = false` の場合）
 
-### Step 4.1：为指定运维人员授予最小访问权限（按需执行一次）
+#### Step 4.1：運用担当者へ最小アクセス権限を付与（初回のみ）
 
 ```bash
 gcloud run services add-iam-policy-binding liveops-agent-ui \
@@ -171,7 +171,7 @@ gcloud run services add-iam-policy-binding liveops-agent-ui \
   --role="roles/run.invoker"
 ```
 
-### Step 4.2：建立本地加密隧道并打开控制台
+#### Step 4.2：ローカル暗号化トンネルを起動してブラウザで開く
 
 ```bash
 gcloud run services proxy liveops-agent-ui \
@@ -180,31 +180,31 @@ gcloud run services proxy liveops-agent-ui \
   --port=8080
 ```
 
-随后在浏览器打开 `http://localhost:8080`：
-- 左侧栏顶部卡片将显示当前激活租户（`chrono_quest`）与工具后端（`Tool Backend: mcp`）；
-- 主页面顶部可展开 **「FinOps 与可观测性 (24h Health & Session Budget)」** 面板，查看单次查询 BigQuery 计费进度条（已用 MB / 100 MB）、24 小时运行次数/平均耗时/累计计费/降级率/安全拦截数，以及最近一次工具 Trace 摘要（遥测 JSONL 自动持久化至 `AI_WORKSPACE_BUCKET` 下的 `observability/<game_id>/agent_runs.jsonl`）。
+ブラウザで `http://localhost:8080` を開くと、以下が確認できます。
+- サイドバー上部に現在のアクティブテナント（`chrono_quest`）とツールバックエンド（`Tool Backend: mcp`）が表示されます。
+- 開発者版の **`運用・FinOps`** タブでは、1 クエリあたりの BigQuery スキャン課金状況（使用 MB / 100 MB 上限）、直近 24 時間の実行回数・平均応答時間・累計課金・フォールバック率・セキュリティブロック数、および直近のツール実行トレースを確認できます（テレメトリ JSONL は `AI_WORKSPACE_BUCKET` 配下の `observability/<game_id>/agent_runs.jsonl` へ自動永続化されます）。
 
 ---
 
-## 4.2 启用 Google OIDC 登录与账号级多租户隔离（Option 1）
+## 4.2 Google OIDC ログイン＆アカウント単位マルチテナント分離（Option 1）
 
-当需要在浏览器端为不同 Google 账号提供「**先登录、后按账号隔离游戏与对话记忆**」体验（并支持无组织个人 `@gmail.com` 通过外部测试用户登录）时，可开启 `enable_oidc_login = true`：
+ブラウザ上で Google アカウントごとに「**ログイン後に担当タイトルと会話履歴を厳格に分離する**」運用を行う場合（組織に属さない個人 `@gmail.com` も External テストユーザーとしてログイン可能）は、`enable_oidc_login = true` を有効化します。
 
-### Step 4.2.1：创建 Google OAuth 2.0 Web Client
+### Step 4.2.1：Google OAuth 2.0 Web クライアントの作成
 
-1. 打开 Google Cloud Console → **APIs & Services → Google Auth Platform（OAuth consent screen）**：
-   - 若项目未归属 Workspace 组织，User Type 选择 **External**，并将需要登录测试的个人账号加入 **Test users**。
-   - 确认包含基础 OIDC Scope：`openid`、`.../auth/userinfo.email`、`.../auth/userinfo.profile`。
-2. 进入 **Clients → Create Client → Web application**：
-   - **Authorized redirect URIs** 填入应用回调地址（**必须以 `/oauth2callback` 结尾**）：
-     - 本地开发：`http://localhost:8501/oauth2callback`（或 Docker Compose `http://localhost:8080/oauth2callback`）
-     - Cloud Run 隧道访问：`http://localhost:8080/oauth2callback`
-     - Cloud Run 生产域名（若通过 HTTPS 访问）：`https://<YOUR_AGENT_UI_URL>/oauth2callback`
-3. 记录生成的 `Client ID` 与 `Client secret`。
+1. Google Cloud Console の **APIs & Services → Google Auth Platform（OAuth consent screen）** を開きます。
+   - Workspace 組織外プロジェクトでは User Type に **External** を選び、ログインを許可するアカウントを **Test users** に登録します。
+   - 基本 OIDC スコープ（`openid`、`.../auth/userinfo.email`、`.../auth/userinfo.profile`）が含まれていることを確認します。
+2. **Clients → Create Client → Web application** へ進みます。
+   - **Authorized redirect URIs** にコールバック URL（**末尾は必ず `/oauth2callback`**）を登録します。
+     - ローカル開発：`http://localhost:8501/oauth2callback`（Docker Compose 利用時は `http://localhost:8080/oauth2callback`）
+     - Cloud Run プロキシ経由：`http://localhost:8080/oauth2callback`
+     - Cloud Run HTTPS 直接アクセス：`https://<YOUR_AGENT_UI_URL>/oauth2callback`
+3. 発行された `Client ID` と `Client secret` を控えます。
 
-### Step 4.2.2：准备 `secrets.toml` 并写入 Secret Manager
+### Step 4.2.2：`secrets.toml` の作成と Secret Manager への登録
 
-参考仓库模板 [`.streamlit/secrets.toml.example`](../.streamlit/secrets.toml.example) 编写本地临时文件（**严禁提交至 Git**）：
+テンプレート [`.streamlit/secrets.toml.example`](../.streamlit/secrets.toml.example) を参考にローカルの一時ファイルを作成します（**Git コミット厳禁**）。
 
 ```toml
 [auth]
@@ -215,10 +215,10 @@ client_secret = "<YOUR_GOOGLE_OAUTH_CLIENT_SECRET>"
 server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
 ```
 
-> **为什么挂载到 `/etc/liveops/secrets.toml` 并配置 `STREAMLIT_SECRETS_FILES`？**
-> [`Dockerfile`](../Dockerfile) 运行用户为 `root`（`$HOME=/root`），且镜像内已通过 `COPY .streamlit/ ./.streamlit/` 写入 `/app/.streamlit/config.toml`。若将只读 Secret Manager 卷直接挂载到 `/app/.streamlit`，会覆盖镜像自带的主题配置 `config.toml`；若挂载到 `/root/.streamlit`，由于 Secret 卷为只读文件系统，Streamlit 每次 rerun 写入 `/root/.streamlit/machine_id_v4` 时会触发 `OSError: [Errno 30] Read-only file system`。因此 Terraform 将 `<game-slug>-streamlit-secrets-toml` 挂载到 **`/etc/liveops`**（即 `/etc/liveops/secrets.toml`），并设置 `STREAMLIT_SECRETS_FILES=/etc/liveops/secrets.toml`，使 Streamlit 精确读取 OIDC 密钥的同时保持 `/root/.streamlit` 可写并完整保留 `/app/.streamlit/config.toml`。
+> **`/etc/liveops/secrets.toml` へマウントし `STREAMLIT_SECRETS_FILES` を指定する理由**  
+> [`Dockerfile`](../Dockerfile) は `root` ユーザー（`$HOME=/root`）で動作し、`COPY .streamlit/ ./.streamlit/` によりイメージ内の `/app/.streamlit/config.toml` にライトフラットテーマ設定を同梱しています。読み取り専用の Secret Manager ボリュームを `/app/.streamlit` に直接マウントすると `config.toml` が隠れてしまい、`/root/.streamlit` にマウントすると Streamlit の rerun ごとに `/root/.streamlit/machine_id_v4` を書き込もうとして `OSError: [Errno 30] Read-only file system` が発生します。これを防ぐため、Terraform では `<game-slug>-streamlit-secrets-toml` を **`/etc/liveops`**（`/etc/liveops/secrets.toml`）へマウントし、`STREAMLIT_SECRETS_FILES=/etc/liveops/secrets.toml` を注入することで、テーマ設定と `/root/.streamlit` の書き込み可能性を保ったまま OIDC シークレットを読み込んでいます。
 
-通过 CLI 将密钥版本写入 Secret Manager（先在 `terraform.tfvars` 设置 `enable_cloud_run = true`、`enable_oidc_login = true`、`admin_emails = "<ADMIN_EMAIL>"` 并执行 `terraform apply` 创建密钥槽位）：
+あらかじめ `terraform.tfvars` で `enable_cloud_run = true`、`enable_oidc_login = true`、`admin_emails = "<ADMIN_EMAIL>"` を指定して `terraform apply` でシークレット容器を作成したあと、CLI でバージョンを追加します。
 
 - **Bash (Linux/macOS)**:
   ```bash
@@ -235,111 +235,111 @@ server_metadata_url = "https://accounts.google.com/.well-known/openid-configurat
     --project="$env:GCP_PROJECT_ID"
   ```
 
-### Step 4.2.3：账号级多租户权限矩阵说明
+### Step 4.2.3：アカウント単位マルチテナント権限マトリクス
 
-| 角色 / 租户类型 | `STATIC_TENANT_ACCESS_MODE=admin_only`（默认） | `STATIC_TENANT_ACCESS_MODE=all_readonly` |
+| ロール / テナント種別 | `STATIC_TENANT_ACCESS_MODE=admin_only`（デフォルト） | `STATIC_TENANT_ACCESS_MODE=all_readonly` |
 | :--- | :--- | :--- |
-| **普通登录用户（自己创建的 BYOC 游戏）** | 完整权限（查看、分析、编辑、删除、管理共有メンバー） | 同左 |
-| **普通登录用户（他人加入 `member_ids` 的共有ゲーム）** | 只读查看 Dashboard / Copilot（不可编辑/删除租户或增删 KB） | 同左 |
-| **普通登录用户（内置静态租户如 `chrono_quest`）** | 默认**不可见**（0 租户时显示纯日语「最初のゲームを接続」引导页）；若管理员在侧边栏 **`メンバー・権限管理`** 弹窗中将其加入该游戏只读成员，则可**仅只读访问被授权的那款内置游戏** | 可只读切换查看与分析所有已启用内置游戏 |
-| **普通登录用户（历史无 `owner_id` 动态租户）** | **完全不可见、不可访问、不可修改或删除** | 同左 |
-| **`ADMIN_EMAILS` / UI 动态管理员** | 全部可见，可在侧边栏 **`メンバー・権限管理`** 一站式管理内置与 BYOC 游戏只读成员（即时保存、零明文邮箱落盘），并可在「編集」界面认领/再分配历史动态租户 | 同左 |
-| **`ROOT_ADMIN_EMAILS` ルート管理者**（未设置时自动回退 `ADMIN_EMAILS`） | 拥有管理员全部权限，且可在 **`メンバー・権限管理`** 中任命/解除 UI 动态管理员（环境变量管理员不可从 UI 解除） | 同左 |
+| **一般ログインユーザー（自身が作成した BYOC ゲーム）** | フル権限（閲覧・分析・編集・削除・共有メンバー管理） | 同左 |
+| **一般ログインユーザー（他者から `member_ids` に追加された共有ゲーム）** | ダッシュボード / AI コパイロットの閲覧専用（テナント編集・削除・KB 変更は不可） | 同左 |
+| **一般ログインユーザー（組込静的テナント例：`chrono_quest`）** | デフォルト**非表示**（閲覧可能テナント 0 件時は日本語の「最初のゲームを接続」画面を表示）。管理者がサイドバーの **`メンバー・権限管理`** モーダルから対象タイトルの閲覧メンバーに追加した場合のみ、**許可された組込ゲームだけを読み取り専用で閲覧可能** | 有効化されたすべての組込ゲームを読み取り専用で切替・閲覧可能 |
+| **一般ログインユーザー（`owner_id` 未設定のレガシー動的テナント）** | **完全に非表示・アクセス不可・編集および削除不可** | 同左 |
+| **`ADMIN_EMAILS` / UI 動的管理者** | 全テナントを閲覧可能。サイドバーの **`メンバー・権限管理`** から組込・BYOC 双方の閲覧メンバーを一元管理（即時保存・平文メール永続化なし）でき、「編集」画面からレガシー動的テナントのオーナー割当・再割当も可能 | 同左 |
+| **`ROOT_ADMIN_EMAILS` ルート管理者**（未設定時は `ADMIN_EMAILS` へ自動フォールバック） | 管理者権限すべてに加え、**`メンバー・権限管理`** モーダルから UI 動的管理者の追加・解除が可能（環境変数で指定された管理者は UI から解除不可） | 同左 |
 
 ---
 
-## 4.5 服务端安全加固与运维环境变量参考
+## 4.5 セキュリティ強化＆運用環境変数リファレンス
 
-| 环境变量 | 所属服务 | 默认值 | 说明 |
+| 環境変数 | 対象サービス | デフォルト値 | 説明 |
 | :--- | :--- | :--- | :--- |
-| **`ENABLE_OIDC_LOGIN`** | `agent-ui` | `false`（Terraform `enable_oidc_login=true` 时设为 `true`） | 开启后在 UI 顶部强制执行 Google OIDC 登录门禁并启用账号级租户隔离与 `actor_id = uid_<sha256[:16]>` 锁定。 |
-| **`ADMIN_EMAILS`** | `agent-ui` | 空 | 逗号分隔的管理员邮箱白名单（仅在内存中与登录邮箱比对以判定 `is_admin`，绝不持久化至磁盘/GCS）。 |
-| **`ROOT_ADMIN_EMAILS`** | `agent-ui` | 空（未设置或全空白时自动回退 `ADMIN_EMAILS`） | 可选。逗号分隔的ルート管理者邮箱白名单（仅内存比对）。拥有在 UI **`メンバー・権限管理`** 弹窗中任命/解除动态管理员的专属权限；与 `ADMIN_EMAILS` 并存时，环境变量级有效管理员集合为二者并集。 |
-| **`STATIC_TENANT_ACCESS_MODE`** | `agent-ui` | `admin_only` | 控制开启 OIDC 后内置静态租户（`games/registry.yaml`）的可见性：`admin_only`（仅管理员及 **`メンバー・権限管理`** 单独授权的只读成员可见）或 `all_readonly`（所有登录用户只读）。 |
-| **`APP_EDITION`** | `agent-ui` | `auto`（Terraform 变量 `app_edition` 透传） | 控制双视图模式：`auto`（OIDC 开启时普通用户默认极简用户版、管理员默认开发者版且可预览切换；OIDC 关闭时保持开发者版）、`user`（强制极简用户版）、`developer`（强制完整开发者版）。 |
-| **`DAILY_USER_QUERY_LIMIT`** | `agent-ui` | 不限制（Terraform 变量 `daily_user_query_limit > 0` 时注入） | 每日单用户使用**平台托管 Key** 的提问次数上限（正整数；用户切换会话 BYOK 时不受平台托管配额限制）。 |
-| **`DAILY_PLATFORM_LLM_BUDGET_USD`** | `agent-ui` | 不限制（Terraform 变量 `daily_platform_llm_budget_usd > 0` 时注入） | 每日平台托管 LLM 预算熔断阈值（美元浮点数；达阈值后自动引导次日重置或使用用户自己的 BYOK Key）。 |
-| **`OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `CUSTOM_LLM_*`** | `agent-ui` | 空 | 可选多厂商服务端 API Key（仅当希望平台托管对应厂商时注入；支持 `CUSTOM_LLM_API_KEY` / `CUSTOM_LLM_BASE_URL` / `CUSTOM_LLM_MODEL`）。 |
-| **`STREAMLIT_SECRETS_FILES`** | `agent-ui` | 空（开启 OIDC 时 Terraform 自动设为 `/etc/liveops/secrets.toml`） | 指定 Streamlit 读取只读 Secret 挂载路径 `/etc/liveops/secrets.toml`，避免挂载 `/root/.streamlit` 触发 `machine_id_v4` 只读报错并保留 `/app/.streamlit/config.toml`。 |
-| **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（开启 IAP 时 Terraform 自动设为 `true`） | 为 `true` 时强制要求 `X-Goog-Authenticated-User-Email` 请求头，缺失则 `st.error` + `st.stop()`。 |
-| **`TRUST_IAP_HEADERS`** | `agent-ui` | 当 `REQUIRE_AUTH_HEADER=true` 时默认 `true`，否则 `false` | 显式控制是否采信 `X-Goog-Authenticated-User-Email`；为 `false` 时完全忽略该请求头（保留下拉框），防止非 IAP 反代场景伪造头锁定身份。`X-Goog-IAP-JWT-Assertion` 签名校验作为后续可选项保留。 |
-| **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | JSON 映射 `{"<EMAIL>": "<actor_id>"}`，仅支持白名单 `ACTOR_ROLES`；未命中则回退 `default_operator`。 |
-| **`TENANT_PROJECT_OVERRIDES`** | `agent-ui` | 空（Terraform 变量 `tenant_project_overrides` 非空时 `jsonencode` 注入） | 运行时 JSON 映射 `{"aether_chronicle": "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"}`，将内置静态租户透明路由至各自独立 GCP 项目（不写入仓库配置文件）。解析优先级：`BYOC gcp_project_id` > `TENANT_PROJECT_OVERRIDES[game_id]` > `GCP_PROJECT_ID`；目标项目与默认 `GCP_PROJECT_ID` 不同时自动安全切换至 `local` 隔离执行器（仅注入 `liveops-agent-ui`，不注入 `liveops-mcp-server`）。 |
-| **`ENABLE_BACKGROUND_COPILOT`** | `agent-ui` | `true` | 是否开启 AI コパイロット 后台异步执行（切换 Tab / 浏览看板期间持续在后台运行，并通过按需 `@st.fragment(run_every="2s")` 局部轮询自动回填结果；配合 `liveops-agent-ui` 的 `session_affinity = true` 确保同一浏览器会话始终命中同一实例与内存任务管理器）。设为 `false` 时回退为阻塞式同步执行。 |
-| **`AGENT_MAX_INPUT_TOKENS`** | `agent-ui` | `80000` | 单次 ReAct 请求累计输入 Token 软上限；达到后停止工具循环并进入最终合成（非法值自动回退 `80000`）。 |
-| **`ENABLE_DETERMINISTIC_ROUTING`** | `agent-ui` | `true` | 是否开启单一语义指标确定性提示路由（命中且无多跳关键词/附件时注入 `canonical_sql` 并将 `max_steps` 收紧为 `min(max_steps, 3)`，仍受全部 SQL 护栏约束）。 |
-| **`ALLOW_EXTERNAL_LLM_FALLBACK`** | `agent-ui` | 租户配置（`chrono_quest` 默认 `true`） | 可在运行时覆盖 `games/<game_id>/config.yaml` 的 `allow_external_llm_fallback`；设为 `false` 时 Gemini 503/429/超时不切往 DeepSeek。 |
-| **`MCP_AUTH_TOKEN`** | `agent-ui` / `mcp-server` | 空（不启用） | 可选静态 Bearer Token：服务端在 `streamable-http` 下用 `hmac.compare_digest` 校验 `Authorization: Bearer <token>`（未通过返回 `401`）；客户端优先附带该 Token，否则对 `https://*.run.app` 自动获取 Cloud Run OIDC ID Token。 |
-| **`MCP_BQ_TIMEOUT_SECONDS`** | `mcp-server` | `30` | 单次 BigQuery `job_timeout_ms` 与 `result(timeout=...)` 超时上限（秒）。 |
-| **`MCP_MAX_SESSIONS`** | `mcp-server` | `256` | 会话预算与工具缓存的 LRU 最大容量（超限同步淘汰 budget 与 toolkit）。 |
-| **`MCP_SESSION_TTL_SECONDS`** | `mcp-server` | `1800` | 会话空闲淘汰 TTL（秒）。 |
-| **`MCP_GLOBAL_HOURLY_BYTES_CAP`** | `mcp-server` | `2147483648`（2 GiB） | 进程级 1 小时滑动窗口 BigQuery 字节总上限（防伪造 `x-session-id` 刷爆账单）。 |
+| **`ENABLE_OIDC_LOGIN`** | `agent-ui` | `false`（Terraform `enable_oidc_login=true` で `true`） | UI 入口で Google OIDC ログインを必須化し、アカウント単位のテナント分離および `actor_id = uid_<sha256[:16]>` 固定を有効化します。 |
+| **`ADMIN_EMAILS`** | `agent-ui` | 空 | カンマ区切りの管理者メールアドレス一覧（メモリ上での照合のみに使用し、ディスクや GCS には一切保存しません）。 |
+| **`ROOT_ADMIN_EMAILS`** | `agent-ui` | 空（未設定・空欄時は `ADMIN_EMAILS` へ自動フォールバック） | 任意。カンマ区切りのルート管理者メールアドレス一覧（メモリ照合のみ）。UI の **`メンバー・権限管理`** モーダルで動的管理者を任命・解除する専用権限を持ちます。`ADMIN_EMAILS` と併用時、環境変数レベルの有効管理者は両者の和集合になります。 |
+| **`STATIC_TENANT_ACCESS_MODE`** | `agent-ui` | `admin_only` | OIDC 有効時の組込静的テナント（`games/registry.yaml`）の可視性を制御します。`admin_only`（管理者および **`メンバー・権限管理`** で個別許可された閲覧メンバーのみ）または `all_readonly`（全ログインユーザー閲覧専用）。 |
+| **`APP_EDITION`** | `agent-ui` | `auto`（Terraform 変数 `app_edition` から透過） | デュアルビューを制御します。`auto`（OIDC 有効時は一般ユーザーをシンプルなユーザー版、管理者を開発者版かつプレビュー切替可とし、OIDC 無効時は開発者版を維持）、`user`（ユーザー版固定）、`developer`（開発者版固定）。 |
+| **`DAILY_USER_QUERY_LIMIT`** | `agent-ui` | 無制限（Terraform `daily_user_query_limit > 0` で注入） | 1 ユーザーあたり 1 日の**プラットフォーム共有キー**利用質問回数の上限（正の整数。セッション BYOK 利用時は対象外）。 |
+| **`DAILY_PLATFORM_LLM_BUDGET_USD`** | `agent-ui` | 無制限（Terraform `daily_platform_llm_budget_usd > 0` で注入） | プラットフォーム共有 LLM の 1 日あたり予算上限（USD 浮動小数）。上限到達時は翌日の自動リセットまたはユーザー自身の BYOK 利用を案内します。 |
+| **`OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `CUSTOM_LLM_*`** | `agent-ui` | 空 | 任意のプロバイダ用サーバー側 API キー（プラットフォーム側で共有提供したい場合のみ設定。`CUSTOM_LLM_API_KEY` / `CUSTOM_LLM_BASE_URL` / `CUSTOM_LLM_MODEL` をサポート）。 |
+| **`STREAMLIT_SECRETS_FILES`** | `agent-ui` | 空（OIDC 有効時に Terraform が `/etc/liveops/secrets.toml` を自動設定） | Streamlit が読み込む読み取り専用シークレットのパス。`/root/.streamlit` へのマウントによる `machine_id_v4` 書き込みエラーを避けつつ `/app/.streamlit/config.toml` を保持します。 |
+| **`REQUIRE_AUTH_HEADER`** | `agent-ui` | `false`（IAP 有効時に Terraform が `true` を自動設定） | `true` のとき `X-Goog-Authenticated-User-Email` ヘッダーを必須とし、欠落時は `st.error` + `st.stop()` で停止します。 |
+| **`TRUST_IAP_HEADERS`** | `agent-ui` | `REQUIRE_AUTH_HEADER=true` 時は `true`、それ以外は `false` | `X-Goog-Authenticated-User-Email` を信頼するかを明示制御します。`false` の場合は同ヘッダーを完全に無視してローカルのロール切替 UI を維持し、非 IAP 環境でのヘッダー偽装を防ぎます。 |
+| **`ACTOR_ROLE_MAP`** | `agent-ui` | 空 | `{"<EMAIL>": "<actor_id>"}` 形式の JSON マップ。許可済み `ACTOR_ROLES` のみ有効で、未一致時は `default_operator` へフォールバックします。 |
+| **`TENANT_PROJECT_OVERRIDES`** | `agent-ui` | 空（Terraform `tenant_project_overrides` 非空時に `jsonencode` で注入） | `{"aether_chronicle": "<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"}` 形式の実行時 JSON マップ。リポジトリ設定に実 Project ID を書かずに組込静的テナントを独立 GCP プロジェクトへ透過ルーティングします。優先順位は `BYOC gcp_project_id` > `TENANT_PROJECT_OVERRIDES[game_id]` > `GCP_PROJECT_ID`。対象プロジェクトが既定の `GCP_PROJECT_ID` と異なる場合は安全のため `local` 分離エグゼキュータへ自動切替します（`liveops-agent-ui` のみに注入し、`liveops-mcp-server` には注入しません）。 |
+| **`ENABLE_BACKGROUND_COPILOT`** | `agent-ui` | `true` | AI コパイロットのバックグラウンド非同期実行を有効にします（他タブ閲覧中も裏側で継続実行し、オンデマンド `@st.fragment(run_every="2s")` ポーリングで結果を自動反映。`liveops-agent-ui` の `session_affinity = true` と併用して同一インスタンスへルーティング）。`false` で同期ブロッキング実行へフォールバック。 |
+| **`AGENT_MAX_INPUT_TOKENS`** | `agent-ui` | `80000` | 1 回の ReAct リクエストにおける累計入力トークン数のソフト上限。超過時はツール呼び出しループを打ち切って最終回答生成へ移ります（不正値は `80000` にフォールバック）。 |
+| **`ENABLE_DETERMINISTIC_ROUTING`** | `agent-ui` | `true` | 単一セマンティック指標に関する質問への決定論的ヒントルーティングを有効にします（該当かつ多段階キーワード・添付なしの場合に `canonical_sql` を注入し、`max_steps` を `min(max_steps, 3)` に制限。すべての SQL ガードレールは継続適用）。 |
+| **`ALLOW_EXTERNAL_LLM_FALLBACK`** | `agent-ui` | テナント設定値（`chrono_quest` は `true`） | 実行時に `games/<game_id>/config.yaml` の `allow_external_llm_fallback` を上書きします。`false` にすると Gemini の 503/429/タイムアウト時に DeepSeek へフォールバックしません。 |
+| **`MCP_AUTH_TOKEN`** | `agent-ui` / `mcp-server` | 空（無効） | 任意の静的 Bearer トークン。サーバー側（`streamable-http`）は `hmac.compare_digest` で `Authorization: Bearer <token>` を検証（不一致は `401`）。クライアント側は本トークンを優先し、未設定かつ `https://*.run.app` 宛ての場合は Cloud Run OIDC ID トークンを自動取得します。 |
+| **`MCP_BQ_TIMEOUT_SECONDS`** | `mcp-server` | `30` | 単一 BigQuery クエリの `job_timeout_ms` および `result(timeout=...)` タイムアウト上限（秒）。 |
+| **`MCP_MAX_SESSIONS`** | `mcp-server` | `256` | セッション予算・ツールキャッシュの LRU 最大保持数（超過時は budget と toolkit を同時に破棄）。 |
+| **`MCP_SESSION_TTL_SECONDS`** | `mcp-server` | `1800` | アイドルセッションの自動破棄 TTL（秒）。 |
+| **`MCP_GLOBAL_HOURLY_BYTES_CAP`** | `mcp-server` | `2147483648`（2 GiB） | プロセス単位の 1 時間スライディングウィンドウ BigQuery スキャン上限（`x-session-id` 偽装による課金スパイク防止）。 |
 
 ---
 
-## 4.6 多厂商 BYOK 会话内存隔离与反 SSRF 安全边界
+## 4.6 マルチプロバイダ BYOK メモリ分離と SSRF 対策境界
 
-V2 版本在 [`ai_demo/text_to_sql_demo.py`](../ai_demo/text_to_sql_demo.py) 中统一抽象了 `LLM_PROVIDER_REGISTRY`，支持 **5 种接入方式**：`gemini`（Google Gemini 原生 SDK）、`deepseek`、`openai`、`openrouter` 以及 `custom`（任意 OpenAI-Compatible HTTPS 端点，如自有网关或兼容代理）。
+V2 では [`ai_demo/text_to_sql_demo.py`](../ai_demo/text_to_sql_demo.py) に `LLM_PROVIDER_REGISTRY` を導入し、**5 種類の接続方式**を統一管理しています：`gemini`（Google Gemini ネイティブ SDK）、`deepseek`、`openai`、`openrouter`、および `custom`（任意の OpenAI 互換 HTTPS エンドポイント）。
 
-- **会话级内存 BYOK（`LlmByokConfig`）**：
-  - 用户输入的 API Key **仅存于当前浏览器会话内存（`st.session_state`）**，`LlmByokConfig.api_key` 标记 `repr=False`，严禁写入本地磁盘、GCS、遥测 JSONL 或日志；切换角色或关闭会话即自动清除。
-  - 当用户显式启用 BYOK 时，若请求失败**绝不静默回退至平台托管 API Key**，避免误扣平台费用或数据意外流向非预期厂商。
-- **反 SSRF 传输层加固（`_SafeLlmHttpTransport`）**：
-  - 所有 OpenAI-Compatible 请求统一通过 `_create_safe_openai_http_client()` 创建的 `httpx.Client` 发送，强制执行：
-    1. 仅允许 `https://` 协议，拒绝内嵌账号密码（`userinfo`）、`query` 或 `fragment` 的端点 URL；
-    2. 发起请求前解析 DNS 并校验目标 IP，拒绝回环（`127.0.0.1` / `::1`）、内网私有段、链路本地及云元数据地址（如 `169.254.169.254`），并将解析后的公网 IP **固定（IP pinning）**配合原始 `Host` / TLS `sni_hostname` 发起连接，防止 DNS Rebinding；
-    3. 强制 `follow_redirects=False`，拦截所有 `3xx` 重定向（防止开放重定向绕过域名校验）。
-- **成本熔断与分账**：
-  - 开发者版 `運用・FinOps` 内置按 `game_id` 与不可逆哈希 `actor_id`（`uid_<16hex>`）聚合的 **7 日成本排行表**（`summarize_7d_cost_leaderboard()`），便于及时定位高频调用租户与预算消耗热点。
+- **セッションメモリ限定 BYOK（`LlmByokConfig`）**：
+  - ユーザーが入力した API キーは**現在のブラウザセッションメモリ（`st.session_state`）のみに保持**され、`LlmByokConfig.api_key` には `repr=False` を設定しています。ローカルディスク・GCS・テレメトリ JSONL・ログのいずれにも一切保存されず、ロール切替やセッション終了時に自動消去されます。
+  - BYOK を明示的に有効化している場合、リクエスト失敗時に**プラットフォーム共有 API キーへ勝手にフォールバックすることはありません**（意図しないプラットフォーム課金や想定外プロバイダへのデータ送信を防止）。
+- **トランスポート層 SSRF 対策（`_SafeLlmHttpTransport`）**：
+  - OpenAI 互換プロバイダ向け通信はすべて `_create_safe_openai_http_client()` が生成する `httpx.Client` を経由し、以下を強制します。
+    1. `https://` スキームのみ許可し、認証情報埋め込み（`userinfo`）・`query`・`fragment` を含むエンドポイント URL を拒否。
+    2. 接続前に DNS 解決と IP 検証を実施し、ループバック（`127.0.0.1` / `::1`）・プライベートアドレス帯・リンクローカル・クラウドメタデータアドレス（`169.254.169.254` など）を遮断。解決済みパブリック IP へ **IP ピニング（IP pinning）** し、元の `Host` / TLS `sni_hostname` を維持することで DNS リバインディングを防止。
+    3. `follow_redirects=False` を強制し、すべての `3xx` リダイレクトを遮断（オープンリダイレクト経由のドメイン検証バイパスを防止）。
+- **コストサーキットブレーカーと内訳可視化**：
+  - 開発者版の `運用・FinOps` に、`game_id` および不可逆ハッシュ `actor_id`（`uid_<16hex>`）別の **7 日コストランキング**（`summarize_7d_cost_leaderboard()`）を内蔵しており、高頻度利用テナントや予算消費の偏りを素早く把握できます。
 
 ---
 
-## 5. 主动运维告警推送接入（Slack / Discord / Microsoft Teams / Generic Webhook）
+## 5. 日次アラート通知連携（Slack / Discord / Microsoft Teams / Generic Webhook）
 
-每日巡检代理（[`ai_demo/daily_report_agent.py`](../ai_demo/daily_report_agent.py)）在 `CRITICAL` 数据鲜度拦截与常规日报生成末尾（`Step E`）均会自动调用 [`ai_demo/notifier.py`](../ai_demo/notifier.py) 发送脱敏告警摘要。
+日次自動チェックエージェント（[`ai_demo/daily_report_agent.py`](../ai_demo/daily_report_agent.py)）は、`CRITICAL` レベルのデータ鮮度異常時および通常の日次レポート生成完了時（`Step E`）に [`ai_demo/notifier.py`](../ai_demo/notifier.py) を呼び出し、個人情報マスク済みの要約アラートを送信します。
 
-### Step 5.1：获取各渠道 HTTPS Webhook URL
+### Step 5.1：各チャネルの HTTPS Webhook URL 取得
 
-| 渠道 (`ALERT_CHANNEL`) | 配置方式 | 载荷格式 |
+| チャネル (`ALERT_CHANNEL`) | 設定手順 | ペイロード形式 |
 | :--- | :--- | :--- |
-| **`slack`**（默认） | Slack App → Incoming Webhooks → 添加至目标私有频道 | Slack Block Kit |
-| **`discord`** | Discord 频道设置 → 整合（Integrations）→ Webhook → 复制 URL | Discord Embed（按 `OK`/`WARNING`/`CRITICAL` 自动着色） |
-| **`teams`** | Microsoft Teams 频道 → Workflows（*Post to a channel when a webhook request is received*） | Adaptive Card v1.4 |
-| **`generic`** | 任意 HTTPS 告警接收端点（支持内网告警网关代理或临时测试站） | 结构化脱敏 JSON |
+| **`slack`**（デフォルト） | Slack App → Incoming Webhooks → 通知先の非公開チャンネルへ追加 | Slack Block Kit |
+| **`discord`** | Discord チャンネル設定 → 連携サービス（Integrations）→ Webhook → URL をコピー | Discord Embed（`OK`/`WARNING`/`CRITICAL` に応じて自動色分け） |
+| **`teams`** | Microsoft Teams チャンネル → Workflows（*Post to a channel when a webhook request is received*） | Adaptive Card v1.4 |
+| **`generic`** | 任意の HTTPS アラート受信エンドポイント（社内通知ゲートウェイや検証用受信サーバ） | 構造化マスク済み JSON |
 
-### Step 5.2：本地一条命令验证脱敏与连通性（无需 BigQuery / LLM Key）
+### Step 5.2：ローカル 1 コマンドでのマスキング・疎通テスト（BigQuery / LLM キー不要）
 
 ```powershell
-$env:ALERT_CHANNEL = "discord"  # 可选: slack | discord | teams | generic
+$env:ALERT_CHANNEL = "discord"  # slack | discord | teams | generic から選択
 $env:ALERT_WEBHOOK_URL = "https://<YOUR_WEBHOOK_URL>"
 
-uv run python -c "from ai_demo.notifier import AlertSummary, send_liveops_alert; print(send_liveops_alert(AlertSummary(game_id='chrono_quest', display_name='Chrono Quest', report_date_jst='2026-12-09', severity='WARNING', freshness_status='WARNING', anomaly_status='OK', headline='连通性实测：DAU 波动预警（测试 PII 脱敏 test@example.com）', highlights=('PII 自动脱敏校验', '告警卡片格式验证'))))"
+uv run python -c "from ai_demo.notifier import AlertSummary, send_liveops_alert; print(send_liveops_alert(AlertSummary(game_id='chrono_quest', display_name='Chrono Quest', report_date_jst='2026-12-09', severity='WARNING', freshness_status='WARNING', anomaly_status='OK', headline='疎通テスト：DAU 変動アラート（PII マスキング検証 test@example.com）', highlights=('PII 自動マスキング検証', 'アラートカード描画検証'))))"
 ```
 
-预期返回 `NotificationResult(sent=True, skipped=False, ..., status_code=200/204, reason='ok', masked_pii_count=1)`，且接收端消息中邮箱已被替换为 `[MASKED_EMAIL]`。
+正常時は `NotificationResult(sent=True, skipped=False, ..., status_code=200/204, reason='ok', masked_pii_count=1)` が返り、受信メッセージ内のメールアドレスが `[MASKED_EMAIL]` に置換されていることを確認できます。
 
-### Step 5.3：配置到 GitHub Actions 每日定时巡检
+### Step 5.3：GitHub Actions 日次自動チェックへの設定
 
-1. 打开 GitHub 仓库 → **Settings → Environments → `chrono_quest`**。
-2. 在 **Environment secrets** 新增：
+1. GitHub リポジトリの **Settings → Environments → `chrono_quest`** を開きます。
+2. **Environment secrets** に以下を追加します。
    - **Name**: `ALERT_WEBHOOK_URL`
-   - **Secret**: 粘贴真实 `https://` Webhook URL
-3. 在 **Environment variables** 新增：
+   - **Secret**: 実際の `https://` Webhook URL
+3. **Environment variables** に以下を追加します。
    - **Name**: `ALERT_CHANNEL`
-   - **Value**: `discord`（或 `slack` / `teams` / `generic`，不填则默认 `slack`）
-4. 到 **Actions → Daily Autonomous LiveOps Report → Run workflow（选择 `main` 分支）** 触发验证。
+   - **Value**: `discord`（または `slack` / `teams` / `generic`。未設定時は `slack`）
+4. **Actions → Daily Autonomous LiveOps Report → Run workflow（`main` ブランチ選択）** で動作を確認します。
 
 ---
 
-## 6. 常见问题排查（Troubleshooting）
+## 6. トラブルシューティング（Troubleshooting）
 
-| 现象 | 常见原因 | 处理方式 |
+| 現象 | 主な原因 | 対処方法 |
 | :--- | :--- | :--- |
-| **`invalid_webhook_url`** | URL 非 `https://`、包含内嵌认证、指向内网/回环/元数据 IP（如 `127.0.0.1`、`169.254.169.254`）或存在 3xx 重定向 | `ai_demo/notifier.py` 内置严格反 SSRF 防护；请使用目标平台官方 `https://` 终结点地址。 |
-| **日次巡检报 `APITimeoutError`** | 长日报生成耗时超过默认超时或误点旧 Run 的 `Re-run` | 确认使用 `Run workflow` 触发最新 `main`；系统已默认将长日报超时设为 `90s`、Drill-Down/KB 洞察设为 `45s`，也可通过环境变量 `DAILY_REPORT_LLM_TIMEOUT_SECONDS` 进一步调整。 |
-| **Cloud Run 启动报 Secret 挂载失败** | Secret 容器尚未写入任何版本（`latest` 不存在） | 按第 2 节执行 `gcloud secrets versions add` 写入密钥版本后重新部署。 |
-| **直接打开 Cloud Run URL 报 `403 Forbidden`** | 预期安全行为（`liveops-agent-ui` 禁止 `allUsers` 公开访问） | 请按第 4 节授予本人 `roles/run.invoker` 并通过 `gcloud run services proxy` 访问。 |
-| **`agent-ui` 调用 MCP 报 `HTTPStatusError: ... 404 Not Found`** | `liveops-mcp-server` 设置了 `INGRESS_TRAFFIC_INTERNAL_ONLY`，但 `liveops-agent-ui` 未配置 Direct VPC Egress / VPC Connector，导致 Cloud Run 前端直接拦截跨服务请求 | 使用默认 `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（仍强制 `ai-agent-reader` OIDC IAM 校验），或先为 `liveops-agent-ui` 配置 Direct VPC Egress 与子网 Private Google Access 再切换为 `INGRESS_TRAFFIC_INTERNAL_ONLY`。（`McpToolAdapter` 已展开 `ExceptionGroup`，UI 与日志会直接显示底层 HTTP 状态码。） |
-| **开启原生 IAP 后访问 UI 报 `You don't have access`** | 个人 `@gmail.com` / 无组织（No organization）项目启用原生 `--iap` 时，Google 托管默认 OAuth 客户端拒绝外部/个人账号 | 在 Google Auth Platform 配置 External 自定义 OAuth Client 并将账号加入 Test users，或将 `enable_iap` 设为 `false` 改用第 4 节方式 B `gcloud run services proxy`。 |
-| **Copilot 提示已达每日提问次数或平台预算上限** | 触发 `DAILY_USER_QUERY_LIMIT` 或 `DAILY_PLATFORM_LLM_BUDGET_USD` 平台托管熔断 | 次日自动重置；急需继续分析时可在界面输入自己的临时 BYOK API Key（仅存内存、不落盘），或由管理员按需调整 Terraform 变量后重新应用。 |
-| **自定义 LLM 端点报 SSRF 拦截错误** | Custom `base_url` 非 `https://`、包含 `userinfo`/`query`/`fragment`、解析到内网/元数据 IP，或返回 `3xx` 重定向 | `_SafeLlmHttpTransport` 默认拦截不安全端点；请使用公网直连的合法 `https://` OpenAI-Compatible API 根路径（如 `https://api.example.com/v1`）。 |
+| **`invalid_webhook_url`** | URL が `https://` でない、認証情報が埋め込まれている、プライベート／ループバック／メタデータ IP（`127.0.0.1`、`169.254.169.254` 等）を指す、または 3xx リダイレクトを返している | `ai_demo/notifier.py` の SSRF 対策が機能しています。各通知プラットフォーム公式の `https://` エンドポイント URL を設定してください。 |
+| **日次チェックで `APITimeoutError`** | 長文レポート生成が既定タイムアウトを超過した、または過去の古い Run を `Re-run` している | 最新 `main` から `Run workflow` で実行していることを確認してください。既定値は長文レポート `90s`・深掘り／KB 洞察 `45s` で、環境変数 `DAILY_REPORT_LLM_TIMEOUT_SECONDS` で調整可能です。 |
+| **Cloud Run 起動時の Secret マウント失敗** | Secret 容器にバージョンが未登録（`latest` が存在しない） | 第 2 節に従い `gcloud secrets versions add` でシークレットバージョンを追加してから再デプロイしてください。 |
+| **Cloud Run URL へ直接アクセスすると `403 Forbidden`** | 仕様通りのセキュリティ動作（`liveops-agent-ui` は `allUsers` 公開禁止） | 第 4 節に従い自分のアカウントへ `roles/run.invoker` を付与し、`gcloud run services proxy` 経由でアクセスしてください。 |
+| **`agent-ui` から MCP 呼び出し時に `HTTPStatusError: ... 404 Not Found`** | `liveops-mcp-server` が `INGRESS_TRAFFIC_INTERNAL_ONLY` なのに、`liveops-agent-ui` 側で Direct VPC Egress / VPC Connector が未構成のため Cloud Run フロントエンドが遮断している | 既定の `mcp_server_ingress = "INGRESS_TRAFFIC_ALL"`（`ai-agent-reader` の OIDC IAM 認証は維持）を使用するか、`liveops-agent-ui` に Direct VPC Egress とサブネット Private Google Access を構成した上で `INGRESS_TRAFFIC_INTERNAL_ONLY` へ切り替えてください（`McpToolAdapter` は `ExceptionGroup` を展開し、UI・ログへ HTTP ステータスを直接表示します）。 |
+| **ネイティブ IAP 有効化後に `You don't have access`** | 個人 `@gmail.com` / 組織なし（No organization）プロジェクトで `--iap` を使うと、Google マネージド既定 OAuth クライアントが外部アカウントを拒否する | Google Auth Platform で External カスタム OAuth クライアントを作成し対象アカウントを Test users に追加するか、`enable_iap = false` として第 4 節「方式 B（`gcloud run services proxy`）」を利用してください。 |
+| **Copilot で日次質問回数または予算上限到達と表示される** | `DAILY_USER_QUERY_LIMIT` または `DAILY_PLATFORM_LLM_BUDGET_USD` のサーキットブレーカーが作動した | 翌日に自動リセットされます。急ぎで分析を続けたい場合は画面から一時的な BYOK API キー（メモリ限定・非保存）を入力するか、管理者が Terraform 変数を調整して再適用してください。 |
+| **カスタム LLM エンドポイントで SSRF ブロックエラー** | Custom `base_url` が `https://` でない、`userinfo`/`query`/`fragment` を含む、プライベート／メタデータ IP へ解決される、または `3xx` リダイレクトを返す | `_SafeLlmHttpTransport` による保護です。パブリックネットワークから直接到達可能な正規の `https://` OpenAI 互換 API ベース URL（例：`https://api.example.com/v1`）を指定してください。 |

@@ -2,7 +2,7 @@
 
 > **本ドキュメントの対象読者**  
 > **ゲームプロデューサー、パブリッシング責任者、LiveOps 運営ディレクター、イベント企画、カスタマーサポート（CS）責任者、ゲームデータアナリスト、およびマネジメント層**向けに作成しています。コードやクラウド基盤の専門知識がなくても、日々のゲーム運営における活用方法とビジネス価値を把握できる内容です。  
-> 技術アーキテクチャやデプロイ手順の詳細は [`README.md`](../README.md) または [`docs/platform_guide.md`](platform_guide.md)（中国語総合ガイド）、中国語ビジネス版は [`docs/business_overview_zh.md`](business_overview_zh.md) をご参照ください。
+> 技術アーキテクチャやデプロイ手順の詳細は [`README.md`](../README.md)、Cloud Run 運用手順は [`docs/cloud_run_deployment.md`](cloud_run_deployment.md)、新規タイトル導入手順は [`docs/multi_game_onboarding.md`](multi_game_onboarding.md) をご参照ください。
 
 ---
 

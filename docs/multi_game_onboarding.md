@@ -1,55 +1,55 @@
-# 日本区新游戏零代码侵入接入 Runbook（Multi-Game Onboarding Guide）
+# 東京リージョン 新規ゲーム導入 Runbook（Multi-Game Onboarding Guide）
 
-本文档定义 `liveops-agent` 平台在日本区（`asia-northeast1`）接入新游戏的**两条标准路线**——企业级 **路线 A（独立 GCP 项目 + Terraform 5 步标准接入）**与轻量自助 **路线 B（UI 弹窗式 BYOC / KB-only 零代码接入）**，并附带第二款已上线游戏 **《Aether Chronicle》（`aether_chronicle`）** 的对照记录。
+本ドキュメントでは、`liveops-agent` プラットフォームの東京リージョン（`asia-northeast1`）に新しいゲームタイトルを追加するための **2 つの標準導入ルート**——エンタープライズ向けの **ルート A（独立 GCP プロジェクト＋Terraform 5 ステップ標準導入）** と、セルフサービス向けの **ルート B（UI ポップアップ式 BYOC / KB-only ノーコード導入）**——を定義し、あわせて第 2 の検証用タイトル **『Aether Chronicle』（`aether_chronicle`）** の構成記録をまとめます。
 
-| 对比维度 | 路线 A：独立 GCP 项目 + Terraform（企业级标准） | 路线 B：UI 弹窗式 BYOC / KB-only（自助轻量接入） |
+| 比較項目 | ルート A：独立 GCP プロジェクト＋Terraform（標準構成） | ルート B：UI ポップアップ式 BYOC / KB-only（セルフサービス導入） |
 | :--- | :--- | :--- |
-| **适用人群** | 数据工程 / 平台管理员（需上线完整 ELT + CI/CD + 每日巡检） | 游戏运营 / PM / 分析师（快速接入自有 BigQuery 或纯文档问答） |
-| **是否需要改仓库 / 提 PR** | 需要新增 `infra/terraform/games/<game_id>/`、`games/<game_id>/` 等配置 | **完全零代码、零 PR**，在 UI 左侧栏 `@st.dialog` 弹窗内 3 步完成 |
-| **是否必须拥有 BigQuery** | 是（每游戏独立 GCP 项目，含完整 4 层 dbt 数仓） | 可选：支持 **`BigQuery 接続モード`** 或 **`ナレッジベース専用モード（KB-only）`** |
-| **BQML 预测与训练** | 由 `scripts/train_and_score_bqml.py` 纳入冷启动流水线 | 支持 **`enable_bqml` 可选开关**；缺表时提供后台一键训练 / 纯 SQL 复制双路径 |
-| **数据与账号隔离** | 独立 GCP 项目 + 独立 WIF + GitHub Environment | 存储于 `ai_workspace`，按 Google OIDC `uid_<16hex>` 实施 `owner`/`member` RBAC |
+| **主な利用者** | データエンジニア / プラットフォーム管理者（ELT・CI/CD・日次自動チェックまで一式構築） | ゲーム運営 / PM / アナリスト（既存の自社 BigQuery 接続やドキュメント専用相談を迅速に開始） |
+| **リポジトリ変更・PR の要否** | `infra/terraform/games/<game_id>/`、`games/<game_id>/` 等の設定追加が必要 | **完全ノーコード・PR 不要**。サイドバーの `@st.dialog` ポップアップから 3 ステップで完了 |
+| **BigQuery の要否** | 必須（タイトルごとに独立した GCP プロジェクトと 4 層 dbt DWH を構築） | 任意：**`BigQuery 接続モード`** または **`ナレッジベース専用モード（KB-only）`** を選択可能 |
+| **BQML 予測・学習** | `scripts/train_and_score_bqml.py` を初期構築パイプラインに組み込み | **`enable_bqml` 任意スイッチ**対応。テーブル未作成時はバックグラウンド自動学習／SQL コピーの 2 経路を案内 |
+| **データ・アカウント分離** | 独立 GCP プロジェクト＋独立 WIF＋GitHub Environment | `ai_workspace` に格納し、Google OIDC の `uid_<16hex>` 単位で `owner` / `member` RBAC を適用 |
 
 ---
 
-## 0. 前置检查与命名约定
+## 0. 事前確認と命名規約
 
-接入新游戏前，必须确认以下架构约定与 [`AGENTS.md`](../AGENTS.md) 数据治理红线：
+新規タイトルを追加する前に、以下のアーキテクチャ規約と [`AGENTS.md`](../AGENTS.md) のデータガバナンス原則を確認してください。
 
-1. **命名规范（`game_id` 与 `game_slug`）**：
-   - `game_id` 必须严格符合小写蛇形命名正则 `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`（例如 `chrono_quest`、`aether_chronicle`、`star_odyssey`），同时作为 `games/<game_id>/` 目录名、`games/registry.yaml` 主键、`dim_games` 主键及 GitHub Environment 名称。
-   - `game_slug` 由 CI 自动派生为 `game_id.replace("_", "-")`（例如 `aether-chronicle`），用于拼接 GCS 产物桶名 `gs://<GCP_PROJECT_ID>-<game_slug>-dbt-artifacts/prod/manifest.json` 与 HITL PR 分支名。
-2. **区域约束（`asia-northeast1`）**：
-   - `infra/terraform/modules/game_project/variables.tf` 强制校验 `region == "asia-northeast1"`，所有 GCS 存储桶、BigQuery 数据集与 BigQuery ML 模型均统一部署在东京区域。
-3. **零敏感信息与 PII 红线**：
-   - **严禁**在 `games/registry.yaml`、`games/<game_id>/config.yaml`、`games/<game_id>/knowledge_base/`、`dbt_project/seeds/dim_games_seed.csv` 或任何 Terraform `.tf` / `.tfvars.example` 文件中写入真实 GCP Project ID、WIF Provider、Service Account 邮箱、静态密钥 JSON、API Key 或玩家 PII。
-   - 所有云端敏感配置统一通过 **GitHub Environment Secrets** 与 **GCP Secret Manager** 在运行时注入。
-4. **分支与审阅流程**：
-   - 严禁在 `main` / `master` 分支直接修改，必须从最新 `main` 切出独立功能分支（如 `feat/onboard-<game_id>`）并通过 `scripts/pre_review_check.py` 与评审流程。
+1. **命名規則（`game_id` と `game_slug`）**：
+   - `game_id` は小文字スネークケースの正規表現 `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$` に厳密に従うこと（例：`chrono_quest`、`aether_chronicle`、`star_odyssey`）。この値は `games/<game_id>/` ディレクトリ名、`games/registry.yaml` の主キー、`dim_games` の主キー、および GitHub Environment 名に共通して使用します。
+   - `game_slug` は CI 側で `game_id.replace("_", "-")` として自動生成され（例：`aether-chronicle`）、GCS 成果物バケットパス `gs://<GCP_PROJECT_ID>-<game_slug>-dbt-artifacts/prod/manifest.json` や HITL PR のブランチ名に利用されます。
+2. **リージョン制約（`asia-northeast1`）**：
+   - `infra/terraform/modules/game_project/variables.tf` で `region == "asia-northeast1"` が強制検証されており、すべての GCS バケット・BigQuery データセット・BigQuery ML モデルは東京リージョンに統一されます。
+3. **機密情報・PII 混入の禁止**：
+   - `games/registry.yaml`、`games/<game_id>/config.yaml`、`games/<game_id>/knowledge_base/`、`dbt_project/seeds/dim_games_seed.csv`、および Terraform の `.tf` / `.tfvars.example` には、**実在の GCP Project ID、WIF Provider、サービスアカウントメール、静的 JSON キー、API キー、プレイヤー PII を一切記載しないでください**。
+   - クラウド固有の機密情報はすべて **GitHub Environment Secrets** および **GCP Secret Manager** から実行時に注入します。
+4. **ブランチおよびレビュー手順**：
+   - `main` / `master` への直接変更は禁止です。必ず最新の `main` から機能ブランチ（例：`feat/onboard-<game_id>`）を切り、`scripts/pre_review_check.py` とコードレビューを経てマージしてください。
 
 ---
 
-## 1. 路线 A：新游戏 5 步标准接入清单（独立 GCP 项目 + Terraform）
+## 1. ルート A：新規ゲーム 5 ステップ標準導入チェックリスト（独立 GCP プロジェクト＋Terraform）
 
-以下示例以接入新游戏 `<game_id>`（显示名 `<Display Name>`，如 `star_odyssey` / `"Star Odyssey"`）为例，**第 1～4 步可全部在本地离线演练完成**，第 5 步用于正式开通真实 GCP 云端环境。
+以下は新規タイトル `<game_id>`（表示名 `<Display Name>`、例：`star_odyssey` / `"Star Odyssey"`）を追加する手順です。**Step 1〜4 はすべてローカルでオフライン検証でき**、Step 5 で実際の GCP 環境を有効化します。
 
-### Step 1：Terraform 状态桶冷启动与模块复用
+### Step 1：Terraform State バケットの初期化とモジュール再利用
 
-1. **复制 Terraform 租户根目录**（复用可重用模块 `infra/terraform/modules/game_project`）：
-   - 复制 [`infra/terraform/games/chrono_quest/`](../infra/terraform/games/chrono_quest/)（或 [`infra/terraform/games/aether_chronicle/`](../infra/terraform/games/aether_chronicle/)）为 `infra/terraform/games/<game_id>/`：
-     - `main.tf`：保持 `source = "../../modules/game_project"`，修改 `game_id = "<game_id>"`、`game_display_name = "<Display Name>"`、`region = "asia-northeast1"`。
-     - `versions.tf`：将 `provider "google"` 的 `default_labels.game_id` 更新为 `"<game_id>"`。
-     - `backend.tf`：保持空 `backend "gcs" {}` 块，更新注释中的 `-chdir=infra/terraform/games/<game_id>` 示例。
-     - `terraform.tfvars.example`：保留占位符 `project_id = "<YOUR_GCP_PROJECT_ID>"`，严禁填写真实 Project ID。
-     - `variables.tf` / `outputs.tf`：与模板目录保持一致（自动暴露 3 个 GCS Bucket、4 个 BigQuery 数据集、3 个最小权限 SA 及 GitHub OIDC WIF 资源）。
-2. **离线校验 Terraform 模块结构**：
+1. **Terraform テナント用ルートディレクトリを作成**（共通モジュール `infra/terraform/modules/game_project` を再利用）：
+   - [`infra/terraform/games/chrono_quest/`](../infra/terraform/games/chrono_quest/)（または [`infra/terraform/games/aether_chronicle/`](../infra/terraform/games/aether_chronicle/)）を `infra/terraform/games/<game_id>/` としてコピーし、以下を調整します。
+     - `main.tf`：`source = "../../modules/game_project"` を維持し、`game_id = "<game_id>"`、`game_display_name = "<Display Name>"`、`region = "asia-northeast1"` に更新。
+     - `versions.tf`：`provider "google"` の `default_labels.game_id` を `"<game_id>"` に更新。
+     - `backend.tf`：空の `backend "gcs" {}` ブロックを維持し、コメント内の `-chdir=infra/terraform/games/<game_id>` 例を更新。
+     - `terraform.tfvars.example`：プレースホルダ `project_id = "<YOUR_GCP_PROJECT_ID>"` のまま保持（実 Project ID 記載禁止）。
+     - `variables.tf` / `outputs.tf`：テンプレートと同一構造を維持（3 GCS バケット、4 BigQuery データセット、3 最小権限 SA、GitHub OIDC WIF を自動公開）。
+2. **Terraform モジュール構造のオフライン検証**：
    ```bash
    terraform fmt -check -diff -recursive infra/terraform
    terraform -chdir=infra/terraform/games/<game_id> init -backend=false
    terraform -chdir=infra/terraform/games/<game_id> validate
    ```
-3. **（准备部署真实 GCP 项目时）冷启动远端 TFState GCS 桶**：
-   [`infra/scripts/bootstrap_state_bucket.ps1`](../infra/scripts/bootstrap_state_bucket.ps1) 与 [`infra/scripts/bootstrap_state_bucket.sh`](../infra/scripts/bootstrap_state_bucket.sh) 均已原生支持 `GAME_ID`（`-GameId` / `--game-id`），会自动在 `asia-northeast1` 创建启用版本控制、7 天软删除与统一桶级访问的 `<project_id>-tfstate` 桶：
+3. **（実 GCP プロジェクト構築時）リモート TFState 用 GCS バケットの作成**：
+   [`infra/scripts/bootstrap_state_bucket.ps1`](../infra/scripts/bootstrap_state_bucket.ps1) および [`infra/scripts/bootstrap_state_bucket.sh`](../infra/scripts/bootstrap_state_bucket.sh) は `GAME_ID`（`-GameId` / `--game-id`）に対応しており、`asia-northeast1` にバージョニング・7 日ソフト削除・均一バケットレベルアクセス有効の `<project_id>-tfstate` バケットを冪等作成します。
    - **Bash (Linux/macOS)**:
      ```bash
      ./infra/scripts/bootstrap_state_bucket.sh \
@@ -63,11 +63,11 @@
        -GameId "<game_id>"
      ```
 
-### Step 2：`games/registry.yaml`（先以 `enabled: false` 演练）与 `dim_games_seed.csv` 1:1 同步
+### Step 2：`games/registry.yaml`（まず `enabled: false` で検証）と `dim_games_seed.csv` の 1:1 同期
 
-为防止尚未创建真实 GCP 项目与 GitHub Environment Secrets 时误触发 [`ci_dbt_slim.yml`](../.github/workflows/ci_dbt_slim.yml)、[`ci_dbt_cleanup.yml`](../.github/workflows/ci_dbt_cleanup.yml) 和 [`daily_liveops_report.yml`](../.github/workflows/daily_liveops_report.yml) 矩阵报错，**新游戏离线接入阶段必须先设置 `enabled: false`**。
+実 GCP プロジェクトおよび GitHub Environment Secrets の準備前に [`ci_dbt_slim.yml`](../.github/workflows/ci_dbt_slim.yml)、[`ci_dbt_cleanup.yml`](../.github/workflows/ci_dbt_cleanup.yml)、[`daily_liveops_report.yml`](../.github/workflows/daily_liveops_report.yml) のマトリクス実行がエラーにならないよう、**オフライン導入段階では必ず `enabled: false` で登録します**。
 
-1. 在 [`games/registry.yaml`](../games/registry.yaml) 的 `games:` 列表追加条目：
+1. [`games/registry.yaml`](../games/registry.yaml) の `games:` リストにエントリを追加します。
    ```yaml
      - game_id: <game_id>
        display_name: "<Display Name>"
@@ -75,14 +75,14 @@
        enabled: false
        github_environment: <game_id>
    ```
-2. 在 [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) 同步追加 1 行（与 `games/registry.yaml` 保持严格 1:1 字段对齐，`enabled` 使用小写 `false` / `true`）：
+2. [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) に 1 行追加します（`games/registry.yaml` と 1:1 で厳密に一致させ、`enabled` は小文字の `false` / `true` を使用）。
    ```csv
    <game_id>,<Display Name>,asia-northeast1,false,<game_id>,JPY,Asia/Tokyo
    ```
 
-### Step 3：建立 `games/<game_id>/config.yaml` 与隔离知识库 `knowledge_base/`
+### Step 3：`games/<game_id>/config.yaml` とテナント専用 `knowledge_base/` の作成
 
-1. 创建非敏感业务配置文件 `games/<game_id>/config.yaml`（参考 [`games/aether_chronicle/config.yaml`](../games/aether_chronicle/config.yaml)）：
+1. 非機密ビジネス設定ファイル `games/<game_id>/config.yaml` を作成します（[`games/aether_chronicle/config.yaml`](../games/aether_chronicle/config.yaml) を参考）。
    ```yaml
    # Non-sensitive business configuration for <Display Name> (<game_id>).
    # Strictly exclude cloud platform identifiers, tokens, or player PII.
@@ -108,31 +108,31 @@
 
    knowledge_base_dir: knowledge_base
    ```
-2. 创建租户专属隔离知识库目录 `games/<game_id>/knowledge_base/`：
-   - `games/<game_id>/knowledge_base/game_ops_benchmarks.md`：定义该游戏的日本市场 KPI 健康基线、告警阈值、游戏内货币与重点关卡说明。
-   - `games/<game_id>/knowledge_base/internal_docs/cs_vip_retention_sop.md`：定义该游戏 VIP 分级、响应 SLA 与无偿道具补偿上限（严格基于 `user_id`，不含 PII）。
-   - `games/<game_id>/knowledge_base/internal_docs/auto_insights_log.md`：用于 [`daily_liveops_report.yml`](../.github/workflows/daily_liveops_report.yml) 自动发起 HITL PR 追加的只读/只追加知识库日志。
+2. テナント専用のナレッジベースディレクトリ `games/<game_id>/knowledge_base/` を作成します。
+   - `games/<game_id>/knowledge_base/game_ops_benchmarks.md`：対象タイトルの日本市場向け KPI 健全性ベンチマーク、アラート閾値、ゲーム内通貨、重点ステージの説明。
+   - `games/<game_id>/knowledge_base/internal_docs/cs_vip_retention_sop.md`：VIP ランク定義、対応 SLA、無償アイテム補償上限（匿名 `user_id` ベースのみ、PII 禁止）。
+   - `games/<game_id>/knowledge_base/internal_docs/auto_insights_log.md`：[`daily_liveops_report.yml`](../.github/workflows/daily_liveops_report.yml) が HITL PR 経由で追記提案を行うための追記専用ログ。
 
-### Step 4：离线全量门禁验证命令
+### Step 4：オフライン全量品質ゲート検証コマンド
 
-完成上述配置后，在提交 PR 前依次执行以下离线验证命令，确保零代码侵入接入通过全部治理门禁、隔离测试与静态检查：
+設定完了後、PR 作成前に以下のオフライン検証コマンドをすべて実行し、アプリコード無変更のまま全ガバナンスゲート・クロステナント隔離テスト・静的検査を通過することを確認します。
 
 - **Bash (Linux/macOS)**:
   ```bash
-  # 1. 硬编码 Project ID 扫描 + Ruff + 全量 Pytest 前置门禁（必须 exit_code == 0）
+  # 1. ハードコード Project ID 走査 + Ruff + 全量 Pytest 提出前ゲート（exit_code == 0 必須）
   uv run python scripts/pre_review_check.py
 
-  # 2. Terraform 格式与多游戏根目录静态校验
+  # 2. Terraform フォーマット＆テナント別ルート静的検証
   terraform fmt -check -diff -recursive infra/terraform
   terraform -chdir=infra/terraform/games/<game_id> init -backend=false
   terraform -chdir=infra/terraform/games/<game_id> validate
 
-  # 3. dbt 无凭据解析验证（验证 --vars game_id 传播与模型图无报错）
+  # 3. クレデンシャル不要の dbt parse 検証（--vars game_id 伝播と DAG 整合性確認）
   GCP_PROJECT_ID="ci-dummy-project" DBT_PR_NUMBER="0" \
     uv run dbt parse --profiles-dir dbt_project/profiles --project-dir dbt_project \
     --target ci --vars '{"game_id": "<game_id>"}'
 
-  # 4. 跨租户隔离套件 + AI Eval 离线门禁 + 全量 pre-commit 钩子
+  # 4. クロステナント隔離テスト + オフライン AI Eval ゲート + pre-commit 全フック
   uv run pytest -v tests/test_multi_tenant_isolation.py
   GCP_PROJECT_ID="ci-dummy-project" uv run python evals/run_eval.py --mode offline --output-dir reports
   uv run ruff format --check .
@@ -156,17 +156,17 @@
   uv run pre-commit run --all-files
   ```
 
-### Step 5：真实云端激活步骤（准备上线该游戏时执行）
+### Step 5：実 GCP クラウド環境の有効化（稼働開始時）
 
-当该游戏独立的 GCP 项目（位于 `asia-northeast1`）已申请就绪并准备投入线上运行时，按以下顺序激活：
+対象タイトル専用の GCP プロジェクト（`asia-northeast1`）が準備できたら、次の手順でクラウド環境を有効化します。
 
-1. **应用 Terraform 创建 GCP 基础设施**：
+1. **Terraform を適用して GCP 基盤を作成**：
    ```bash
    export GCP_PROJECT_ID="<YOUR_NEW_GAME_GCP_PROJECT_ID>"
    ./infra/scripts/bootstrap_state_bucket.sh --project-id "$GCP_PROJECT_ID" --game-id "<game_id>"
 
    cp infra/terraform/games/<game_id>/terraform.tfvars.example infra/terraform/games/<game_id>/terraform.tfvars
-   # 编辑 terraform.tfvars（已 gitignored），填入真实 project_id 与 github_repository
+   # terraform.tfvars（gitignored）に実 project_id と github_repository を記入
    terraform -chdir=infra/terraform/games/<game_id> init \
      -backend-config="bucket=${GCP_PROJECT_ID}-tfstate" \
      -backend-config="prefix=terraform/state"
@@ -174,108 +174,108 @@
    terraform -chdir=infra/terraform/games/<game_id> apply
    terraform -chdir=infra/terraform/games/<game_id> output
    ```
-2. **配置 GitHub Environment Secrets（`Settings → Environments → <game_id>`）**：
-   根据上一步 `terraform output` 结果，在 GitHub 仓库创建同名 Environment `<game_id>` 并配置以下 5 个核心 GCP/WIF Secrets（外加巡检 LLM 密钥）：
-   - `GCP_PROJECT_ID`（新游戏独立 GCP Project ID）
-   - `GCP_WIF_PROVIDER`（对应 `wif_provider_name`）
-   - `GCP_WRITER_SERVICE_ACCOUNT`（对应 `dbt_runner_service_account_email`）
-   - `GCP_READER_SERVICE_ACCOUNT`（对应 `ai_agent_reader_service_account_email`）
-   - `GCP_CI_SERVICE_ACCOUNT`（对应 `dbt_ci_service_account_email`）
-   - `GEMINI_API_KEY` / `DEEPSEEK_API_KEY`（供 `daily_liveops_report.yml` 使用；可选 `LLM_PROVIDER`）
-3. **切换注册表启用状态并同步至主干**：
-   - 在 [`games/registry.yaml`](../games/registry.yaml) 中将 `<game_id>` 的 `enabled: false` 改为 `enabled: true`；
-   - 在 [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) 中同步将该行 `enabled` 改为 `true`；
-   - 走分支合入 `main` 后，`ci_dbt_slim.yml`、`ci_dbt_cleanup.yml` 与 `daily_liveops_report.yml` 的 `discover-games` 矩阵会自动纳入该游戏。
-4. **执行首次冷启动构建与 Slim CI 基线上传**：
+2. **GitHub Environment Secrets の登録（`Settings → Environments → <game_id>`）**：
+   直前の `terraform output` の値をもとに、同名 Environment `<game_id>` を作成して以下の 5 つの GCP/WIF シークレットと日次チェック用 LLM キーを設定します。
+   - `GCP_PROJECT_ID`（新規タイトル専用の GCP Project ID）
+   - `GCP_WIF_PROVIDER`（`wif_provider_name`）
+   - `GCP_WRITER_SERVICE_ACCOUNT`（`dbt_runner_service_account_email`）
+   - `GCP_READER_SERVICE_ACCOUNT`（`ai_agent_reader_service_account_email`）
+   - `GCP_CI_SERVICE_ACCOUNT`（`dbt_ci_service_account_email`）
+   - `GEMINI_API_KEY` / `DEEPSEEK_API_KEY`（`daily_liveops_report.yml` 用。任意で `LLM_PROVIDER`）
+3. **登録台帳を有効化して `main` へマージ**：
+   - [`games/registry.yaml`](../games/registry.yaml) の `<game_id>` を `enabled: false` → `enabled: true` へ変更。
+   - [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) の該当行も `true` へ同期。
+   - PR 経由で `main` にマージすると、`ci_dbt_slim.yml`、`ci_dbt_cleanup.yml`、`daily_liveops_report.yml` の `discover-games` マトリクスに自動で組み込まれます。
+4. **初期データ構築および Slim CI ベースラインのアップロード**：
    ```bash
    export GCP_PROJECT_ID="<YOUR_NEW_GAME_GCP_PROJECT_ID>"
    export GAME_ID="<game_id>"
-   export GAME_SLUG="<game-id-with-hyphens>"  # 即 game_id.replace("_", "-")
+   export GAME_SLUG="<game-id-with-hyphens>"  # game_id.replace("_", "-")
 
-   # 1. 加载初始种子与外部日本 App Store 榜单
+   # 1. 初期シードおよび日本 App Store ランキングの取り込み
    uv run dbt seed --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod
    uv run python scripts/ingest_jp_appstore_ranking.py
 
-   # 2. 首次生产建模（带入 --vars game_id，先排除尚未生成的 BQML 表）
+   # 2. 初回 dbt build（--vars game_id を指定し、未作成の BQML ソースは除外）
    uv run dbt build --profiles-dir dbt_project/profiles --project-dir dbt_project \
      --target prod --exclude resource_type:seed source:analytics_marts_ml+ \
      --vars "{\"game_id\": \"${GAME_ID}\"}"
 
-   # 3. 训练与评分 BigQuery ML 模型，并校验 ML 测试
+   # 3. BigQuery ML モデルの学習・推論と ML テスト検証
    uv run python scripts/train_and_score_bqml.py --project-id "$GCP_PROJECT_ID"
    uv run dbt test --profiles-dir dbt_project/profiles --project-dir dbt_project \
      --target prod --select source:analytics_marts_ml+ --vars "{\"game_id\": \"${GAME_ID}\"}"
 
-   # 4. 编译并上传首个 prod/manifest.json 至 dbt_artifacts 桶，激活后续 PR Slim CI (--defer)
+   # 4. 初回 prod/manifest.json を dbt_artifacts バケットへアップロードし、PR Slim CI (--defer) を有効化
    uv run dbt compile --profiles-dir dbt_project/profiles --project-dir dbt_project \
      --target prod --vars "{\"game_id\": \"${GAME_ID}\"}"
    gcloud storage cp dbt_project/target/manifest.json \
      "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
    ```
-5. **按需启动租户专属 AI Agent / MCP Server**：
-   - 本地或容器化运行时只需指定 `GAME_ID=<game_id>` 与 `GCP_PROJECT_ID=<YOUR_NEW_GAME_GCP_PROJECT_ID>`（可选 `TOOL_BACKEND=mcp` 启动 [`mcp_server`](../mcp_server/)），无需改动任何业务代码。
+5. **テナント専用 AI Agent / MCP Server の起動（任意）**：
+   - ローカルまたはコンテナ実行時に `GAME_ID=<game_id>` と `GCP_PROJECT_ID=<YOUR_NEW_GAME_GCP_PROJECT_ID>`（任意で `TOOL_BACKEND=mcp` と [`mcp_server`](../mcp_server/)）を指定するだけで、ビジネスコードの変更なしに動作します。
 
 ---
 
-## 1.5 路线 B：UI 弹窗式自助 BYOC / KB-only 零代码接入（含可选 BQML 预测开关）
+## 1.5 ルート B：UI ポップアップ式セルフサービス BYOC / KB-only ノーコード導入（オプション BQML 対応）
 
-当业务团队希望**不改动 Git 仓库、不跑 Terraform**、直接在浏览器端接入新游戏时，可通过 [`ai_demo/onboarding_view.py`](../ai_demo/onboarding_view.py) 提供的 **原生 `@st.dialog` 3 步连接向导弹窗** 自助完成接入（入口位于左侧栏游戏切换区；首次无租户登录时页面会直接引导「最初のゲームを接続」）：
+運営チームが **Git リポジトリ編集や Terraform 実行なしに** ブラウザから直接タイトルを追加したい場合は、[`ai_demo/onboarding_view.py`](../ai_demo/onboarding_view.py) の **ネイティブ `@st.dialog` 3 ステップ接続ウィザード** を利用します（サイドバーのゲーム切替エリアから起動可能。閲覧可能なゲームが 0 件の初回ログイン時は「最初のゲームを接続」画面が表示されます）。
 
-1. **Step 1：基础信息**
-   - 填写游戏显示名、`game_id`（小写蛇形命名）与运营阈值（带 `live="300ms"` 内联实时校验与红色必填提示）。
-2. **Step 2：选择数据连接模式（二选一）**
+1. **Step 1：基本情報**
+   - ゲーム表示名、`game_id`（小文字スネークケース）、およびアラート閾値を入力します（`live="300ms"` のリアルタイム入力チェックと赤い必須マーク付き）。
+2. **Step 2：データ接続モードの選択（二者択一）**
    - **`BigQuery 接続モード（GCP Project ID 必須）`**：
-     - 填入目标游戏的 `<YOUR_GCP_PROJECT_ID>`（开启 Google OIDC 时，非管理员**必须显式填写且严禁回退宿主 `GCP_PROJECT_ID`**）；
-     - 向导会展示精确的只读授权提示命令（给运行 SA 授予 `roles/bigquery.dataViewer` 与 `roles/bigquery.jobUser`），并可一键测试 `analytics_marts` 核心表连通性；
-     - **可选 BQML 预测开关（`enable_bqml`，默认开启）**：
-       - **关闭**时，Dashboard 与 Copilot 完全跳过 `mart_ml_player_churn_scores` / `mart_ml_kpi_forecast` 查询与预测卡片，直接降低 BigQuery 扫描费用；
-       - **开启**但目标项目尚缺 ML 表时，Dashboard 会弹出纯日语黄色警告（含 BQML 计费透明说明）并提供双路径自助启用（[`ai_demo/bqml_self_service.py`](../ai_demo/bqml_self_service.py)）：
-         - **路径 A（一键后台训练）**：勾选费用与写入确认后，复用后台线程池执行 `scripts/train_and_score_bqml.py`；若返回 `403 Permission Denied`，页面会自动给出精确单行 `roles/bigquery.dataEditor` 数据集授权命令；
-         - **路径 B（纯只读合规用户）**：折叠区提供已自动替换 `project_id` 的纯 BigQuery ML SQL 一键复制按钮与 BigQuery Console 直达链接。
+     - 対象タイトルの `<YOUR_GCP_PROJECT_ID>` を入力します（Google OIDC 有効時、一般ユーザーは**入力必須でありホスト既定 `GCP_PROJECT_ID` へのフォールバックを禁止**）。
+     - ウィザード上に正確な読み取り専用権限付与コマンド（実行 SA への `roles/bigquery.dataViewer`・`roles/bigquery.jobUser`）が表示され、`analytics_marts` 主要テーブルへの接続テストをワンクリックで行えます。
+     - **オプション BQML 予測スイッチ（`enable_bqml`、デフォルト ON）**：
+       - **OFF** にすると、ダッシュボードと AI コパイロットの双方で `mart_ml_player_churn_scores` / `mart_ml_kpi_forecast` のクエリと予測カードを完全にスキップし、BigQuery スキャン課金を削減できます。
+       - **ON** の状態で対象プロジェクトに ML テーブルがまだない場合、ダッシュボードに BQML 課金の注意書きを含む日本語の黄色警告が表示され、2 通りのセルフサービス有効化ルート（[`ai_demo/bqml_self_service.py`](../ai_demo/bqml_self_service.py)）を選択できます。
+         - **ルート A（バックグラウンド自動学習）**：課金・書き込み確認にチェックを入れると、バックグラウンドスレッドプール上で `scripts/train_and_score_bqml.py` を実行します。`403 Permission Denied` が返った場合は、データセット単位の `roles/bigquery.dataEditor` 付与コマンドを 1 行で自動提示します。
+         - **ルート B（読み取り専用コンプライアンス利用者向け）**：折りたたみセクション内に `project_id` 置換済みの BigQuery ML SQL のワンクリックコピー機能と BigQuery Console 直リンクを提供します。
    - **`ナレッジベース専用モード（BigQuery クエリなし）`（KB-only）**：
-     - 无需任何 GCP / BigQuery 权限或表结构，Dashboard 与 Copilot 全链路执行 **0 次 BigQuery 查询**，仅基于租户专属文档回答问题。
-3. **Step 3：上传租户知识库与权限共享**
-   - 支持直接上传该游戏的 `.md` / `.txt` 文档（如 KPI 基线、活动复盘、CS SOP），落盘于隔离命名空间；
-   - 创建人自动成为租户 `owner`（写入不可逆哈希 `uid_<sha256[:16]>`，绝不落盘明文邮箱），可按需将协作同事加入只读共享成员（`member_ids`）。
+     - GCP / BigQuery 権限やテーブル構成は一切不要です。ダッシュボードと AI コパイロットの全経路で **BigQuery クエリ 0 回**のまま、アップロードした社内資料のみに基づく Q&A を利用できます。
+3. **Step 3：ナレッジベース登録と共有権限設定**
+   - 対象タイトルの `.md` / `.txt` 資料（KPI ベンチマーク、イベント振り返り、CS SOP 等）をアップロードして分離された名前空間へ保存できます。
+   - 作成者が自動的に `owner` となり（不可逆ハッシュ `uid_<sha256[:16]>` で保存、平文メールアドレスは永続化しません）、必要に応じてチームメンバーを閲覧専用共有メンバー（`member_ids`）として追加できます。
 
-> **安全边界提示**：路线 B 生成的动态租户配置兼容旧版 `config.json`（缺失 `enable_bqml` 时默认 `true`），并且非管理员无法查看或修改他人创建的租户、内置静态租户（当 `STATIC_TENANT_ACCESS_MODE=admin_only` 时）或历史无 `owner_id` 租户。
+> **セキュリティ境界の補足**：ルート B で作成される動的テナント設定は旧形式の `config.json` とも後方互換（`enable_bqml` 未記載時は `true` 扱い）を保ちます。また、一般ユーザーは他者が作成したテナント、組込静的テナント（`STATIC_TENANT_ACCESS_MODE=admin_only` で未許可の場合）、および `owner_id` 未設定のレガシーテナントを閲覧・編集できません。
 
 ---
 
-## 2. 第二款游戏 `aether_chronicle` 状态对照与云端激活记录
+## 2. 第 2 検証用タイトル `aether_chronicle` の構成・有効化記録
 
-平台内置的第二款日本区跨平台动作 RPG **《Aether Chronicle》（`aether_chronicle`）** 已完成独立 GCP 项目基础设施、数仓冷启动、BigQuery ML 模型、Slim CI `manifest.json` 基线及 GitHub Environment `aether_chronicle` Secrets 就绪，并已正式开启双游戏矩阵调度（`enabled: true`），当前状态对照如下：
+プラットフォームに組み込んだ第 2 の検証用マルチテナント（合成データ）**『Aether Chronicle』（`aether_chronicle`）** では、独立 GCP プロジェクト基盤、DWH 初期構築、BigQuery ML モデル、Slim CI 用 `manifest.json` ベースライン、および GitHub Environment `aether_chronicle` Secrets のすべてを構築済みであり、2 タイトル並列の CI/CD・日次自動チェックマトリクス（`enabled: true`）が稼働しています。
 
-| 阶段 / 维度 | `aether_chronicle` 当前状态 | 具体落盘产物与差异说明 |
+| 項目 / 観点 | `aether_chronicle` の状態 | 成果物および設計上の差分 |
 | :--- | :--- | :--- |
-| **租户注册与数仓维表** | `[已验证]` 已激活（`enabled: true`） | [`games/registry.yaml`](../games/registry.yaml) 与 [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) 已 1:1 登记并启用 `aether_chronicle`（`asia-northeast1`, `JPY`, `Asia/Tokyo`），已纳入双游戏 CI/CD 与日次巡检调度矩阵 |
-| **独立配置与知识库** | `[已验证]` 完全隔离 | [`games/aether_chronicle/config.yaml`](../games/aether_chronicle/config.yaml) 定义 `focus_stages: [RAID_03, RAID_05, ABYSS_07]`、`dau_drop_pct: 12.0`、`revenue_drop_pct: 18.0`；[`games/aether_chronicle/knowledge_base/`](../games/aether_chronicle/knowledge_base/) 包含 `AETHER_VIP_TIER_S` / `星晶石` 专属文档 |
-| **Terraform 模块根目录** | `[已验证]` 离线校验 + 真实云端就绪 | [`infra/terraform/games/aether_chronicle/`](../infra/terraform/games/aether_chronicle/) 复用 `modules/game_project`；`bootstrap_state_bucket.{ps1,sh}` 已支持 `-GameId` / `--game-id`；独立 GCP 项目（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）基础设施与 WIF 已部署就绪 |
-| **dbt 变量与 CI 透传** | `[已验证]` `dbt parse` + Slim CI 基线就绪 | `dbt parse --target ci --vars '{"game_id": "aether_chronicle"}'` 通过；生产数仓冷启动、BQML 模型与 `gs://<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>-aether-chronicle-dbt-artifacts/prod/manifest.json` 已就绪；`ci_dbt_slim.yml`、`ci_dbt_cleanup.yml` 与 `daily_liveops_report.yml` 自动通过 `discover-games` 矩阵并行调度 `chrono_quest` 与 `aether_chronicle` |
-| **跨租户与 MCP 隔离测试** | `[已验证]` 100% 离线通过 | [`tests/test_multi_tenant_isolation.py`](../tests/test_multi_tenant_isolation.py) 验证了 `LiveOpsToolkit` + `mcp_server` + `McpToolAdapter` 知识库零泄漏、13.5% DAU 下跌触发 `chrono_quest=OK` vs `aether_chronicle=WARNING`、以及安全护栏/100MB 预算/PII 脱敏一致性 |
-| **真实 GCP 云端环境** | `[已验证]` 真实云端环境已激活（`enabled: true`） | 独立 GCP 项目（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）、数仓冷启动、BQML 模型、`prod/manifest.json` 与 GitHub Environment `aether_chronicle` Secrets（`GCP_PROJECT_ID`、`GCP_WIF_PROVIDER`、最小权限 Service Account 及 LLM Secrets 均托管于 GitHub Environment）已全部就绪并激活双游戏矩阵调度 |
+| **テナント登録・DWH 参照マスタ** | 検証済み（`enabled: true`） | [`games/registry.yaml`](../games/registry.yaml) と [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) に 1:1 登録済み（`asia-northeast1`, `JPY`, `Asia/Tokyo`）。2 タイトル並列 CI/CD および日次自動チェック対象 |
+| **独立設定・ナレッジベース** | 検証済み（完全分離） | [`games/aether_chronicle/config.yaml`](../games/aether_chronicle/config.yaml) に `focus_stages: [RAID_03, RAID_05, ABYSS_07]`、`dau_drop_pct: 12.0`、`revenue_drop_pct: 18.0` を定義。[`games/aether_chronicle/knowledge_base/`](../games/aether_chronicle/knowledge_base/) に `AETHER_VIP_TIER_S` / `星晶石` 固有ドキュメントを配置 |
+| **Terraform ルートモジュール** | 検証済み（オフライン＋実クラウド） | [`infra/terraform/games/aether_chronicle/`](../infra/terraform/games/aether_chronicle/) が `modules/game_project` を再利用。`bootstrap_state_bucket.{ps1,sh}` の `-GameId` / `--game-id` 対応を含め、独立 GCP プロジェクト（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）基盤と WIF を構築済み |
+| **dbt 変数伝播・Slim CI ベースライン** | 検証済み（`dbt parse`＋Slim CI） | `dbt parse --target ci --vars '{"game_id": "aether_chronicle"}'` 合格。DWH 初期構築、BQML モデル、`gs://<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>-aether-chronicle-dbt-artifacts/prod/manifest.json` が完了し、`ci_dbt_slim.yml`・`ci_dbt_cleanup.yml`・`daily_liveops_report.yml` で `chrono_quest` と並列実行 |
+| **クロステナント＆MCP 隔離テスト** | 検証済み（オフライン 100% 合格） | [`tests/test_multi_tenant_isolation.py`](../tests/test_multi_tenant_isolation.py) により、`LiveOpsToolkit` + `mcp_server` + `McpToolAdapter` 間のナレッジベース非漏洩、DAU -13.5% 時の判定差（`chrono_quest=OK` vs `aether_chronicle=WARNING`）、100 MB 予算・PII マスキングの一貫性を検証済み |
+| **実 GCP クラウド環境** | 検証済み（`enabled: true`） | 独立 GCP プロジェクト（`<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>`）、DWH・BQML、`prod/manifest.json`、および GitHub Environment `aether_chronicle` Secrets（`GCP_PROJECT_ID`・`GCP_WIF_PROVIDER`・最小権限 SA・LLM キー）を構築・有効化済み |
 
-### 激活与重跑 `aether_chronicle` 真实云端环境的 4 步参考命令
+### `aether_chronicle` クラウド環境を再構築・再現するための 4 ステップ参考コマンド
 
-上述真实云端环境已完成激活；如需在新环境重建或审计复现，可依次执行（所有云端标识符均使用占位符或环境变量注入）：
+新環境での再構築や監査再現が必要な場合は、以下を順に実行します（すべての環境固有識別子はプレースホルダまたは環境変数で注入します）。
 
-1. **冷启动 TFState 并应用 Terraform**：
+1. **TFState 初期化と Terraform 適用**：
    ```bash
    export GCP_PROJECT_ID="<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"
    ./infra/scripts/bootstrap_state_bucket.sh --project-id "$GCP_PROJECT_ID" --game-id "aether_chronicle"
 
    cp infra/terraform/games/aether_chronicle/terraform.tfvars.example infra/terraform/games/aether_chronicle/terraform.tfvars
-   # 在 terraform.tfvars 中写入真实 project_id 与 github_repository
+   # terraform.tfvars に実 project_id と github_repository を記入
    terraform -chdir=infra/terraform/games/aether_chronicle init \
      -backend-config="bucket=${GCP_PROJECT_ID}-tfstate" \
      -backend-config="prefix=terraform/state"
    terraform -chdir=infra/terraform/games/aether_chronicle apply
    ```
-2. **创建 GitHub Environment `aether_chronicle` 并写入 Secrets**：
-   从 `terraform -chdir=infra/terraform/games/aether_chronicle output` 读取输出，在 GitHub `Settings → Environments → aether_chronicle` 配置 `GCP_PROJECT_ID`、`GCP_WIF_PROVIDER`、`GCP_WRITER_SERVICE_ACCOUNT`、`GCP_READER_SERVICE_ACCOUNT`、`GCP_CI_SERVICE_ACCOUNT` 以及 `GEMINI_API_KEY` / `DEEPSEEK_API_KEY`。
-3. **开启矩阵调度**：
-   通过 PR 将 [`games/registry.yaml`](../games/registry.yaml) 与 [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) 中 `aether_chronicle` 的 `enabled` 改为 `true`。
-4. **执行首次 `prod` 冷启动与 `manifest.json` 上传**：
+2. **GitHub Environment `aether_chronicle` の作成と Secrets 登録**：
+   `terraform -chdir=infra/terraform/games/aether_chronicle output` の出力結果を用いて、`Settings → Environments → aether_chronicle` に `GCP_PROJECT_ID`、`GCP_WIF_PROVIDER`、`GCP_WRITER_SERVICE_ACCOUNT`、`GCP_READER_SERVICE_ACCOUNT`、`GCP_CI_SERVICE_ACCOUNT` および `GEMINI_API_KEY` / `DEEPSEEK_API_KEY` を登録します。
+3. **マトリクス実行の有効化**：
+   PR 経由で [`games/registry.yaml`](../games/registry.yaml) と [`dbt_project/seeds/dim_games_seed.csv`](../dbt_project/seeds/dim_games_seed.csv) の `aether_chronicle` を `enabled: true` に設定します。
+4. **初回 `prod` ビルドと `manifest.json` のアップロード**：
    ```bash
    export GCP_PROJECT_ID="<YOUR_AETHER_CHRONICLE_GCP_PROJECT_ID>"
    uv run dbt seed --profiles-dir dbt_project/profiles --project-dir dbt_project --target prod
