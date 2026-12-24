@@ -20,6 +20,8 @@ SINGLE_JOB_CRITICAL_BYTES = 1024 * 1024 * 1024  # 1 GB
 DAILY_TOTAL_COST_SPIKE_BYTES = 1024 * 1024 * 1024  # 1 GB
 HOURLY_BURST_THRESHOLD = 50
 DAU_DROP_WARNING_RATIO = 0.80
+MAX_KPI_AGE_DAYS = 1  # yesterday (JST) is the newest complete day a morning run can expect
+JST = datetime.timezone(datetime.timedelta(hours=9))
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PAN_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_.+])\d(?:[ -]?\d){12,18}(?![A-Za-z0-9_.])")
@@ -327,6 +329,14 @@ def _resolve_dau_drop_threshold(
     return DAU_DROP_WARNING_RATIO
 
 
+def _data_age_days(latest_date_jst: str | None, today_jst: datetime.date) -> int | None:
+    """Return how many days old the latest KPI date is, or None when it cannot be determined."""
+    try:
+        return (today_jst - datetime.date.fromisoformat(str(latest_date_jst)[:10])).days
+    except ValueError:
+        return None
+
+
 def check_data_freshness(
     client: bigquery.Client,
     project_id: str,
@@ -334,8 +344,9 @@ def check_data_freshness(
     dau_drop_pct: float | None = None,
     dau_drop_warning_ratio: float | None = None,
     game_id: str | None = None,
+    today_jst: datetime.date | None = None,
 ) -> dict[str, Any]:
-    """Verify fct_daily_kpi_summary row count, latest JST date, and sudden DAU drops."""
+    """Verify fct_daily_kpi_summary row count, data age in days, and sudden DAU drops."""
     max_drop_ratio = _resolve_dau_drop_threshold(
         dau_drop_pct=dau_drop_pct,
         dau_drop_warning_ratio=dau_drop_warning_ratio,
@@ -411,36 +422,41 @@ def check_data_freshness(
             ),
         }
 
+    warnings: list[str] = []
+    data_age_days = _data_age_days(latest_date_jst, today_jst or datetime.datetime.now(JST).date())
+    if data_age_days is None:
+        warnings.append(f"Latest KPI date is missing or unreadable ({latest_date_jst!r}).")
+    elif data_age_days > MAX_KPI_AGE_DAYS:
+        warnings.append(
+            f"KPI data is stale: latest JST date {latest_date_jst} is {data_age_days} days old "
+            f"(max: {MAX_KPI_AGE_DAYS}). Do not present these figures as current."
+        )
+
     observed_drop_pct: float | None = None
     if prev_7d_avg_dau and prev_7d_avg_dau > 0 and latest_dau is not None:
         drop_ratio = (prev_7d_avg_dau - latest_dau) / prev_7d_avg_dau
         observed_drop_pct = round(drop_ratio * 100, 2)
         if drop_ratio > max_drop_ratio:
             threshold_pct = round(max_drop_ratio * 100, 1)
-            return {
-                "status": "WARNING",
-                "total_rows": total_rows,
-                "latest_date_jst": latest_date_jst,
-                "latest_dau": latest_dau,
-                "prev_7d_avg_dau": round(prev_7d_avg_dau, 2),
-                "dau_drop_pct": observed_drop_pct,
-                "summary": (
-                    f"WARNING: Latest DAU ({latest_dau}) on {latest_date_jst} dropped by "
-                    f"{observed_drop_pct:.1f}% vs prior 7-day average ({prev_7d_avg_dau:.1f}) "
-                    f"(threshold: {threshold_pct:.1f}%). "
-                    "Upstream telemetry may be delayed or incomplete."
-                ),
-            }
+            warnings.append(
+                f"Latest DAU ({latest_dau}) on {latest_date_jst} dropped by "
+                f"{observed_drop_pct:.1f}% vs prior 7-day average ({prev_7d_avg_dau:.1f}) "
+                f"(threshold: {threshold_pct:.1f}%). "
+                "Upstream telemetry may be delayed or incomplete."
+            )
 
     return {
-        "status": "OK",
+        "status": "WARNING" if warnings else "OK",
         "total_rows": total_rows,
         "latest_date_jst": latest_date_jst,
+        "data_age_days": data_age_days,
         "latest_dau": latest_dau,
         "prev_7d_avg_dau": round(prev_7d_avg_dau, 2) if prev_7d_avg_dau is not None else None,
         "dau_drop_pct": observed_drop_pct,
         "summary": (
-            f"OK: {total_rows} rows available; latest JST date {latest_date_jst} "
+            "WARNING: " + " ".join(warnings)
+            if warnings
+            else f"OK: {total_rows} rows available; latest JST date {latest_date_jst} "
             f"(DAU={latest_dau})."
         ),
     }

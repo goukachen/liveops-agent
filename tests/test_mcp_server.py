@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import sys
 from pathlib import Path
@@ -60,6 +61,12 @@ FORBIDDEN_TENANT_CONFIG_KEYS = (
     "password",
     "access_token",
 )
+
+
+def _yesterday_jst() -> str:
+    """Return yesterday's JST date so fixtures represent up-to-date KPI data."""
+    now_jst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+    return (now_jst.date() - datetime.timedelta(days=1)).isoformat()
 
 
 def _make_query_job(
@@ -635,7 +642,7 @@ def test_tenant_isolation_for_knowledge_ranking_and_health_thresholds(
             [
                 {
                     "total_rows": 30,
-                    "latest_date_jst": "2026-12-06",
+                    "latest_date_jst": _yesterday_jst(),
                     "latest_dau": 860,
                     "prev_7d_avg_dau": 1000.0,
                 }

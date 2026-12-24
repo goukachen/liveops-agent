@@ -139,7 +139,58 @@ jobs:
             --target prod \
             --vars "{\"game_id\": \"${GAME_ID}\"}"
 
+  # Job 2：核心数仓全量构建与测试（KPI / 事件 / 流失上下文；即使 Job 1 市场采集失败也继续运行）
+  build-core-marts:
+    name: Build Core Marts (${{ matrix.display_name }})
+    needs: [discover-games, ingest-and-transform-market]
+    if: ${{ !cancelled() && needs.discover-games.outputs.has_games == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    environment: ${{ matrix.github_environment }}
+    permissions:
+      contents: read
+      id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install dbt dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      # 使用最小权限写入账号 (dbt-runner) 进行 OIDC 无密钥认证
+      - name: Authenticate to Google Cloud (Writer SA)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build & test core dbt models
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ matrix.game_id }}
+        run: |
+          uv run --no-sync dbt build \
+            --profiles-dir dbt_project/profiles \
+            --project-dir dbt_project \
+            --target prod \
+            --exclude tag:raw_mock_seed source:analytics_marts_ml+ \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
+
+      # Slim CI 的 --defer 基线：仅在市场与核心模型全部构建成功后才发布
       - name: Compile dbt project and upload prod manifest
+        if: success() && needs.ingest-and-transform-market.result == 'success'
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
           GAME_ID: ${{ matrix.game_id }}
@@ -154,10 +205,10 @@ jobs:
             dbt_project/target/manifest.json \
             "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
 
-  # Job 2：每日运营巡检与 HITL 知识库提案（绝对只读 SA: ai-agent-reader，即使 Job 1 失败也继续运行）
+  # Job 3：每日运营巡检与 HITL 知识库提案（绝对只读 SA: ai-agent-reader，即使 Job 1 / Job 2 失败也继续运行）
   daily-liveops-report:
     name: Run Daily LiveOps Inspection Agent (${{ matrix.display_name }})
-    needs: [discover-games, ingest-and-transform-market]
+    needs: [discover-games, ingest-and-transform-market, build-core-marts]
     if: ${{ !cancelled() && needs.discover-games.outputs.has_games == 'true' }}
     runs-on: ubuntu-latest
     strategy:

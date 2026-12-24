@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 from pathlib import Path
 from typing import Any
@@ -130,11 +131,14 @@ def _setup_two_tenant_workspace(root: Path) -> None:
 def _make_freshness_bq_client(
     *,
     total_rows: int = 30,
-    latest_date_jst: str = "2026-12-06",
+    latest_date_jst: str | None = None,
     latest_dau: int = 860,
     prev_7d_avg_dau: float = 1000.0,
 ) -> MagicMock:
-    """Create a mock BigQuery client returning a single freshness summary row."""
+    """Create a mock BigQuery client returning a single freshness row (default: yesterday JST)."""
+    if latest_date_jst is None:
+        now_jst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+        latest_date_jst = (now_jst.date() - datetime.timedelta(days=1)).isoformat()
     client = MagicMock()
     job = MagicMock()
     job.result.return_value = [
