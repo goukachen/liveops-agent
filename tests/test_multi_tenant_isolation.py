@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import datetime
 import json
 import os
 from dataclasses import replace
@@ -86,6 +87,12 @@ FORBIDDEN_CREDENTIAL_SIGNATURES: tuple[str, ...] = (
 )
 
 
+def _yesterday_jst() -> str:
+    """Return yesterday's JST date so fixtures represent up-to-date KPI data."""
+    now_jst = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+    return (now_jst.date() - datetime.timedelta(days=1)).isoformat()
+
+
 def _make_query_job(
     rows: list[dict[str, Any]],
     bytes_billed: int = 10 * 1024 * 1024,
@@ -135,7 +142,7 @@ def _make_health_bq_mock(latest_dau: int, prev_7d_avg_dau: float) -> MagicMock:
                 [
                     {
                         "total_rows": 30,
-                        "latest_date_jst": "2026-12-07",
+                        "latest_date_jst": _yesterday_jst(),
                         "latest_dau": latest_dau,
                         "prev_7d_avg_dau": prev_7d_avg_dau,
                     }

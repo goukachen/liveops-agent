@@ -539,6 +539,7 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert set(jobs.keys()) == {
         "discover-games",
         "ingest-and-transform-market",
+        "build-core-marts",
         "daily-liveops-report",
     }
 
@@ -585,7 +586,28 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert "--target prod" in snapshot_step["run"]
     assert '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"' in snapshot_step["run"]
 
-    upload_step = _step_by_name(ingest_steps, "upload prod manifest")
+    core = jobs["build-core-marts"]
+    assert core["needs"] == ["discover-games", "ingest-and-transform-market"]
+    # A failed App Store ingest must not stop the game's own KPIs from refreshing.
+    assert "!cancelled()" in core["if"]
+    assert core["environment"] == "${{ matrix.github_environment }}"
+    core_steps = core["steps"]
+    core_auth = _step_by_name(core_steps, "Writer SA")
+    assert core_auth["with"]["service_account"] == "${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}"
+    core_build = _step_by_name(core_steps, "Build & test core dbt models")
+    assert core_build["env"]["GAME_ID"] == "${{ matrix.game_id }}"
+    assert "dbt build" in core_build["run"]
+    assert "--target prod" in core_build["run"]
+    assert "--select" not in core_build["run"]
+    assert "tag:raw_mock_seed" in core_build["run"]
+    assert "source:analytics_marts_ml+" in core_build["run"]
+    assert '--vars "{\\"game_id\\": \\"${GAME_ID}\\"}"' in core_build["run"]
+
+    # The Slim CI baseline may only be published once everything it describes was built.
+    upload_step = _step_by_name(core_steps, "upload prod manifest")
+    assert upload_step["if"] == (
+        "success() && needs.ingest-and-transform-market.result == 'success'"
+    )
     assert upload_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
     assert "dbt compile" in upload_step["run"]
     assert "--target prod" in upload_step["run"]
@@ -596,7 +618,11 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     )
 
     report = jobs["daily-liveops-report"]
-    assert report["needs"] == ["discover-games", "ingest-and-transform-market"]
+    assert report["needs"] == [
+        "discover-games",
+        "ingest-and-transform-market",
+        "build-core-marts",
+    ]
     assert report["strategy"]["matrix"]["include"] == (
         "${{ fromJson(needs.discover-games.outputs.matrix) }}"
     )
