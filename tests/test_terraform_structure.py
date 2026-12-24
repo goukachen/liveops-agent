@@ -252,3 +252,33 @@ def test_ci_workflow_validates_all_game_terraform_roots() -> None:
 
     assert any("infra/terraform/games/*/" in str(s.get("run", "")) for s in validate_steps)
     assert any("infra/terraform/games/*/" in str(s.get("run", "")) for s in tflint_steps)
+
+
+def test_prod_service_accounts_only_trust_workflows_running_on_main() -> None:
+    """Only dbt-ci (PR validation) may be impersonated from branches other than main."""
+    main_tf = (PROJECT_ROOT / "infra/terraform/modules/game_project/main.tf").read_text(
+        encoding="utf-8"
+    )
+    bindings = {
+        block.split('"', 1)[0]: block.split("\n}\n", 1)[0]
+        for block in main_tf.split('resource "google_service_account_iam_member" "')[1:]
+        if "roles/iam.workloadIdentityUser" in block.split("\n}\n", 1)[0]
+    }
+    assert set(bindings) == {
+        "dbt_runner_wif_user",
+        "ai_agent_reader_wif_user",
+        "dbt_ci_wif_user",
+        "cloud_run_deployer_wif_user",
+    }
+    for name, block in bindings.items():
+        if name == "dbt_ci_wif_user":
+            assert "/attribute.repository/${local.github_repository}" in block
+        else:
+            assert "/attribute.ref/refs/heads/main" in block, name
+            assert "attribute.repository/" not in block, name
+
+    # ref bindings carry no repository, so the provider itself must stay pinned to this repo.
+    assert (
+        "attribute_condition = \"assertion.repository == '${local.github_repository}'\"" in main_tf
+    )
+    assert '"attribute.ref"              = "assertion.ref"' in main_tf

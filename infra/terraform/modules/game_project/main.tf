@@ -416,12 +416,15 @@ resource "google_iam_workload_identity_pool_provider" "github_oidc" {
   }
 }
 
+# Prod identities (dbt-runner, ai-agent-reader, cloud-run-deployer) trust only workflow runs on main.
+# The repository itself is enforced by the provider's attribute_condition above. dbt-ci stays
+# repository-scoped because it validates pull requests (read-only on prod, ephemeral ci_pr_* datasets).
 resource "google_service_account_iam_member" "dbt_runner_wif_user" {
   count = local.enable_github_wif ? 1 : 0
 
   service_account_id = google_service_account.dbt_runner.name
   role               = "roles/iam.workloadIdentityUser"
-  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.repository/${local.github_repository}"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.ref/refs/heads/main"
 }
 
 resource "google_service_account_iam_member" "ai_agent_reader_wif_user" {
@@ -429,7 +432,7 @@ resource "google_service_account_iam_member" "ai_agent_reader_wif_user" {
 
   service_account_id = google_service_account.ai_agent_reader.name
   role               = "roles/iam.workloadIdentityUser"
-  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.repository/${local.github_repository}"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.ref/refs/heads/main"
 }
 
 resource "google_service_account_iam_member" "dbt_ci_wif_user" {
@@ -922,5 +925,5 @@ resource "google_service_account_iam_member" "cloud_run_deployer_wif_user" {
 
   service_account_id = google_service_account.cloud_run_deployer[0].name
   role               = "roles/iam.workloadIdentityUser"
-  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.repository/${local.github_repository}"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github[0].name}/attribute.ref/refs/heads/main"
 }
