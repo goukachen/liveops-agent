@@ -1124,6 +1124,7 @@ agent = [
     { name = "pandas" },
     { name = "pypdf" },
     { name = "pyyaml" },
+    { name = "sqlglot" },
     { name = "streamlit", extra = ["auth"] },
 ]
 dev = [
@@ -1155,6 +1156,7 @@ agent = [
     { name = "pandas" },
     { name = "pypdf" },
     { name = "pyyaml" },
+    { name = "sqlglot", specifier = ">=30,<31" },
     { name = "streamlit", extras = ["auth"] },
 ]
 dev = [

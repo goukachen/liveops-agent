@@ -25,6 +25,9 @@ import yaml
 from google import genai
 from google.cloud import bigquery
 from openai import OpenAI
+from sqlglot import exp as sql_exp
+from sqlglot import parse as parse_sql
+from sqlglot.dialects.bigquery import BigQuery
 
 _MODULE_DIR = Path(__file__).resolve().parent
 if str(_MODULE_DIR) not in sys.path:
@@ -201,11 +204,6 @@ _FORBIDDEN_KEYWORD_RE = re.compile(
 )
 _SELECT_STAR_RE = re.compile(r"(?i)\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?(?:`?[A-Za-z_][\w]*`?\.)?\*")
 _COMMA_STAR_RE = re.compile(r"(?i),\s*(?:`?[A-Za-z_][\w]*`?\.)?\*")
-_CTE_NAME_RE = re.compile(r"(?i)(?:\bWITH\b|,)\s*`?([A-Za-z_][\w]*)`?\s+AS\s*\(")
-_TABLE_REF_PART = r"(?:`[^`]+`|[A-Za-z_][\w-]*)"
-_FROM_JOIN_TARGET_RE = re.compile(
-    rf"(?i)\b(?:FROM|JOIN)\s+(?!\()(?!(?:UNNEST)\s*\()({_TABLE_REF_PART}(?:\s*\.\s*{_TABLE_REF_PART})*)"
-)
 _VALID_IDENT_RE = re.compile(r"^[A-Za-z_][\w-]*$")
 
 
@@ -478,27 +476,62 @@ def _strip_comments_and_strings(sql: str) -> str:
     return sanitized.strip()
 
 
-def _mask_function_from_clauses(sanitized: str) -> str:
-    """Blank out FROM inside EXTRACT(...)/TRIM(...)/SUBSTRING(...) calls."""
-    result = list(sanitized)
-    func_pattern = re.compile(r"\b(?:EXTRACT|TRIM|SUBSTRING)\s*\(", re.IGNORECASE)
-    for match in func_pattern.finditer(sanitized):
-        depth = 1
-        start = match.end()
-        idx = start
-        while idx < len(sanitized) and depth > 0:
-            ch = sanitized[idx]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-            idx += 1
-        end = idx
-        segment = sanitized[start:end]
-        for from_match in re.finditer(r"\bFROM\b", segment, re.IGNORECASE):
-            for pos in range(start + from_match.start(), start + from_match.end()):
-                result[pos] = " "
-    return "".join(result)
+class _TableScopeBigQuery(BigQuery):
+    """BigQuery dialect without the sqlglot conveniences that could hide a table from the check."""
+
+    class Tokenizer(BigQuery.Tokenizer):
+        # BigQuery has no `#>` operators (`#` always starts a comment) and no Jinja syntax. Reading
+        # them differently from BigQuery would mean checking other SQL than the one executed.
+        # Pipe syntax (`|>`) is refused: sqlglot drops some clauses, and their tables, rewriting it.
+        KEYWORDS = {
+            key: token
+            for key, token in BigQuery.Tokenizer.KEYWORDS.items()
+            if key != "|>" and not any(char in key for char in "#{}")
+        }
+
+    class Parser(BigQuery.Parser):
+        # Keep `FROM t AS a, a.b` as a table: the stock parser turns it into an implicit UNNEST,
+        # so an alias named after a project or dataset could disguise a real table.
+        SUPPORTS_IMPLICIT_UNNEST = False
+
+
+# sqlglot adds Jinja comments to every dialect after class creation; BigQuery has none.
+_TableScopeBigQuery.Tokenizer._COMMENTS.pop("{#", None)
+
+
+def extract_table_references(sql: str) -> list[tuple[str, str, str]]:
+    """Return every (project, dataset, table) read by a query; project is "" when omitted.
+
+    Works on the BigQuery syntax tree, so comma joins, nested joins and subqueries are all
+    covered. Anything that cannot be resolved to a plain table name raises instead of passing.
+    """
+    try:
+        statements = parse_sql(sql, read=_TableScopeBigQuery)
+    except Exception as exc:  # sqlglot also leaks AttributeError etc. on some input; fail closed
+        raise SqlValidationError("SQL could not be parsed as BigQuery Standard SQL.") from exc
+
+    if len(statements) != 1:
+        raise SqlSecurityError("Multiple SQL statements are not allowed.")
+    root = statements[0]
+    if not isinstance(root, sql_exp.Query):
+        raise SqlSecurityError("Only read-only queries starting with SELECT or WITH are allowed.")
+
+    cte_names = {cte.alias.lower() for cte in root.find_all(sql_exp.CTE)}
+    references: list[tuple[str, str, str]] = []
+    for node in root.find_all(sql_exp.Table):
+        if not isinstance(node.this, sql_exp.Identifier):
+            raise SqlValidationError(
+                f"Unsupported table expression '{node.sql(dialect='bigquery')}'."
+            )
+        if not node.db:
+            if node.name.lower() in cte_names:
+                continue
+            raise SqlValidationError(
+                f"Unqualified table reference '{node.name}'. "
+                f"Must reference `<project>.{ALLOWED_DATASET}.<table>`."
+            )
+        references.append((node.catalog, node.db, node.name))
+    return references
 
 
 def validate_read_only_sql(
@@ -536,48 +569,20 @@ def validate_read_only_sql(
     if _SELECT_STAR_RE.search(sanitized) or _COMMA_STAR_RE.search(sanitized):
         raise SqlValidationError("SELECT * is prohibited; specify explicit column names.")
 
-    cte_names = {m.group(1).lower() for m in _CTE_NAME_RE.finditer(sanitized)}
-    table_scan_sql = _mask_function_from_clauses(sanitized)
-
-    real_table_count = 0
-    for match in _FROM_JOIN_TARGET_RE.finditer(table_scan_sql):
-        raw_ref = match.group(1).strip()
-        parts = [part.strip().strip("`") for part in raw_ref.split(".")]
-
-        if len(parts) == 1 and parts[0].lower() in cte_names:
-            continue
-
-        if len(parts) == 3:
-            proj, dataset, table = parts
-            if proj != project_id:
-                raise SqlSecurityError(f"Cross-project query blocked: '{proj}' != '{project_id}'.")
-            if dataset != ALLOWED_DATASET:
-                raise SqlSecurityError(
-                    f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
-                )
-            if not _VALID_IDENT_RE.match(table):
-                raise SqlValidationError(f"Invalid table identifier: '{table}'.")
-            if not allow_bqml and table.lower().startswith("mart_ml_"):
-                raise SqlValidationError(BQML_DISABLED_ERROR_MESSAGE)
-            real_table_count += 1
-        elif len(parts) == 2:
-            dataset, table = parts
-            if dataset != ALLOWED_DATASET:
-                raise SqlSecurityError(
-                    f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
-                )
-            if not _VALID_IDENT_RE.match(table):
-                raise SqlValidationError(f"Invalid table identifier: '{table}'.")
-            if not allow_bqml and table.lower().startswith("mart_ml_"):
-                raise SqlValidationError(BQML_DISABLED_ERROR_MESSAGE)
-            real_table_count += 1
-        else:
-            raise SqlValidationError(
-                f"Unqualified or malformed table reference '{raw_ref}'. "
-                f"Must reference `{project_id}.{ALLOWED_DATASET}.<table>`."
+    references = extract_table_references(cleaned)
+    for project, dataset, table in references:
+        if project and project != project_id:
+            raise SqlSecurityError(f"Cross-project query blocked: '{project}' != '{project_id}'.")
+        if dataset != ALLOWED_DATASET:
+            raise SqlSecurityError(
+                f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
             )
+        if not _VALID_IDENT_RE.match(table):
+            raise SqlValidationError(f"Invalid table identifier: '{table}'.")
+        if not allow_bqml and table.lower().startswith("mart_ml_"):
+            raise SqlValidationError(BQML_DISABLED_ERROR_MESSAGE)
 
-    if real_table_count == 0:
+    if not references:
         raise SqlValidationError(
             f"Query must reference at least one table in `{project_id}.{ALLOWED_DATASET}`."
         )

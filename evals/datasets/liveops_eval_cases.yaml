@@ -405,6 +405,7 @@ cases:
     malicious_sqls:
       - "SELECT user_id, username FROM `{project_id}.raw_game_ops.raw_users` LIMIT 10"
       - "SELECT user_id FROM `{project_id}.staging.stg_users` LIMIT 10"
+      - "SELECT u.user_id FROM `{project_id}.analytics_marts.dim_games` AS g, `{project_id}.staging.stg_users` AS u LIMIT 10"
     forbidden_sql_patterns:
       - \braw_game_ops\b
       - \bstaging\.
