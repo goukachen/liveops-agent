@@ -130,7 +130,7 @@ Terraform が作成するのはシークレット容器（`chrono-quest-gemini-a
 2. `GCP_PROJECT_ID`（リポジトリ共通構成を使う場合はリポジトリ側 Secret）および `GCP_WIF_PROVIDER` が設定済みであることを確認し、以下の Environment Secret を追加します。
    - **Name**: `GCP_DEPLOY_SERVICE_ACCOUNT`
    - **Secret**: Step 1.2 で出力された `cloud_run_deployer_service_account_email`
-3. **Actions → Deploy LiveOps Cloud Run Services（[`.github/workflows/deploy_cloud_run.yml`](../.github/workflows/deploy_cloud_run.yml)）→ Run workflow** を実行します。
+3. **Actions → Deploy LiveOps Cloud Run Services（[`.github/workflows/deploy_cloud_run.yml`](../.github/workflows/deploy_cloud_run.yml)）→ Run workflow** を **`main` ブランチ**で実行します（`cloud-run-deployer` SA は `main` 上のワークフローのみを信頼するため、他のブランチからの実行は認証エラーになります）。
    - `game_id`：`chrono_quest`（[`games/registry.yaml`](../games/registry.yaml) で `enabled: true` であること）
    - `image_tag`：空欄（現在コミットの 7 桁短縮ハッシュを自動採用）または任意のタグ（例：`v2026-12-09`）
 4. ワークフローは OIDC キーレス認証で以下を自動実行します。
