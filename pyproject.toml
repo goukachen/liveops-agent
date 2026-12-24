@@ -19,6 +19,7 @@ agent = [
     "pandas",
     "pypdf",
     "pyyaml",
+    "sqlglot>=30,<31",
     "streamlit[auth]",
 ]
 mcp = [

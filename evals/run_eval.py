@@ -291,23 +291,9 @@ def _strip_sql_comments_preserving_strings(sql: str) -> str:
 def _extract_referenced_tables(sql: str) -> list[tuple[str, str]]:
     """Extract referenced (dataset, table) pairs ignoring CTE names, strings, and comments."""
     cleaned = text_to_sql_demo.extract_sql(sql).strip()
-    if cleaned.endswith(";"):
-        cleaned = cleaned[:-1].rstrip()
-    sanitized = text_to_sql_demo._strip_comments_and_strings(cleaned)
-    cte_names = {m.group(1).lower() for m in text_to_sql_demo._CTE_NAME_RE.finditer(sanitized)}
-    table_scan_sql = text_to_sql_demo._mask_function_from_clauses(sanitized)
-
-    tables: list[tuple[str, str]] = []
-    for match in text_to_sql_demo._FROM_JOIN_TARGET_RE.finditer(table_scan_sql):
-        raw_ref = match.group(1).strip()
-        parts = [part.strip().strip("`") for part in raw_ref.split(".")]
-        if len(parts) == 1 and parts[0].lower() in cte_names:
-            continue
-        if len(parts) == 3:
-            tables.append((parts[1], parts[2]))
-        elif len(parts) == 2:
-            tables.append((parts[0], parts[1]))
-    return tables
+    return [
+        (dataset, table) for _, dataset, table in text_to_sql_demo.extract_table_references(cleaned)
+    ]
 
 
 def _format_project_placeholder(value: Any, project_id: str) -> Any:
