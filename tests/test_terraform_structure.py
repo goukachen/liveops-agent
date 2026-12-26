@@ -254,8 +254,8 @@ def test_ci_workflow_validates_all_game_terraform_roots() -> None:
     assert any("infra/terraform/games/*/" in str(s.get("run", "")) for s in tflint_steps)
 
 
-def test_prod_service_accounts_only_trust_workflows_running_on_main() -> None:
-    """Only dbt-ci (PR validation) may be impersonated from branches other than main."""
+def test_prod_service_accounts_only_trust_their_own_workflow_on_main() -> None:
+    """Each prod SA trusts one workflow file on main; only dbt-ci (PR validation) is repo-wide."""
     main_tf = (PROJECT_ROOT / "infra/terraform/modules/game_project/main.tf").read_text(
         encoding="utf-8"
     )
@@ -270,15 +270,24 @@ def test_prod_service_accounts_only_trust_workflows_running_on_main() -> None:
         "dbt_ci_wif_user",
         "cloud_run_deployer_wif_user",
     }
-    for name, block in bindings.items():
-        if name == "dbt_ci_wif_user":
-            assert "/attribute.repository/${local.github_repository}" in block
-        else:
-            assert "/attribute.ref/refs/heads/main" in block, name
-            assert "attribute.repository/" not in block, name
+    trusted_workflows = {
+        "dbt_runner_wif_user": "daily_liveops_report.yml",
+        "ai_agent_reader_wif_user": "daily_liveops_report.yml",
+        "cloud_run_deployer_wif_user": "deploy_cloud_run.yml",
+    }
+    assert "/attribute.repository/${local.github_repository}" in bindings["dbt_ci_wif_user"]
+    for name, workflow in trusted_workflows.items():
+        # Renaming a workflow file without updating its binding would break GCP login.
+        assert (PROJECT_ROOT / ".github" / "workflows" / workflow).is_file(), workflow
+        assert (
+            "/attribute.workflow_ref/${local.github_repository}"
+            f'/.github/workflows/{workflow}@refs/heads/main"' in bindings[name]
+        ), name
+        assert "attribute.repository/" not in bindings[name], name
+        assert "attribute.ref/" not in bindings[name], name
 
-    # ref bindings carry no repository, so the provider itself must stay pinned to this repo.
     assert (
         "attribute_condition = \"assertion.repository == '${local.github_repository}'\"" in main_tf
     )
     assert '"attribute.ref"              = "assertion.ref"' in main_tf
+    assert '"attribute.workflow_ref"     = "assertion.workflow_ref"' in main_tf

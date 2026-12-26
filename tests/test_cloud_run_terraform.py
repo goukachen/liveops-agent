@@ -568,7 +568,10 @@ def test_cloud_run_deployer_least_privilege_and_wif_binding() -> None:
     assert "count = var.enable_cloud_run && local.enable_github_wif ? 1 : 0" in wif_block
     assert "service_account_id = google_service_account.cloud_run_deployer[0].name" in wif_block
     assert 'role               = "roles/iam.workloadIdentityUser"' in wif_block
-    assert "attribute.ref/refs/heads/main" in wif_block
+    assert (
+        "attribute.workflow_ref/${local.github_repository}"
+        '/.github/workflows/deploy_cloud_run.yml@refs/heads/main"' in wif_block
+    )
     assert "attribute.repository/" not in wif_block
 
     # Ensure cloud_run_deployer is never granted overbroad roles
