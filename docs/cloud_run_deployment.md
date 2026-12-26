@@ -15,7 +15,7 @@
 | **`liveops-agent-ui`** | IAM 認証またはネイティブ IAP（**`allUsers` / `allAuthenticatedUsers` 厳禁**）＋ `session_affinity = true` ＋イメージ保護 | `ai-agent-reader` SA で稼働し、`TOOL_BACKEND=mcp` 経由で MCP サーバーを呼び出します。`template` ブロックで `session_affinity = true` を有効化することで、AI コパイロットのバックグラウンド実行スレッドとブラウザの WebSocket / 2 秒間隔の局所ポーリングが常に同一インスタンスへルーティングされます。`lifecycle { ignore_changes = [template[0].containers[0].image] }` により `deploy_cloud_run.yml` で更新したイメージタグの巻き戻りを防止します。アクセス方式は `gcloud run services proxy` トンネル、または `enable_iap = true` による Cloud Run ネイティブ IAP（`REQUIRE_AUTH_HEADER=true` と `TRUST_IAP_HEADERS=true` を自動注入）を選択できます。 |
 | **スケール・トゥ・ゼロ（Scale-to-Zero）** | `min_instance_count = 0`、`max_instance_count = 2` | アイドル時は自動で 0 インスタンスまで縮小し、常時起動による無駄な課金を防ぎます。 |
 | **Secret Manager** | Terraform ではシークレット容器のみ作成（**`secret_version` 作成禁止**） | レプリケーションは東京リージョン `asia-northeast1` に固定し、リソースレベルの `roles/secretmanager.secretAccessor` を `ai-agent-reader` のみに付与します。実際の API キーは運用者が CLI から登録します。 |
-| **OIDC キーレスデプロイ** | `cloud-run-deployer` SA + GitHub WIF | リポジトリ単位の `artifactregistry.writer`、プロジェクト単位の `run.developer`、`ai-agent-reader` に対する `iam.serviceAccountUser`、および本リポジトリ限定の WIF バインディングのみを付与し、**静的 JSON キーを一切発行しません**。 |
+| **OIDC キーレスデプロイ** | `cloud-run-deployer` SA + GitHub WIF | リポジトリ単位の `artifactregistry.writer`、プロジェクト単位の `run.developer`、`ai-agent-reader` に対する `iam.serviceAccountUser`、および本リポジトリの `main` 上の `deploy_cloud_run.yml` のみを信頼する WIF バインディングのみを付与し、**静的 JSON キーを一切発行しません**。 |
 | **日次アラート通知** | `ai_demo/notifier.py`（HTTPS 強制＋SSRF 対策＋自動 PII マスキング） | `slack` / `discord` / `teams` / `generic` に対応。`ALERT_WEBHOOK_URL` 未設定時は安全にスキップされ、日次レポート保存や HITL PR 作成を妨げません。 |
 
 ---
@@ -130,7 +130,7 @@ Terraform が作成するのはシークレット容器（`chrono-quest-gemini-a
 2. `GCP_PROJECT_ID`（リポジトリ共通構成を使う場合はリポジトリ側 Secret）および `GCP_WIF_PROVIDER` が設定済みであることを確認し、以下の Environment Secret を追加します。
    - **Name**: `GCP_DEPLOY_SERVICE_ACCOUNT`
    - **Secret**: Step 1.2 で出力された `cloud_run_deployer_service_account_email`
-3. **Actions → Deploy LiveOps Cloud Run Services（[`.github/workflows/deploy_cloud_run.yml`](../.github/workflows/deploy_cloud_run.yml)）→ Run workflow** を **`main` ブランチ**で実行します（`cloud-run-deployer` SA は `main` 上のワークフローのみを信頼するため、他のブランチからの実行は認証エラーになります）。
+3. **Actions → Deploy LiveOps Cloud Run Services（[`.github/workflows/deploy_cloud_run.yml`](../.github/workflows/deploy_cloud_run.yml)）→ Run workflow** を **`main` ブランチ**で実行します（`cloud-run-deployer` SA は `main` 上の `deploy_cloud_run.yml` のみを信頼するため、他のブランチや他のワークフローからの実行は認証エラーになります）。
    - `game_id`：`chrono_quest`（[`games/registry.yaml`](../games/registry.yaml) で `enabled: true` であること）
    - `image_tag`：空欄（現在コミットの 7 桁短縮ハッシュを自動採用）または任意のタグ（例：`v2026-12-09`）
 4. ワークフローは OIDC キーレス認証で以下を自動実行します。
