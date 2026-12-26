@@ -212,6 +212,7 @@
    gcloud storage cp dbt_project/target/manifest.json \
      "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
    ```
+   > **日次の合成データ追記（デモ用ゲームのみ）**：`games/<game_id>/config.yaml` に `simulation` ブロック（`enabled` / `seed` / `daily_new_users` / `stages` / `hard_stages`）を追加すると、日次レポートが前日分までの合成データを自動追記します。未設定なら何も書き込みません。**実プレイヤーデータを扱うゲームでは絶対に有効化しないでください。** 停止は `enabled: false`、書き込みなしの確認は `uv run python -m scripts.simulate_daily_game_data --game-id <game_id> --dry-run` です。`raw_*` テーブルを再ロードした場合は、`raw_game_ops` の `sim_player_state` と `sim_run_log` を削除してから再実行します。
 5. **テナント専用 AI Agent / MCP Server の起動（任意）**：
    - ローカルまたはコンテナ実行時に `GAME_ID=<game_id>` と `GCP_PROJECT_ID=<YOUR_NEW_GAME_GCP_PROJECT_ID>`（任意で `TOOL_BACKEND=mcp` と [`mcp_server`](../mcp_server/)）を指定するだけで、ビジネスコードの変更なしに動作します。
 

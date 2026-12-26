@@ -27,7 +27,7 @@
 - `ai_demo/`: 多租户配置与知识库解析器（`tenant_config.py`，由 `GAME_ID` 驱动）、轻量级语义指标目录加载器（`semantic_layer.py`）、MCP 客户端适配器（`mcp_client.py`，支持 `TOOL_BACKEND=local|mcp`）、多渠道脱敏告警通知引擎（`notifier.py`，支持 Slack/Discord/Teams/Generic）、线程安全可观测性遥测存储（`observability.py`，兼容本地与 GCS `ai_workspace`）、Streamlit UI（含租户/后端状态与 FinOps 监控面板）、受控 ReAct Agent、Text-to-SQL、日次巡检代理与安全护栏模块。
 - `mcp_server/`: 独立只读受控 MCP Server 层（`server.py`、`audit.py`、`__main__.py`），暴露 6 个只读工具与 3 个非敏感资源，支持 `stdio` / `streamable-http` 传输、每会话 100 MB 预算隔离、PII 脱敏与 `stderr` 结构化审计。
 - `evals/`: AI 质量与安全红队评测套件（多语言黄金评测集 `evals/datasets/liveops_eval_cases.yaml` 与离线/在线双模评测引擎 `evals/run_eval.py`）。
-- `scripts/`: 外部市场幂等采集、BigQuery ML 训练打分、CI 临时数据集清理与本地审阅前置门禁脚本（`pre_review_check.py`）。
+- `scripts/`: 外部市场幂等采集、模拟数据生成与每日续写（`generate_synthetic_game_data.py`、`simulate_daily_game_data.py`、`simulation_engine.py`，仅限 `games/<game_id>/config.yaml` 中 `simulation.enabled: true` 的演示游戏）、BigQuery ML 训练打分、CI 临时数据集清理与本地审阅前置门禁脚本（`pre_review_check.py`）。
 - `docs/`: 工程文档与运维 Runbook 目录（包含日本区新游戏零代码侵入接入 Runbook `docs/multi_game_onboarding.md`、Cloud Run 生产托管与告警接入 Runbook `docs/cloud_run_deployment.md` 与质量验证截图 `docs/images/`）。
 - `handover.md`: 跨会话工程交接记录（显式标注产物验证状态与可执行 `Next Step`）。
 - `tests/`: 离线 `pytest` 单元测试与跨租户隔离验证套件。
