@@ -27,6 +27,15 @@ appstore_watchlist_keywords:
 
 knowledge_base_dir: knowledge_base
 
+# Daily synthetic data (scripts/simulate_daily_game_data.py). Portfolio/demo games only:
+# never enable this for a game that receives real player data.
+simulation:
+  enabled: true
+  seed: 42
+  daily_new_users: 9
+  stages: [STG_01, STG_02, STG_03, STG_04, STG_05, STG_06, STG_07, STG_08, STG_09, STG_10, STG_11, STG_12, STG_13, STG_14, STG_15]
+  hard_stages: [STG_08, STG_10, STG_12]
+
 # Allow automatic fallback from primary Gemini to external DeepSeek on 503/429/timeout.
 # Can be overridden at runtime via env var ALLOW_EXTERNAL_LLM_FALLBACK (true/false).
 allow_external_llm_fallback: true

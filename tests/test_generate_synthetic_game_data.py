@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import datetime
+import hashlib
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -248,3 +250,12 @@ def test_cli_bigquery_mode_exits_1_when_project_id_missing(
     assert exc_info.value.code == 1
     captured = capsys.readouterr()
     assert "GCP_PROJECT_ID" in captured.err
+
+
+def test_bulk_output_is_unchanged() -> None:
+    """The loaded history came from this generator, so refactors must not alter its output."""
+    result = gen.generate_synthetic_game_data(days=35, users=120, seed=42, end_date=FIXED_END_DATE)
+    payload = json.dumps(result, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    assert hashlib.sha256(payload).hexdigest() == (
+        "7cf6558222f4fc2176d1dfcc9a922bc2b0e2477aec72eef76ebd0bdf2af145c2"
+    )

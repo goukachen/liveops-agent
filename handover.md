@@ -76,6 +76,8 @@
 
 ## Next Step（下次开局直接执行）
 
+0. **每日模拟数据上线（分支 `feat/daily-synthetic-data`）**：设计见 `docs/superpowers/specs/2026-12-26-daily-synthetic-data-design.md`。PR 合并后、首次运行前，先备份两个项目 `raw_game_ops` 的 4 张原始表（保留 30 天），再从 `main` 手动触发 `daily_liveops_report.yml`，核对 KPI 最新日期为昨日、补齐前的历史 KPI 不变。
+
 1. **审阅并合入本次文档日语化分支**：完成分支 `docs/japanese-docs-and-local-only-zh` PR 审阅并合并至 `main`，本地同步：
    ```powershell
    git checkout main
