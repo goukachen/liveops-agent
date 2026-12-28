@@ -26,3 +26,13 @@ appstore_watchlist_keywords:
   - "ゼンレスゾーンゼロ"
 
 knowledge_base_dir: knowledge_base
+
+# Daily synthetic data (scripts/simulate_daily_game_data.py). Portfolio/demo games only:
+# never enable this for a game that receives real player data.
+simulation:
+  enabled: true
+  seed: 42
+  daily_new_users: 5
+  # Ordered by progression; rows before 2026-12-15 still use the original STG_* names.
+  stages: [FIELD_01, FIELD_02, FIELD_03, FIELD_04, FIELD_05, RAID_01, RAID_02, RAID_03, RAID_04, RAID_05, ABYSS_06, ABYSS_07, ABYSS_08, ABYSS_09, ABYSS_10]
+  hard_stages: [RAID_03, RAID_05, ABYSS_07]

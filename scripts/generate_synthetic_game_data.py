@@ -14,6 +14,7 @@ import math
 import os
 import random
 import sys
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -355,6 +356,171 @@ def _format_ticket_message(
     return rng.choice(pool)
 
 
+def simulate_player_day(
+    rng: random.Random,
+    player: _PlayerState,
+    *,
+    day_idx: int,
+    day_date: datetime.date,
+    days_before_end: int,
+    activity_mult: float,
+    revenue_mult: float,
+    is_gacha_day: bool,
+    emit_event: Callable[[str, str, str | None, int, datetime.datetime], None],
+    emit_payment: Callable[[_PlayerState, str, str, str, datetime.datetime], None],
+    emit_ticket: Callable[[str, str, str, str, datetime.datetime], None],
+    stage_ids: Sequence[str] = STAGE_IDS,
+    hard_stages: Collection[str] = frozenset(HARD_STAGES),
+) -> None:
+    """Simulate one JST day for one registered player, updating `player` in place.
+
+    The order of `rng` calls is part of the contract: changing it rewrites generated history.
+    """
+    seg_cfg = SEGMENT_CONFIG[player.segment]
+    player.recent_stage_fails *= 0.78
+
+    # Determine whether player logs in today
+    if player.reg_day_idx == day_idx:
+        logs_in = True
+    else:
+        login_prob = seg_cfg["base_login"] * activity_mult
+        login_prob *= max(0.35, 1.0 - 0.08 * min(player.consecutive_missed_days, 6))
+        login_prob *= max(0.40, 1.0 - 0.07 * min(player.recent_stage_fails, 5))
+        if player.unresolved_friction_tickets > 0:
+            login_prob *= 0.72
+        login_prob = min(0.96, max(0.05, login_prob))
+        logs_in = rng.random() < login_prob
+
+    today_clears = 0
+    today_fails = 0
+
+    if logs_in:
+        player.consecutive_missed_days = 0
+        player.last_active_day_idx = day_idx
+
+        if player.reg_day_idx == day_idx:
+            min_sec = (
+                player.created_at_jst.hour * 3600
+                + player.created_at_jst.minute * 60
+                + player.created_at_jst.second
+                + 60
+            )
+        else:
+            min_sec = 300
+        min_sec = min(min_sec, 82800)
+
+        login_dt = _random_jst_dt(rng, day_date, min_seconds=min_sec, max_seconds=83400)
+        emit_event(player.user_id, "login", None, 0, login_dt)
+
+        # Stage gameplay session
+        n_stages = (
+            rng.randint(2, 4) if player.segment in ("Whale", "Dolphin") else rng.randint(1, 3)
+        )
+        cursor_dt = login_dt
+        last_stage_id = stage_ids[player.current_stage_idx]
+
+        for _ in range(n_stages):
+            cursor_dt = min(
+                cursor_dt + datetime.timedelta(minutes=rng.randint(3, 14)),
+                datetime.datetime(day_date.year, day_date.month, day_date.day, 23, 55, tzinfo=JST),
+            )
+            stage_id = stage_ids[player.current_stage_idx]
+            last_stage_id = stage_id
+            clear_prob = 0.46 if stage_id in hard_stages else 0.80
+            if player.frustration_prone:
+                clear_prob -= 0.16
+            if player.segment == "Whale":
+                clear_prob += 0.10
+            elif player.segment == "Dolphin":
+                clear_prob += 0.05
+            clear_prob = min(0.95, max(0.20, clear_prob))
+
+            dur = rng.randint(90, 420)
+            if rng.random() < clear_prob:
+                emit_event(player.user_id, "stage_clear", stage_id, dur, cursor_dt)
+                today_clears += 1
+                player.recent_stage_fails = max(0.0, player.recent_stage_fails - 0.4)
+                if player.current_stage_idx < len(stage_ids) - 1 and rng.random() < 0.45:
+                    player.current_stage_idx += 1
+            else:
+                emit_event(player.user_id, "stage_fail", stage_id, dur, cursor_dt)
+                today_fails += 1
+                player.recent_stage_fails += 1.0
+
+        # Purchases (Whale / Dolphin / Minnow)
+        purchased_item: str | None = None
+        if player.segment != "F2P":
+            buy_prob = seg_cfg["base_buy"] * revenue_mult
+            if player.unresolved_friction_tickets > 0:
+                buy_prob *= 0.45
+            buy_prob = min(0.88, buy_prob)
+            if rng.random() < buy_prob:
+                n_tx = (
+                    2 if (player.segment == "Whale" and is_gacha_day and rng.random() < 0.35) else 1
+                )
+                items_pool, item_weights = SEGMENT_ITEMS[player.segment]
+                for tx_offset in range(n_tx):
+                    item_name = rng.choices(items_pool, weights=item_weights, k=1)[0]
+                    currency = _pick_currency(rng, player.country)
+                    jpy_amt, usd_amt = ITEM_CATALOG[item_name]
+                    amount_str = jpy_amt if currency == "JPY" else usd_amt
+                    pay_dt = min(
+                        login_dt + datetime.timedelta(minutes=6 + tx_offset * 12),
+                        datetime.datetime(
+                            day_date.year, day_date.month, day_date.day, 23, 56, tzinfo=JST
+                        ),
+                    )
+                    emit_payment(player, item_name, amount_str, currency, pay_dt)
+                    purchased_item = item_name
+
+        # Customer support tickets driven by gameplay/billing friction
+        ticket_cat: str | None = None
+        if today_fails >= 2 or (player.recent_stage_fails >= 3.0 and rng.random() < 0.22):
+            if rng.random() < (0.45 if player.frustration_prone else 0.16):
+                ticket_cat = "bug_report"
+        elif purchased_item and rng.random() < 0.035:
+            ticket_cat = "billing"
+        elif rng.random() < 0.004:
+            ticket_cat = "account"
+
+        if ticket_cat is not None:
+            status = _pick_ticket_status(rng, days_before_end, player.frustration_prone)
+            msg = _format_ticket_message(
+                rng=rng,
+                category=ticket_cat,
+                country=player.country,
+                stage_id=last_stage_id,
+                item_name=purchased_item or "Monthly_Pass",
+            )
+            ticket_dt = min(
+                cursor_dt + datetime.timedelta(minutes=rng.randint(4, 20)),
+                datetime.datetime(day_date.year, day_date.month, day_date.day, 23, 58, tzinfo=JST),
+            )
+            emit_ticket(player.user_id, ticket_cat, status, msg, ticket_dt)
+            if ticket_cat in ("bug_report", "billing") and status in (
+                "open",
+                "in_progress",
+            ):
+                player.unresolved_friction_tickets += 1
+    else:
+        player.consecutive_missed_days += 1
+
+    # Daily logistic churn hazard after onboarding day
+    if day_idx > player.reg_day_idx:
+        logit = (
+            -5.20
+            + seg_cfg["churn_offset"]
+            + 0.42 * min(player.recent_stage_fails, 6.0)
+            + 1.30 * min(player.unresolved_friction_tickets, 2)
+            + 0.28 * min(player.consecutive_missed_days, 7)
+            - 0.35 * min(today_clears, 2)
+            - (0.40 if is_gacha_day else 0.0)
+        )
+        churn_prob = _sigmoid(logit)
+        if rng.random() < churn_prob:
+            player.is_churned = True
+
+
 def generate_synthetic_game_data(
     days: int = 90,
     users: int = 1500,
@@ -577,157 +743,19 @@ def generate_synthetic_game_data(
             if player.reg_day_idx > day_idx or player.is_churned:
                 continue
 
-            seg_cfg = SEGMENT_CONFIG[player.segment]
-            player.recent_stage_fails *= 0.78
-
-            # Determine whether player logs in today
-            if player.reg_day_idx == day_idx:
-                logs_in = True
-            else:
-                login_prob = seg_cfg["base_login"] * activity_mult
-                login_prob *= max(0.35, 1.0 - 0.08 * min(player.consecutive_missed_days, 6))
-                login_prob *= max(0.40, 1.0 - 0.07 * min(player.recent_stage_fails, 5))
-                if player.unresolved_friction_tickets > 0:
-                    login_prob *= 0.72
-                login_prob = min(0.96, max(0.05, login_prob))
-                logs_in = rng.random() < login_prob
-
-            today_clears = 0
-            today_fails = 0
-
-            if logs_in:
-                player.consecutive_missed_days = 0
-                player.last_active_day_idx = day_idx
-
-                if player.reg_day_idx == day_idx:
-                    min_sec = (
-                        player.created_at_jst.hour * 3600
-                        + player.created_at_jst.minute * 60
-                        + player.created_at_jst.second
-                        + 60
-                    )
-                else:
-                    min_sec = 300
-                min_sec = min(min_sec, 82800)
-
-                login_dt = _random_jst_dt(rng, day_date, min_seconds=min_sec, max_seconds=83400)
-                _emit_event(player.user_id, "login", None, 0, login_dt)
-
-                # Stage gameplay session
-                n_stages = (
-                    rng.randint(2, 4)
-                    if player.segment in ("Whale", "Dolphin")
-                    else rng.randint(1, 3)
-                )
-                cursor_dt = login_dt
-                last_stage_id = STAGE_IDS[player.current_stage_idx]
-
-                for _ in range(n_stages):
-                    cursor_dt = min(
-                        cursor_dt + datetime.timedelta(minutes=rng.randint(3, 14)),
-                        datetime.datetime(
-                            day_date.year, day_date.month, day_date.day, 23, 55, tzinfo=JST
-                        ),
-                    )
-                    stage_id = STAGE_IDS[player.current_stage_idx]
-                    last_stage_id = stage_id
-                    clear_prob = 0.46 if stage_id in HARD_STAGES else 0.80
-                    if player.frustration_prone:
-                        clear_prob -= 0.16
-                    if player.segment == "Whale":
-                        clear_prob += 0.10
-                    elif player.segment == "Dolphin":
-                        clear_prob += 0.05
-                    clear_prob = min(0.95, max(0.20, clear_prob))
-
-                    dur = rng.randint(90, 420)
-                    if rng.random() < clear_prob:
-                        _emit_event(player.user_id, "stage_clear", stage_id, dur, cursor_dt)
-                        today_clears += 1
-                        player.recent_stage_fails = max(0.0, player.recent_stage_fails - 0.4)
-                        if player.current_stage_idx < len(STAGE_IDS) - 1 and rng.random() < 0.45:
-                            player.current_stage_idx += 1
-                    else:
-                        _emit_event(player.user_id, "stage_fail", stage_id, dur, cursor_dt)
-                        today_fails += 1
-                        player.recent_stage_fails += 1.0
-
-                # Purchases (Whale / Dolphin / Minnow)
-                purchased_item: str | None = None
-                if player.segment != "F2P":
-                    buy_prob = seg_cfg["base_buy"] * revenue_mult
-                    if player.unresolved_friction_tickets > 0:
-                        buy_prob *= 0.45
-                    buy_prob = min(0.88, buy_prob)
-                    if rng.random() < buy_prob:
-                        n_tx = (
-                            2
-                            if (player.segment == "Whale" and is_gacha_day and rng.random() < 0.35)
-                            else 1
-                        )
-                        items_pool, item_weights = SEGMENT_ITEMS[player.segment]
-                        for tx_offset in range(n_tx):
-                            item_name = rng.choices(items_pool, weights=item_weights, k=1)[0]
-                            currency = _pick_currency(rng, player.country)
-                            jpy_amt, usd_amt = ITEM_CATALOG[item_name]
-                            amount_str = jpy_amt if currency == "JPY" else usd_amt
-                            pay_dt = min(
-                                login_dt + datetime.timedelta(minutes=6 + tx_offset * 12),
-                                datetime.datetime(
-                                    day_date.year, day_date.month, day_date.day, 23, 56, tzinfo=JST
-                                ),
-                            )
-                            _emit_payment(player, item_name, amount_str, currency, pay_dt)
-                            purchased_item = item_name
-
-                # Customer support tickets driven by gameplay/billing friction
-                ticket_cat: str | None = None
-                if today_fails >= 2 or (player.recent_stage_fails >= 3.0 and rng.random() < 0.22):
-                    if rng.random() < (0.45 if player.frustration_prone else 0.16):
-                        ticket_cat = "bug_report"
-                elif purchased_item and rng.random() < 0.035:
-                    ticket_cat = "billing"
-                elif rng.random() < 0.004:
-                    ticket_cat = "account"
-
-                if ticket_cat is not None:
-                    status = _pick_ticket_status(rng, days_before_end, player.frustration_prone)
-                    msg = _format_ticket_message(
-                        rng=rng,
-                        category=ticket_cat,
-                        country=player.country,
-                        stage_id=last_stage_id,
-                        item_name=purchased_item or "Monthly_Pass",
-                    )
-                    ticket_dt = min(
-                        cursor_dt + datetime.timedelta(minutes=rng.randint(4, 20)),
-                        datetime.datetime(
-                            day_date.year, day_date.month, day_date.day, 23, 58, tzinfo=JST
-                        ),
-                    )
-                    _emit_ticket(player.user_id, ticket_cat, status, msg, ticket_dt)
-                    if ticket_cat in ("bug_report", "billing") and status in (
-                        "open",
-                        "in_progress",
-                    ):
-                        player.unresolved_friction_tickets += 1
-            else:
-                player.consecutive_missed_days += 1
-
-            # Daily logistic churn hazard after onboarding day
-            if day_idx > player.reg_day_idx:
-                logit = (
-                    -5.20
-                    + seg_cfg["churn_offset"]
-                    + 0.42 * min(player.recent_stage_fails, 6.0)
-                    + 1.30 * min(player.unresolved_friction_tickets, 2)
-                    + 0.28 * min(player.consecutive_missed_days, 7)
-                    - 0.35 * min(today_clears, 2)
-                    - (0.40 if is_gacha_day else 0.0)
-                )
-                churn_prob = _sigmoid(logit)
-                if rng.random() < churn_prob:
-                    player.is_churned = True
+            simulate_player_day(
+                rng,
+                player,
+                day_idx=day_idx,
+                day_date=day_date,
+                days_before_end=days_before_end,
+                activity_mult=activity_mult,
+                revenue_mult=revenue_mult,
+                is_gacha_day=is_gacha_day,
+                emit_event=_emit_event,
+                emit_payment=_emit_payment,
+                emit_ticket=_emit_ticket,
+            )
 
     # Last 2 days localized STG_12 Boss crash incident among active mid/high-LTV players
     incident_candidates = [

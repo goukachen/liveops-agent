@@ -6,6 +6,11 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
+# 避免定时与手动运行同时写入同一游戏的数据
+concurrency:
+  group: daily-liveops-report
+  cancel-in-progress: false
+
 jobs:
   discover-games:
     name: Discover Enabled Games
@@ -53,11 +58,52 @@ jobs:
               fh.write(f"has_games={'true' if matrix else 'false'}\n")
           EOF
 
-  # Job 1：外部日本 App Store 畅销榜幂等采集 + dbt 建模与测试（专用写入 SA: dbt-runner）
-  ingest-and-transform-market:
-    name: Ingest & Transform JP Market Ranking (${{ matrix.display_name }})
+  # Job 1：为已开启 simulation 的演示游戏补齐截至昨日 (JST) 的模拟数据；失败不阻断后续任务
+  simulate-game-data:
+    name: Append Synthetic Game Data (${{ matrix.display_name }})
     needs: discover-games
     if: needs.discover-games.outputs.has_games == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    environment: ${{ matrix.github_environment }}
+    permissions:
+      contents: read
+      id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install pipeline dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      # 使用最小权限写入账号 (dbt-runner) 进行 OIDC 无密钥认证
+      - name: Authenticate to Google Cloud (Writer SA)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}
+
+      - name: Append missing days of synthetic data
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ matrix.game_id }}
+        run: uv run --no-sync python -m scripts.simulate_daily_game_data --game-id "${GAME_ID}"
+
+  # Job 2：外部日本 App Store 畅销榜幂等采集 + dbt 建模与测试（专用写入 SA: dbt-runner）
+  ingest-and-transform-market:
+    name: Ingest & Transform JP Market Ranking (${{ matrix.display_name }})
+    needs: [discover-games, simulate-game-data]
+    if: ${{ !cancelled() && needs.discover-games.outputs.has_games == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -139,7 +185,7 @@ jobs:
             --target prod \
             --vars "{\"game_id\": \"${GAME_ID}\"}"
 
-  # Job 2：核心数仓全量构建与测试（KPI / 事件 / 流失上下文；即使 Job 1 市场采集失败也继续运行）
+  # Job 3：核心数仓全量构建与测试（KPI / 事件 / 流失上下文；即使 Job 2 市场采集失败也继续运行）
   build-core-marts:
     name: Build Core Marts (${{ matrix.display_name }})
     needs: [discover-games, ingest-and-transform-market]
@@ -205,10 +251,62 @@ jobs:
             dbt_project/target/manifest.json \
             "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
 
-  # Job 3：每日运营巡检与 HITL 知识库提案（绝对只读 SA: ai-agent-reader，即使 Job 1 / Job 2 失败也继续运行）
+  # Job 4：基于最新 KPI 重训并刷新 BigQuery ML 流失评分与 KPI 预测；失败时保留上一次预测
+  refresh-ml-forecasts:
+    name: Refresh ML Forecasts (${{ matrix.display_name }})
+    needs: [discover-games, build-core-marts]
+    if: ${{ !cancelled() && needs.build-core-marts.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJson(needs.discover-games.outputs.matrix) }}"
+    environment: ${{ matrix.github_environment }}
+    permissions:
+      contents: read
+      id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+          enable-cache: true
+
+      - name: Install pipeline dependencies
+        run: uv sync --frozen --only-group pipeline --no-dev
+
+      # 使用最小权限写入账号 (dbt-runner) 进行 OIDC 无密钥认证
+      - name: Authenticate to Google Cloud (Writer SA)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}
+
+      - name: Train and score BigQuery ML models
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: uv run --no-sync python scripts/train_and_score_bqml.py
+
+      - name: Test ML output tables
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GAME_ID: ${{ matrix.game_id }}
+        run: |
+          uv run --no-sync dbt test \
+            --profiles-dir dbt_project/profiles \
+            --project-dir dbt_project \
+            --target prod \
+            --select source:analytics_marts_ml+ \
+            --vars "{\"game_id\": \"${GAME_ID}\"}"
+
+  # Job 5：每日运营巡检与 HITL 知识库提案（绝对只读 SA: ai-agent-reader，即使上游任务失败也继续运行）
   daily-liveops-report:
     name: Run Daily LiveOps Inspection Agent (${{ matrix.display_name }})
-    needs: [discover-games, ingest-and-transform-market, build-core-marts]
+    needs: [discover-games, ingest-and-transform-market, build-core-marts, refresh-ml-forecasts]
     if: ${{ !cancelled() && needs.discover-games.outputs.has_games == 'true' }}
     runs-on: ubuntu-latest
     strategy:

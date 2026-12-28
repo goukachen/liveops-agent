@@ -538,14 +538,20 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     jobs = wf["jobs"]
     assert set(jobs.keys()) == {
         "discover-games",
+        "simulate-game-data",
         "ingest-and-transform-market",
         "build-core-marts",
+        "refresh-ml-forecasts",
         "daily-liveops-report",
     }
+    assert wf["concurrency"] == {"group": "daily-liveops-report", "cancel-in-progress": False}
 
     ingest = jobs["ingest-and-transform-market"]
-    assert ingest["needs"] == "discover-games"
-    assert ingest["if"] == "needs.discover-games.outputs.has_games == 'true'"
+    assert ingest["needs"] == ["discover-games", "simulate-game-data"]
+    # Failed synthetic data must not stop the real App Store ingest.
+    assert ingest["if"] == (
+        "${{ !cancelled() && needs.discover-games.outputs.has_games == 'true' }}"
+    )
     assert ingest["strategy"]["matrix"]["include"] == (
         "${{ fromJson(needs.discover-games.outputs.matrix) }}"
     )
@@ -622,7 +628,9 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
         "discover-games",
         "ingest-and-transform-market",
         "build-core-marts",
+        "refresh-ml-forecasts",
     ]
+    assert "!cancelled()" in report["if"]
     assert report["strategy"]["matrix"]["include"] == (
         "${{ fromJson(needs.discover-games.outputs.matrix) }}"
     )
@@ -650,6 +658,31 @@ def test_daily_liveops_report_workflow_matrix_prod_target_and_manifest_upload() 
     assert "ai_demo/knowledge_base" not in (WORKFLOWS_DIR / "daily_liveops_report.yml").read_text(
         encoding="utf-8"
     )
+
+
+def test_daily_workflow_simulates_data_first_and_refreshes_forecasts() -> None:
+    """New jobs use the writer identity, run in order, and never block the daily report."""
+    jobs = _load_yaml(WORKFLOWS_DIR / "daily_liveops_report.yml")["jobs"]
+    simulate, forecasts = jobs["simulate-game-data"], jobs["refresh-ml-forecasts"]
+    for job in (simulate, forecasts):
+        auth = _step_by_name(job["steps"], "Writer SA")
+        assert auth["with"]["service_account"] == "${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}"
+        assert job["environment"] == "${{ matrix.github_environment }}"
+        assert job["permissions"] == {"contents": "read", "id-token": "write"}
+        assert job["strategy"]["fail-fast"] is False
+
+    assert simulate["needs"] == "discover-games"
+    simulate_step = _step_by_name(simulate["steps"], "Append missing days")
+    assert "-m scripts.simulate_daily_game_data" in simulate_step["run"]
+    assert simulate_step["env"]["GAME_ID"] == "${{ matrix.game_id }}"
+
+    assert forecasts["needs"] == ["discover-games", "build-core-marts"]
+    assert "needs.build-core-marts.result == 'success'" in forecasts["if"]
+    train_step = _step_by_name(forecasts["steps"], "Train and score")
+    assert "scripts/train_and_score_bqml.py" in train_step["run"]
+    test_step = _step_by_name(forecasts["steps"], "Test ML output")
+    assert "--select source:analytics_marts_ml+" in test_step["run"]
+    assert "--target prod" in test_step["run"]
 
 
 def test_dbt_parse_accepts_aether_chronicle_game_id_var(tmp_path: Path) -> None:
