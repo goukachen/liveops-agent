@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
+from google.api_core.exceptions import Forbidden, NotFound
 
 from scripts import train_and_score_bqml as bqml
 
@@ -303,6 +304,109 @@ def test_run_bqml_pipeline_executes_all_jobs_in_order_and_collects_summaries(
     assert "0.8821" in stdout
     assert "Critical: 35 players" in stdout
     assert "2026-12-01 | dau" in stdout
+
+
+def _executed_sqls(client: MagicMock) -> list[str]:
+    return [call.args[0] for call in client.query.call_args_list]
+
+
+def _trains_churn_model(sql: str) -> bool:
+    return "create or replace model" in sql.lower() and bqml.CHURN_MODEL_NAME in sql
+
+
+def _mock_pipeline_client() -> MagicMock:
+    client = MagicMock()
+    client.query.side_effect = lambda *_args, **_kwargs: _make_query_job()
+    return client
+
+
+def test_if_missing_reuses_existing_churn_model_but_refreshes_scores_and_forecasts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An existing churn model is not retrained; every other step still runs."""
+    client = _mock_pipeline_client()
+
+    result = bqml.run_bqml_pipeline(
+        project_id=DUMMY_PROJECT_ID, client=client, churn_training="if-missing"
+    )
+
+    client.get_model.assert_called_once_with(
+        f"{DUMMY_PROJECT_ID}.staging.bqml_player_churn_classifier"
+    )
+    sqls = _executed_sqls(client)
+    assert len(sqls) == 7
+    assert not any(_trains_churn_model(sql) for sql in sqls)
+    assert result["churn_model_trained"] is False
+    assert result["executed_steps"] == [
+        "evaluate_churn_classifier",
+        "score_player_churn",
+        "train_kpi_dau_arima",
+        "train_kpi_revenue_arima",
+        "score_kpi_forecast_and_anomalies",
+        "summarize_churn_risk_tiers",
+        "summarize_kpi_anomalies",
+    ]
+    assert "Reusing existing churn classifier" in capsys.readouterr().out
+
+
+def test_if_missing_trains_churn_model_when_absent() -> None:
+    """A new game without a churn model gets one trained on its first run."""
+    client = _mock_pipeline_client()
+    client.get_model.side_effect = NotFound("no such model")
+
+    result = bqml.run_bqml_pipeline(
+        project_id=DUMMY_PROJECT_ID, client=client, churn_training="if-missing"
+    )
+
+    sqls = _executed_sqls(client)
+    assert len(sqls) == 8
+    assert _trains_churn_model(sqls[0])
+    assert result["churn_model_trained"] is True
+
+
+def test_if_missing_does_not_train_when_model_lookup_fails() -> None:
+    """Only a confirmed NotFound may trigger the expensive training."""
+    client = _mock_pipeline_client()
+    client.get_model.side_effect = Forbidden("denied")
+
+    with pytest.raises(Forbidden):
+        bqml.run_bqml_pipeline(
+            project_id=DUMMY_PROJECT_ID, client=client, churn_training="if-missing"
+        )
+    client.query.assert_not_called()
+
+
+def test_default_always_trains_churn_model_without_lookup() -> None:
+    """Callers such as the self-service UI keep training on every explicit request."""
+    client = _mock_pipeline_client()
+
+    result = bqml.run_bqml_pipeline(project_id=DUMMY_PROJECT_ID, client=client)
+
+    client.get_model.assert_not_called()
+    assert _trains_churn_model(_executed_sqls(client)[0])
+    assert result["churn_model_trained"] is True
+
+
+def test_invalid_churn_training_mode_is_rejected() -> None:
+    client = _mock_pipeline_client()
+    with pytest.raises(ValueError, match="churn_training"):
+        bqml.run_bqml_pipeline(
+            project_id=DUMMY_PROJECT_ID, client=client, churn_training="sometimes"
+        )
+    client.query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [([], "always"), (["--churn-training", "if-missing"], "if-missing")],
+)
+def test_cli_passes_churn_training_mode(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], expected: str
+) -> None:
+    run = MagicMock()
+    monkeypatch.setattr(bqml, "run_bqml_pipeline", run)
+    bqml.main(["--project-id", DUMMY_PROJECT_ID, *argv])
+    assert run.call_args.kwargs["churn_training"] == expected
 
 
 def test_cli_dry_run_without_project_id_prints_sql_and_exits_0(

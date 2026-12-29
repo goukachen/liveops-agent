@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
 DEFAULT_MODEL_DATASET = "staging"
@@ -33,6 +34,13 @@ DRY_RUN_FALLBACK_PROJECT_ID = "example-project"
 CHURN_MODEL_NAME = "bqml_player_churn_classifier"
 CHURN_SCORES_TABLE = "mart_ml_player_churn_scores"
 KPI_FORECAST_TABLE = "mart_ml_kpi_forecast"
+CHURN_TRAIN_STEP = "train_churn_classifier"
+
+# Boosted-tree training dominates the pipeline's BigQuery cost, so scheduled runs
+# reuse the existing model ("if-missing") and only retrain on request ("always").
+CHURN_TRAINING_ALWAYS = "always"
+CHURN_TRAINING_IF_MISSING = "if-missing"
+CHURN_TRAINING_MODES: tuple[str, ...] = (CHURN_TRAINING_ALWAYS, CHURN_TRAINING_IF_MISSING)
 
 ARIMA_METRIC_MODELS: dict[str, str] = {
     "dau": "bqml_kpi_dau_arima",
@@ -777,11 +785,29 @@ def _execute_query(
     return [_row_to_dict(row) for row in result]
 
 
+def _should_train_churn_model(
+    client: bigquery.Client,
+    config: BqmlPipelineConfig,
+    churn_training: str,
+) -> bool:
+    """Decide whether to train; only a confirmed NotFound counts as a missing model."""
+    if churn_training == CHURN_TRAINING_ALWAYS:
+        return True
+    model_id = f"{config.project_id}.{config.model_dataset}.{CHURN_MODEL_NAME}"
+    try:
+        model = client.get_model(model_id)
+    except NotFound:
+        print("      Churn classifier not found; training it now.")
+        return True
+    print(f"[1/6] Reusing existing churn classifier (trained at {model.created}).")
+    return False
+
+
 def build_pipeline_sql_steps(config: BqmlPipelineConfig) -> list[tuple[str, str]]:
     """Construct all ordered SQL statements for the BQML pipeline."""
     return [
         (
-            "train_churn_classifier",
+            CHURN_TRAIN_STEP,
             build_churn_training_sql(
                 project_id=config.project_id,
                 model_dataset=config.model_dataset,
@@ -861,8 +887,17 @@ def run_bqml_pipeline(
     model_version: str = DEFAULT_MODEL_VERSION,
     client: bigquery.Client | None = None,
     dry_run: bool = False,
+    churn_training: str = CHURN_TRAINING_ALWAYS,
 ) -> dict[str, Any]:
-    """Run (or dry-run) the full BQML churn and KPI forecasting pipeline."""
+    """Run (or dry-run) the full BQML churn and KPI forecasting pipeline.
+
+    With ``churn_training="if-missing"`` an existing churn model is reused; scoring and
+    KPI forecasting still run every time.
+    """
+    if churn_training not in CHURN_TRAINING_MODES:
+        raise ValueError(
+            f"churn_training must be one of {CHURN_TRAINING_MODES}, got '{churn_training}'."
+        )
     _validate_forecast_windows(horizon_days=horizon_days, lookback_days=lookback_days)
     config = BqmlPipelineConfig(
         project_id=_validate_identifier(project_id, "project_id", allow_hyphen=True),
@@ -881,6 +916,8 @@ def run_bqml_pipeline(
             f"(project_id={config.project_id}, model_dataset={config.model_dataset}, "
             f"marts_dataset={config.marts_dataset}, location={config.location}):"
         )
+        if churn_training == CHURN_TRAINING_IF_MISSING:
+            print(f"[DRY-RUN] {CHURN_TRAIN_STEP} runs only if the churn model does not exist.")
         for idx, (step_name, sql) in enumerate(steps, start=1):
             print(f"\n-- Step {idx}: {step_name} --\n{sql};")
         return {
@@ -890,6 +927,7 @@ def run_bqml_pipeline(
             "marts_dataset": config.marts_dataset,
             "location": config.location,
             "model_version": config.model_version,
+            "churn_model_trained": False,
             "executed_steps": [name for name, _ in steps],
             "sql_statements": dict(steps),
             "evaluation_metrics": {},
@@ -903,9 +941,11 @@ def run_bqml_pipeline(
     )
     step_map = dict(steps)
 
-    # 1. Train churn classifier
-    print("[1/6] Training churn classifier model...")
-    _execute_query(bq_client, step_map["train_churn_classifier"], config.location)
+    # 1. Train churn classifier (or reuse the existing one)
+    train_churn = _should_train_churn_model(bq_client, config, churn_training)
+    if train_churn:
+        print("[1/6] Training churn classifier model...")
+        _execute_query(bq_client, step_map[CHURN_TRAIN_STEP], config.location)
 
     # 2. Out-of-time evaluation
     print("[2/6] Evaluating churn classifier (out-of-time max_date - 7d)...")
@@ -956,7 +996,8 @@ def run_bqml_pipeline(
         "marts_dataset": config.marts_dataset,
         "location": config.location,
         "model_version": config.model_version,
-        "executed_steps": [name for name, _ in steps],
+        "churn_model_trained": train_churn,
+        "executed_steps": [name for name, _ in steps if train_churn or name != CHURN_TRAIN_STEP],
         "evaluation_metrics": evaluation_metrics,
         "churn_tier_summary": churn_tier_summary,
         "kpi_anomalies": kpi_anomalies,
@@ -1019,6 +1060,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Model version tag written to scoring marts (default: {DEFAULT_MODEL_VERSION}).",
     )
     parser.add_argument(
+        "--churn-training",
+        choices=CHURN_TRAINING_MODES,
+        default=CHURN_TRAINING_ALWAYS,
+        help=(
+            "Retrain the churn model every run ('always') or reuse an existing one "
+            f"('if-missing') (default: {CHURN_TRAINING_ALWAYS})."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print generated BigQuery ML SQL statements without calling BigQuery.",
@@ -1065,6 +1115,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             lookback_days=args.lookback_days,
             model_version=args.model_version,
             dry_run=args.dry_run,
+            churn_training=args.churn_training,
         )
     except Exception as exc:
         print(f"Error running BigQuery ML pipeline: {exc}", file=sys.stderr)

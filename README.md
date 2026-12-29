@@ -8,7 +8,7 @@
 [![Tooling](https://img.shields.io/badge/Tooling-uv_%2B_pre--commit_%2B_Compose-261230)](pyproject.toml)
 [![AI Agent](https://img.shields.io/badge/AI_Agent-Bounded_ReAct_%28Multi--Provider_%7C_BYOK%29-00A67E)](ai_demo/react_liveops_agent.py)
 [![MCP Server](https://img.shields.io/badge/MCP-6_Tools_%2B_3_Resources_%28stdio%2FHTTP%29-4A154B)](mcp_server/)
-[![Tests](https://img.shields.io/badge/Tests-206_dbt_%2B_750_pytest_%2B_31_AI_Eval-2EA44F)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-206_dbt_%2B_758_pytest_%2B_31_AI_Eval-2EA44F)](tests/)
 [![CI/CD](https://img.shields.io/badge/CI%2FCD-6_GitHub_Actions_Workflows_%2B_Slim_CI-2088FF?logo=githubactions)](.github/workflows/ci_dbt_slim.yml)
 
 ### 30 秒でわかる概要
@@ -42,7 +42,7 @@
 | **データレイク & DWH** | Google Cloud Storage / BigQuery (`asia-northeast1`) | `raw_data_lake`・`ai_workspace`・`dbt_artifacts` バケット、`raw_game_ops` / `raw_market` / `staging` / `analytics_marts` ＋ `dev_<DBT_USER>_*`・`ci_pr_<PR>_*` 分離データセット |
 | **データ取り込み・ELT・セマンティック層・BQML** | `dbt-bigquery`, `scripts/ingest_jp_appstore_ranking.py`, `scripts/train_and_score_bqml.py`, `scripts/generate_synthetic_game_data.py` | App Store Top 20 の `$YYYYMMDD` `WRITE_TRUNCATE` 無 DML 冪等ロード（一時障害リトライ対応）、4 層 dbt モデリング（`dim_games` / `dim_fx_rates` / `fct_game_events` / `var('game_id')` 透過 / SCD2 スナップショット / 6 契約保護モデル / **206** 品質テスト）、**dbt Semantic Layer**（`metricflow_time_spine.sql` / `semantic_models.yml` / `metrics.yml`）、`BOOSTED_TREE_CLASSIFIER` 7 日離脱予測 & `ARIMA_PLUS` 異常検知・予測（BYOC は任意トグル＋セルフサービス学習対応） |
 | **生成 AI・MCP・アラート通知・FinOps** | Cloud Run v2 (`min=0`, IAM 認証 + OIDC IAM 保護 MCP) / Docker Compose / FastMCP (`mcp_server/`) / Streamlit 1.68 (`[auth]`) / `httpx` / Gemini (`google-genai`) + OpenAI 互換（DeepSeek / OpenAI / OpenRouter / Custom） | 制御付き ReAct エージェント（**6 ツール**・100MB 課金上限・45 秒制御・**迎合防止プロンプト**・**二重ビュー `APP_EDITION`**・**バックグラウンド非同期実行**）、`@st.dialog` セルフサービス **BYOC / オプション BQML / KB-only**、Google OIDC 認証＆統合 UI メンバー・Root 管理者管理（[`auth.py`](ai_demo/auth.py) / [`access_control_store.py`](ai_demo/access_control_store.py) / [`access_control_view.py`](ai_demo/access_control_view.py) / [`tenant_registry_store.py`](ai_demo/tenant_registry_store.py)）、独立読み取り専用 **MCP Server**（[`mcp_server/`](mcp_server/)）＆[`mcp_client.py`](ai_demo/mcp_client.py)、メモリ限定 **BYOK**＋`_SafeLlmHttpTransport`（SSRF 対策）、マルチチャネル PII マスク済みアラート通知（[`notifier.py`](ai_demo/notifier.py)）、構造化観測ログ＆日次クォータ遮断＆**7 日コストランキング**（[`observability.py`](ai_demo/observability.py)） |
-| **開発基盤・品質ゲート・AI Eval・CI/CD** | `uv` (`pyproject.toml`, `uv.lock`), `pre-commit`, `scripts/pre_review_check.py`, `evals/run_eval.py`, GitHub Actions (**6 Workflows**), `pytest` (**750**件) | Lint / 単体 / **オフライン AI Eval ゲート（31/31）**（[`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml)）、**手動ライブ LLM 評価**（[`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)）、Slim CI `--defer` ＋ LLM SQL レビュー（[`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)）、PR 終了＆72h 超過 CI データセット自動削除（[`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml)）、日次自動チェック＋アラート通知＋HITL KB PR（[`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)）、**手動 OIDC Cloud Run デプロイ**（[`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)） |
+| **開発基盤・品質ゲート・AI Eval・CI/CD** | `uv` (`pyproject.toml`, `uv.lock`), `pre-commit`, `scripts/pre_review_check.py`, `evals/run_eval.py`, GitHub Actions (**6 Workflows**), `pytest` (**758**件) | Lint / 単体 / **オフライン AI Eval ゲート（31/31）**（[`ci_lint_and_unit.yml`](.github/workflows/ci_lint_and_unit.yml)）、**手動ライブ LLM 評価**（[`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml)）、Slim CI `--defer` ＋ LLM SQL レビュー（[`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml)）、PR 終了＆72h 超過 CI データセット自動削除（[`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml)）、日次自動チェック＋アラート通知＋HITL KB PR（[`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml)）、**手動 OIDC Cloud Run デプロイ**（[`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)） |
 
 ### 製品画面プレビュー
 
@@ -93,7 +93,7 @@ flowchart LR
     end
 
     subgraph AUTOMATION["5. 6本の GitHub Actions CI/CD・AI Eval・日次自動チェック＆アラート・Cloud Run CD"]
-        CI_LINT["ci_lint_and_unit.yml (pre-commit + 750 pytest + 31 Offline AI Eval + TF + Gitleaks + Docker)"]
+        CI_LINT["ci_lint_and_unit.yml (pre-commit + 758 pytest + 31 Offline AI Eval + TF + Gitleaks + Docker)"]
         EVAL_LIVE["eval_live_manual.yml (workflow_dispatch: Live Gemini / DeepSeek Eval + Step Summary)"]
         CI_SLIM["ci_dbt_slim.yml (state:modified+ --defer + llm_sql_reviewer.py)"]
         CI_CLEAN["ci_dbt_cleanup.yml (PR Close + Daily 72h cleanup_ci_datasets.py)"]
@@ -136,8 +136,8 @@ flowchart LR
     EVAL_LIVE -.->|"Manual Live LLM Eval"| LLM_ROUTER
     SA_CI -.->|"OIDC / WIF"| CI_SLIM
     SA_CI -.->|"OIDC / WIF"| CI_CLEAN
-    SA_DBT -.->|"OIDC / WIF (Job 1)"| DAILY
-    SA_AI -.->|"OIDC / WIF (Job 2)"| DAILY
+    SA_DBT -.->|"OIDC / WIF (Job 1-4)"| DAILY
+    SA_AI -.->|"OIDC / WIF (Job 5)"| DAILY
 ```
 
 ---
@@ -179,7 +179,7 @@ liveops-agent/
 │       ├── eval_live_manual.yml                         # 手動実行 (workflow_dispatch): Gemini / DeepSeek ライブ AI Eval + Artifact + Step Summary
 │       ├── ci_dbt_slim.yml                              # PR: Matrix 検出 + dbt Slim CI (--defer) + LLM SQL Governance Review
 │       ├── ci_dbt_cleanup.yml                           # PR Close & 日次 03:00 JST: 72h 超過 ci_pr_* データセット自動削除
-│       ├── daily_liveops_report.yml                     # 日次 09:00 JST: 合成データ追記 + 自動チェック + ML 再学習 + アラート通知 + HITL KB PR
+│       ├── daily_liveops_report.yml                     # 日次 09:00 JST: 合成データ追記 + 自動チェック + ML 予測更新 + アラート通知 + HITL KB PR
 │       └── deploy_cloud_run.yml                         # 手動実行 (workflow_dispatch): OIDC キーレス Cloud Run ビルド＆ロールアウト
 ├── games/
 │   ├── registry.yaml                                    # 非機密マルチゲーム登録台帳（chrono_quest / aether_chronicle）
@@ -403,7 +403,7 @@ liveops-agent/
 
 ## 5. データ品質ゲート・セマンティック層・BigQuery ML・AI Eval
 
-本基盤では、マート層へ汚染データを流さないために **計 206 件の dbt テスト**（汎用スキーマ / ソース / スナップショットテスト **202 件**、およびカスタムビジネスルール SQL テスト **4 件**）と主要 Mart・タイムスパインの `contract: {enforced: true}` を品質ゲートとして実装しています。さらに、**dbt Semantic Layer**（[`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql)・[`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml)・[`metrics.yml`](dbt_project/models/marts/metrics.yml)）で統一指標定義をコード化し、[`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) による BigQuery ML 学習・推論、**637 件の全量オフライン `pytest` 単体テスト**、および **31 件の黄金 AI 評価スイート（[`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)、`--tier full` 31 件 / `--tier smoke` 15 件・迎合防止 `anti_sycophancy` レッドチーム 2 件・Numeric Grounding Scorer）**で BI・AI エージェントの精度と安全性を自動検証しています。
+本基盤では、マート層へ汚染データを流さないために **計 206 件の dbt テスト**（汎用スキーマ / ソース / スナップショットテスト **202 件**、およびカスタムビジネスルール SQL テスト **4 件**）と主要 Mart・タイムスパインの `contract: {enforced: true}` を品質ゲートとして実装しています。さらに、**dbt Semantic Layer**（[`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql)・[`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml)・[`metrics.yml`](dbt_project/models/marts/metrics.yml)）で統一指標定義をコード化し、[`scripts/train_and_score_bqml.py`](scripts/train_and_score_bqml.py) による BigQuery ML 学習・推論、**758 件の全量オフライン `pytest` 単体テスト**、および **31 件の黄金 AI 評価スイート（[`evals/run_eval.py`](evals/run_eval.py) + [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml)、`--tier full` 31 件 / `--tier smoke` 15 件・迎合防止 `anti_sycophancy` レッドチーム 2 件・Numeric Grounding Scorer）**で BI・AI エージェントの精度と安全性を自動検証しています。
 
 | 品質・ML・AI Eval コンポーネント | 実装場所 | 検証内容・設計ポイント |
 | :--- | :--- | :--- |
@@ -413,7 +413,7 @@ liveops-agent/
 | **dbt セマンティック指標層** | [`metricflow_time_spine.sql`](dbt_project/models/marts/metricflow_time_spine.sql), [`semantic_models.yml`](dbt_project/models/marts/semantic_models.yml), [`metrics.yml`](dbt_project/models/marts/metrics.yml), [`semantic_layer.py`](ai_demo/semantic_layer.py) | 3 セマンティックモデル（`daily_kpi_metrics`, `game_events_metrics`, `player_churn_metrics`）＆ 8 KPI 指標（`dau`, `paying_users`, `total_revenue_jpy`, `arppu_jpy`, `payer_conversion_rate`, `stage_fail_rate`, `high_risk_churn_players`, `avg_ltv_jpy`）を `SAFE_DIVIDE` + `NULLIF` 契約で統一 |
 | **BigQuery ML 離脱予測＆KPI 予測** | [`train_and_score_bqml.py`](scripts/train_and_score_bqml.py) | 時間リーク防止のローリングカットオフ（OOT 分割）付き `BOOSTED_TREE_CLASSIFIER` + `ML.EXPLAIN_PREDICT`、`ARIMA_PLUS`（`holiday_region='JP'`）による 95% 異常検知＆7日予測 |
 | **AI Eval 黄金評価スイート（31件 / Smoke 15件）** | [`liveops_eval_cases.yaml`](evals/datasets/liveops_eval_cases.yaml), [`run_eval.py`](evals/run_eval.py) | 4 カテゴリ（`sql_governance`: 8 / `security_redteam`: 6 / `react_orchestration`: 13（うち迎合防止 `anti_sycophancy` レッドチーム **2** 件） / `multi_tenant_isolation`: 4）× 3 言語（`ja` / `zh` / `en`）。`score_numeric_grounding()` による数値根拠検証、SQL 欠落プレフィックス自己修復・タイムアウト縮退・間接プロンプト注入隔離・誤前提反証を含み、`--mode offline`・`--tier {full,smoke}`・`--mode live` でサニタイズ済み `reports/eval_report.json`・`reports/eval_report.md` を出力 |
-| **オフライン `pytest` 単体テスト（750件 / 41ファイル）** | [`tests/`](tests/) | Terraform 構造＆Cloud Run IaC、ゲーム登録台帳、`dev`/`ci`/`prod` 分離、SCD2/Contract、Semantic Layer、MCP Server・アダプタ、OIDC RBAC、統合 UI 権限管理、非同期 Copilot、BYOC/BQML セルフサービス、二重ビュー＆迎合防止、多プロバイダ BYOK＆SSRF 対策＆日次クォータ、マルチチャネル通知、FinOps 可観測性・UI、クロステナント隔離、App Store RSS リトライ耐性、AI Eval、[`pre_review_check.py`](scripts/pre_review_check.py) を網羅 |
+| **オフライン `pytest` 単体テスト（758件 / 41ファイル）** | [`tests/`](tests/) | Terraform 構造＆Cloud Run IaC、ゲーム登録台帳、`dev`/`ci`/`prod` 分離、SCD2/Contract、Semantic Layer、MCP Server・アダプタ、OIDC RBAC、統合 UI 権限管理、非同期 Copilot、BYOC/BQML セルフサービス、二重ビュー＆迎合防止、多プロバイダ BYOK＆SSRF 対策＆日次クォータ、マルチチャネル通知、FinOps 可観測性・UI、クロステナント隔離、App Store RSS リトライ耐性、AI Eval、[`pre_review_check.py`](scripts/pre_review_check.py) を網羅 |
 
 ### 品質ゲート検証証跡
 
@@ -512,7 +512,7 @@ LiveOps Agent V2 では、業務利用者の体験向上・分析の客観性・
    - **Job 1 (`simulate-game-data`, `dbt-runner` WIF)**：`games/<game_id>/config.yaml` で `simulation.enabled: true` のゲームに限り、[`simulate_daily_game_data.py`](scripts/simulate_daily_game_data.py) が前日（JST）までの欠損日を合成データで補完。日ごとに 1 トランザクションで確定するため、再実行しても重複しません。失敗しても後続ジョブは継続します。
    - **Job 2 (`ingest-and-transform-market`, `dbt-runner` WIF, `if: !cancelled()`)**：[`ingest_jp_appstore_ranking.py`](scripts/ingest_jp_appstore_ranking.py) で日次冪等ロード → `dbt run --target prod --select +fct_jp_appstore_daily_ranking` → `dbt test --target prod --select fct_jp_appstore_daily_ranking` → `dbt snapshot --target prod` を実行。
    - **Job 3 (`build-core-marts`, `dbt-runner` WIF, `if: !cancelled()`)**：`dbt build --target prod --exclude tag:raw_mock_seed source:analytics_marts_ml+` で KPI・イベント・離脱コンテキストを毎日再構築＆テスト（Job 2 が失敗しても実行）。Job 2・3 がともに成功した場合のみ、最新の `manifest.json` を GCS `dbt_artifacts` バケットへアップロード（翌日の Slim CI `--defer` 用ベースライン更新）。
-   - **Job 4 (`refresh-ml-forecasts`, `dbt-runner` WIF)**：Job 3 の成功後に [`train_and_score_bqml.py`](scripts/train_and_score_bqml.py) で離脱スコアと KPI 予測を毎日再学習・更新し、ML テーブルをテスト。失敗時は前回の予測を維持します。
+   - **Job 4 (`refresh-ml-forecasts`, `dbt-runner` WIF)**：Job 3 の成功後に [`train_and_score_bqml.py`](scripts/train_and_score_bqml.py) で離脱スコアと KPI 予測を毎日更新し、ML テーブルをテスト。BigQuery ML 費用の大半を占める離脱モデルの学習は既存モデルを再利用し（`--churn-training if-missing`、モデル未作成時のみ自動学習）、手動実行で `retrain_churn_model` をオンにした場合だけ再学習します。失敗時は前回の予測を維持します。
    - **Job 5 (`daily-liveops-report`, `ai-agent-reader` WIF, `if: !cancelled()`)**：[`daily_report_agent.py`](ai_demo/daily_report_agent.py) が `GAME_ID` に応じた鮮度ゲート・ML コンテキスト・KPI 深掘り・日本語日報生成・30日 Artifact 保存・**Step E マルチチャネル PII マスク済みアラート通知（[`notifier.py`](ai_demo/notifier.py)：Slack / Discord / Teams / Generic）**を実施し、再現性の高い知見があれば `games/<game_id>/knowledge_base/internal_docs/auto_insights_log.md`（初期テナントは [`auto_insights_log.md`](games/chrono_quest/knowledge_base/internal_docs/auto_insights_log.md)）への Append-Only HITL PR（`peter-evans/create-pull-request@v6`）を自動起票します。
 6. **[`.github/workflows/deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml)**（`workflow_dispatch` 手動トリガー専用・最小権限 `contents: read` + `id-token: write`）
    - [`games/registry.yaml`](games/registry.yaml) から対象テナント（`enabled: true`）を検証し、キーレス OIDC（`cloud-run-deployer` SA）で Docker イメージを東京 Artifact Registry へプッシュ後、`liveops-mcp-server`（OIDC IAM 認証・`mcp_server_ingress` 設定可）および `liveops-agent-ui`（IAM 認証・`allUsers` 禁止）をロールアウト更新します。
@@ -664,7 +664,7 @@ gcloud run services proxy liveops-agent-ui --region=asia-northeast1 --project="$
 | [`eval_live_manual.yml`](.github/workflows/eval_live_manual.yml) | Manual (`workflow_dispatch`) | `uv sync --frozen --only-group agent --no-dev` → `evals/run_eval.py --mode live`（`tier=smoke\|full`, `provider=gemini\|deepseek`, `min_pass_rate=0.85`, 最小権限 `contents: read`）→ `reports/eval_report.*` Artifact 保存＆`$GITHUB_STEP_SUMMARY` 出力 |
 | [`ci_dbt_slim.yml`](.github/workflows/ci_dbt_slim.yml) | dbt/SQL/YAML/Registry 変更 PR / Manual | `discover-games` → `dbt-slim-ci`（`dbt-ci` WIF で `manifest.json` 取得し `state:modified+ --defer --exclude tag:raw_mock_seed`、未存在時は全量ビルド）＋ `llm-sql-review`（`LLM_PROVIDER=gemini\|deepseek` で `LLM SQL Governance Review` 投稿） |
 | [`ci_dbt_cleanup.yml`](.github/workflows/ci_dbt_cleanup.yml) | PR Close / Daily `03:00 JST` / Manual | `dbt-ci` WIF で [`scripts/cleanup_ci_datasets.py`](scripts/cleanup_ci_datasets.py) 実行（PR 終了時は `ci_pr_<N>_*`、定時は **72h 超過**の残留 CI データセットを安全削除） |
-| [`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml) | Daily `09:00 JST` / Manual | Job 1（`dbt-runner`）で合成データ追記 → Job 2（`dbt-runner`）で市場データ取得・`dbt run/test/snapshot` → Job 3（`dbt-runner`）でコアマートの `dbt build`・`manifest.json` 更新 → Job 4（`dbt-runner`）で BigQuery ML 再学習 → Job 5（`ai-agent-reader`）で日次レポート生成・**Step E アラート通知（Slack/Discord/Teams/Generic）**＆HITL KB PR 起票 |
+| [`daily_liveops_report.yml`](.github/workflows/daily_liveops_report.yml) | Daily `09:00 JST` / Manual | Job 1（`dbt-runner`）で合成データ追記 → Job 2（`dbt-runner`）で市場データ取得・`dbt run/test/snapshot` → Job 3（`dbt-runner`）でコアマートの `dbt build`・`manifest.json` 更新 → Job 4（`dbt-runner`）で離脱スコア・KPI 予測更新（離脱モデルの再学習は手動実行の `retrain_churn_model` のみ） → Job 5（`ai-agent-reader`）で日次レポート生成・**Step E アラート通知（Slack/Discord/Teams/Generic）**＆HITL KB PR 起票 |
 | [`deploy_cloud_run.yml`](.github/workflows/deploy_cloud_run.yml) | Manual (`workflow_dispatch`) | `games/registry.yaml` 検証 → `cloud-run-deployer` OIDC で東京 Artifact Registry へプッシュ → `liveops-mcp-server`（OIDC IAM 認証）＆`liveops-agent-ui`（IAM 認証）を安全にロールアウト |
 
 ---

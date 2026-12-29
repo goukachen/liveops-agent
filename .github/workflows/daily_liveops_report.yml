@@ -5,6 +5,11 @@ on:
     # 每天日本时间 09:00 JST (UTC 00:00) 自动巡检
     - cron: '0 0 * * *'
   workflow_dispatch:
+    inputs:
+      retrain_churn_model:
+        description: '離脱予測モデルを再学習する（BigQuery ML の課金あり。通常はオフ）'
+        type: boolean
+        default: false
 
 # 避免定时与手动运行同时写入同一游戏的数据
 concurrency:
@@ -251,7 +256,8 @@ jobs:
             dbt_project/target/manifest.json \
             "gs://${GCP_PROJECT_ID}-${GAME_SLUG}-dbt-artifacts/prod/manifest.json"
 
-  # Job 4：基于最新 KPI 重训并刷新 BigQuery ML 流失评分与 KPI 预测；失败时保留上一次预测
+  # Job 4：基于最新 KPI 刷新 BigQuery ML 流失评分与 KPI 预测；失败时保留上一次预测。
+  # 流失模型训练费用高：定时运行复用已有模型（不存在时才训练），仅手动勾选 retrain_churn_model 时重训
   refresh-ml-forecasts:
     name: Refresh ML Forecasts (${{ matrix.display_name }})
     needs: [discover-games, build-core-marts]
@@ -289,7 +295,8 @@ jobs:
       - name: Train and score BigQuery ML models
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-        run: uv run --no-sync python scripts/train_and_score_bqml.py
+          CHURN_TRAINING: ${{ inputs.retrain_churn_model && 'always' || 'if-missing' }}
+        run: uv run --no-sync python scripts/train_and_score_bqml.py --churn-training "${CHURN_TRAINING}"
 
       - name: Test ML output tables
         env:

@@ -202,6 +202,8 @@
      --vars "{\"game_id\": \"${GAME_ID}\"}"
 
    # 3. BigQuery ML モデルの学習・推論と ML テスト検証
+   #    （以後の日次実行は離脱モデルを再利用。再学習は daily_liveops_report.yml の手動実行で
+   #     retrain_churn_model をオンにする。離脱モデルの特徴量を変更した場合も再学習が必要）
    uv run python scripts/train_and_score_bqml.py --project-id "$GCP_PROJECT_ID"
    uv run dbt test --profiles-dir dbt_project/profiles --project-dir dbt_project \
      --target prod --select source:analytics_marts_ml+ --vars "{\"game_id\": \"${GAME_ID}\"}"
