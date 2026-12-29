@@ -685,6 +685,23 @@ def test_daily_workflow_simulates_data_first_and_refreshes_forecasts() -> None:
     assert "--target prod" in test_step["run"]
 
 
+def test_daily_workflow_retrains_churn_model_only_on_manual_request() -> None:
+    """Scheduled runs reuse the churn model; the manual checkbox forces retraining."""
+    wf = _load_yaml(WORKFLOWS_DIR / "daily_liveops_report.yml")
+    on_block = _workflow_on_block(wf)
+    assert on_block["schedule"] == [{"cron": "0 0 * * *"}]
+    retrain = on_block["workflow_dispatch"]["inputs"]["retrain_churn_model"]
+    assert retrain["type"] == "boolean"
+    assert retrain["default"] is False
+
+    train_step = _step_by_name(wf["jobs"]["refresh-ml-forecasts"]["steps"], "Train and score")
+    # `inputs` is empty on schedule, so the expression falls back to if-missing.
+    assert train_step["env"]["CHURN_TRAINING"] == (
+        "${{ inputs.retrain_churn_model && 'always' || 'if-missing' }}"
+    )
+    assert '--churn-training "${CHURN_TRAINING}"' in train_step["run"]
+
+
 def test_dbt_parse_accepts_aether_chronicle_game_id_var(tmp_path: Path) -> None:
     """Verify credential-free dbt parse succeeds when --vars overrides game_id."""
     profiles_dir = tmp_path / "profiles"

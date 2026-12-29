@@ -76,7 +76,7 @@
 
 ## Next Step（下次开局直接执行）
 
-0. **每日模拟数据上线（分支 `feat/daily-synthetic-data`）**：设计见 `docs/superpowers/specs/2026-12-26-daily-synthetic-data-design.md`。PR 合并后、首次运行前，先备份两个项目 `raw_game_ops` 的 4 张原始表（保留 30 天），再从 `main` 手动触发 `daily_liveops_report.yml`，核对 KPI 最新日期为昨日、补齐前的历史 KPI 不变。
+0. **流失模型改为按需训练（分支 `feat/on-demand-churn-training`）**：`[已编写未验证]`（离线测试通过，合并后尚未在线上运行）。每日模拟数据（PR #61）已于 2026-12-28 首次线上运行成功。日报默认复用已有流失模型，只更新评分与 KPI 预测；模型不存在时自动训练。PR 合并后，核对下一次定时日报的 `refresh-ml-forecasts` 日志出现 `Reusing existing churn classifier`。演示前几天，或修改流失特征后，从 `main` 重训一次：`gh workflow run daily_liveops_report.yml --ref main -f retrain_churn_model=true`。
 
 1. **审阅并合入本次文档日语化分支**：完成分支 `docs/japanese-docs-and-local-only-zh` PR 审阅并合并至 `main`，本地同步：
    ```powershell
