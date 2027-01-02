@@ -30,3 +30,9 @@ A single client-side crash in the STG_12 boss encounter (Phase 2 / post-ultimate
 - **Evidence Metrics**: 2026-12-04: DAU 427 (vs 338 on 12-03), CS tickets 23 (vs 16), STG_12 fail rate 0.7273 (40/55), STG_08 0.6486 (24/37), STG_10 0.5357 (15/28); High-risk VIPs with STG_12 bug_report across iOS/Android/PC and JP/KR/US/TW; top LTV examples U00174 (334,749.48 JPY), U00303 (304,214.67 JPY), U01469 (298,591.57 JPY); Android/KR high-risk avg LTV 67,989.58 JPY.
 
 On 2026-12-04, a cross-platform STG_12 boss-crash bug produced a 0.7273 stage fail rate (40/55) and coincided with CS tickets rising to 23 from 16, with multiple high-LTV VIPs filing bug_reports across iOS/Android/PC and JP/KR/US/TW. The concentration of high-value players (e.g., 334,749.48 JPY and 304,214.67 JPY LTV) in the affected cohort elevates churn risk and should trigger P0 QA escalation plus immediate VIP compensation. Future LiveOps should treat stage-level fail-rate spikes above 0.5 combined with bug_report CS surges as an early-warning signal for client-side crash regressions.
+## [2027-01-02] STG_15におけるクラッシュ・フリーズ系不具合の多発と高LTV層CSチケット集中
+- **Category**: `anomaly_postmortem`
+- **Confidence**: `0.82`
+- **Evidence Metrics**: 2027-01-01のDAU 417、課金ユーザー数 33、総売上 132,499.92 JPY、ARPPU 4,015.15 JPY。ドリルダウン（2026-12-26〜2027-01-01）でSTG_15は試行3,985回・失敗709回・失敗率0.1779（最新日0.1532）と絶対試行数・失敗件数が他ステージを圧倒。High-risk CSチケット29件のうち多数がSTG_15に集中し、クラッシュ／フリーズ系bug_reportが反復報告されている。フォーカスステージではSTG_10失敗率0.5676（84/148）、STG_08 0.5631（165/293）、STG_12 0.5294（81/153、最新日0.6000）と警戒ライン0.50を超過。
+
+STG_15は失敗率単体こそ0.1779と低いものの、試行数3,985回・失敗709回と絶対量が他ステージを圧倒し、High-risk CSチケットの集中先と一致している。クラッシュ・フリーズ系のbug_reportが反復報告されており、難易度要因ではなくクライアント不具合（特にiOS/Androidのメモリ・フレームレート関連）が主因と推察される。高LTV層の離脱リスクに直結するため、STG_15のクラッシュ再現テストと修正パッチを最優先で起票し、消費スタミナ返還・補償SLAの即時適用を徹底すべきである。並行してSTG_08/10/12の進行壁（失敗率0.50超）に対する難易度緩和もWeek 4バランス調整パッチで対応する必要がある。
